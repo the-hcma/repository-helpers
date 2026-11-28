@@ -43,7 +43,7 @@ The block below is a **template, not a script to paste**: every `<…>` is a pla
 # gh stack init <current-branch>     # only for a branch not yet in a stack: name the branch you are on, so its commits are kept (a new name starts from trunk); for a higher layer: gh stack add <branch>
 # git add <path> [<path> …]          # only the files that belong to this layer
 # git diff --cached --name-only      # must list only this layer's files; unstage others: git restore --staged <path>
-# git diff --cached                 # read the staged hunks too: a file shared with another layer stages all its edits; stage only this layer's hunks without a prompt: git diff <path> > p.patch, trim it to this layer, git apply --cached p.patch
+# git diff --cached                 # read the staged hunks too: a file shared with another layer stages all its edits; a file that already holds two layers' edits goes in the lower layer, and the PR says so
 # git commit -m '<type>: <summary>'  # commits exactly the staged set checked above
 # gh stack submit --auto --open --remote origin
 ```
