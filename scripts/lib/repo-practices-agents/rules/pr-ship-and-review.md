@@ -37,13 +37,13 @@ Run this repository's quality gates from the stack worktree (tests, linters, etc
 
 Only after §1 quality gates pass. **Read** `.github/stacking-tool` (it must say `gh-stack`) and follow `.cursor/rules/stacking-tool.mdc`.
 
-The block below is a **template, not a script to paste**: every `<…>` is a placeholder to fill in, and every line is commented out so that pasting it runs nothing. Stage the named files of this change, never `git add -A` (it stages everything in the worktree, secrets included). A worktree made by `start-development --worktree` is normally already registered as a one-branch stack (it prints which): commit there and submit, and skip `init`, which would start a new branch from trunk and leave the commits already made out of the PR. If it printed that registration failed, `submit-stack` registers the current branch for you. The gh-stack skill (`${rh}/.agents/skills/gh-stack/SKILL.md`) says why `init` and `add` take a branch name.
+The block below is a **template, not a script to paste**: every `<…>` is a placeholder to fill in, and every line is commented out so that pasting it runs nothing. Stage the named files of this change, never `git add -A` (it stages everything in the worktree, secrets included). A worktree made by `start-development --worktree` is normally already registered as a one-branch stack (it prints which): commit there and submit, and skip `init`, which would start a new branch from trunk and leave the commits already made out of the PR. If it printed that registration failed, run `gh stack init <branch>` for that branch once, then submit. The gh-stack skill (`${rh}/.agents/skills/gh-stack/SKILL.md`) says why `init` and `add` take a branch name.
 
 ```bash
 # gh stack init <stack>/<topic>      # only for a branch not yet in a stack, never in a start-development worktree; for a higher layer: gh stack add <branch>
 # git add <path> [<path> …]          # only the files that belong to this layer
 # git diff --cached --name-only      # must list only this layer's files; unstage others: git restore --staged <path>
-# git commit -m '<type>: <summary>' -- <path> [<path> …]
+# git commit -m '<type>: <summary>'  # commits exactly the staged set checked above
 # gh stack submit --auto --open --remote origin
 ```
 
