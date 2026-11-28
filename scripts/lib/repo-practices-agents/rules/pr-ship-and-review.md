@@ -43,9 +43,12 @@ The block below is a **template, not a script to paste**: every `<…>` is a pla
 # gh stack init <current-branch>     # only for a branch not yet in a stack: name the branch you are on, so its commits are kept (a new name starts from trunk); for a higher layer: gh stack add <branch>
 # git add <path> [<path> …]          # only the files that belong to this layer
 # git diff --cached --name-only      # must list only this layer's files; unstage others: git restore --staged <path>
+# git diff --cached                 # read the staged hunks too: a file shared with another layer stages all its edits; use git add -p to stage only this layer's
 # git commit -m '<type>: <summary>'  # commits exactly the staged set checked above
 # gh stack submit --auto --open --remote origin
 ```
+
+`--open` marks every layer's PR ready for review, not only this one. With several layers, use it only when every layer has passed its quality gates; otherwise drop `--open` so the unfinished layers stay drafts.
 
 Wait for CI:
 
@@ -83,7 +86,7 @@ Avoid applying a "no closing keywords" convention to every PR regardless of whet
 
 ## Flaky tests are never accepted
 
-A test that fails and then passes on the same code is a **bug to fix**, not noise to work around. Never record it as known-flaky, list it in a doc or allowlist, skip or quarantine it, or retry until green. When CI goes green only on a rerun, `post-pr-submission-checks` fails with `CI_FLAKE_DETECTED` (the failed and passing runs are named): find the failing job in the failed attempt, fix the root cause (shared state, ordering, timing, a missing wait or mock), and push the fix. Rerunning the job does not clear it for that head. The one exception is a runner outage: when the checker prints `NOTE: CI_RERUN_RUNNER_NOT_ACQUIRED` (a failed job never got a runner, and every other failed job started only after it), no test ran and the rerun is not a flake to fix. A job that ran and failed beside it is still `CI_FLAKE_DETECTED`. A flake found in code this PR did not touch still gets fixed: open an issue or a PR for it first, and link it from this PR.
+A test that fails and then passes on the same code is a **bug to fix**, not noise to work around. Never record it as known-flaky, list it in a doc or allowlist, skip or quarantine it, or retry until green. When CI goes green only on a rerun, `post-pr-submission-checks` fails with `CI_FLAKE_DETECTED` (the failed and passing runs are named): find the failing job in the failed attempt, fix the root cause (shared state, ordering, timing, a missing wait or mock), and push the fix. Rerunning the job does not clear it for that head. The one exception is a runner outage: when the checker prints `NOTE: CI_RERUN_RUNNER_NOT_ACQUIRED` (a failed job never got a runner, and every other failed job started only after it), the attempt looks like an outage, not a flake: read its failed jobs first, and if any job ran and failed on its own, treat it as a flake and fix it. Only when no test ran is the rerun not a flake to fix. A job that ran and failed beside it is still `CI_FLAKE_DETECTED`. A flake found in code this PR did not touch still gets fixed: open an issue or a PR for it first, and link it from this PR.
 
 ## 3. Agent review loop
 
