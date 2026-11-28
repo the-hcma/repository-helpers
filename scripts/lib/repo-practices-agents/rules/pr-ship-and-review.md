@@ -37,12 +37,13 @@ Run this repository's quality gates from the stack worktree (tests, linters, etc
 
 Only after §1 quality gates pass. **Read** `.github/stacking-tool` (it must say `gh-stack`) and follow `.cursor/rules/stacking-tool.mdc`.
 
-The block below is a **template, not a script to paste**: every `<…>` is a placeholder to fill in, and every line is commented out so that pasting it runs nothing. Stage the named files of this change, never `git add -A` (it stages everything in the worktree, secrets included). The gh-stack skill (`${rh}/.agents/skills/gh-stack/SKILL.md`) says why `init` and `add` take a branch name.
+The block below is a **template, not a script to paste**: every `<…>` is a placeholder to fill in, and every line is commented out so that pasting it runs nothing. Stage the named files of this change, never `git add -A` (it stages everything in the worktree, secrets included). A worktree made by `start-development --worktree` is already registered as a one-branch stack: commit there and run `gh stack submit`, and skip `init`, which would start a new branch from trunk and leave the commits already made out of the PR. The gh-stack skill (`${rh}/.agents/skills/gh-stack/SKILL.md`) says why `init` and `add` take a branch name.
 
 ```bash
-# gh stack init <stack>/<topic>      # or: gh stack add <branch>, for a higher layer
+# gh stack init <stack>/<topic>      # only for a branch not yet in a stack, never in a start-development worktree; for a higher layer: gh stack add <branch>
 # git add <path> [<path> …]          # only the files that belong to this layer
-# git commit -m '<type>: <summary>'
+# git diff --cached --name-only      # must list only this layer's files; unstage others: git restore --staged <path>
+# git commit -m '<type>: <summary>' -- <path> [<path> …]
 # gh stack submit --auto --open --remote origin
 ```
 
@@ -82,7 +83,7 @@ Avoid applying a "no closing keywords" convention to every PR regardless of whet
 
 ## Flaky tests are never accepted
 
-A test that fails and then passes on the same code is a **bug to fix**, not noise to work around. Never record it as known-flaky, list it in a doc or allowlist, skip or quarantine it, or retry until green. When CI goes green only on a rerun, `post-pr-submission-checks` fails with `CI_FLAKE_DETECTED` (the failed and passing runs are named): find the failing job in the failed attempt, fix the root cause (shared state, ordering, timing, a missing wait or mock), and push the fix. Rerunning the job does not clear it for that head. A flake found in code this PR did not touch still gets fixed: open an issue or a PR for it first, and link it from this PR.
+A test that fails and then passes on the same code is a **bug to fix**, not noise to work around. Never record it as known-flaky, list it in a doc or allowlist, skip or quarantine it, or retry until green. When CI goes green only on a rerun, `post-pr-submission-checks` fails with `CI_FLAKE_DETECTED` (the failed and passing runs are named): find the failing job in the failed attempt, fix the root cause (shared state, ordering, timing, a missing wait or mock), and push the fix. Rerunning the job does not clear it for that head. The one exception is a runner outage: when the failed attempt never acquired a runner (no test ran), the checker prints `NOTE: CI_RERUN_RUNNER_NOT_ACQUIRED` instead, and the rerun is not a flake to fix. A flake found in code this PR did not touch still gets fixed: open an issue or a PR for it first, and link it from this PR.
 
 ## 3. Agent review loop
 
@@ -129,4 +130,4 @@ When `check` reports `complete_ready: true`:
 
 `complete_ready` requires an agent sign-off on the current head (not a bare CodeRabbit commit status / rate-limit stub). This emails `AGENT_REVIEW_REPORT_TO`. It does **not** run `gh pr review --approve` (self-approve is skipped; merge stays an explicit operator step).
 
-Never add the `merge-it` label: Graphite is retired (repository-helpers#772), so the label does nothing and `merge-stack` refuses a `graphite` marker (see `${rh}/scripts/dev/merge-stack --help`). Merge only after the user explicitly confirms, and only with `${rh}/scripts/dev/merge-stack --pr <n>`, run from the feature worktree of the repository that owns the PR: it picks the right command for the repository's merge setup (`gh stack merge` for a stacked PR, the merge queue or auto-merge otherwise) and confirms the enqueue. For a PR in a gh stack, pass the top PR's number and run it from that stack's worktree: it refuses a lower layer, and it lands the top PR and every open PR below it (as `merge-stack --help` says), so name those PRs and get confirmation for the whole stack first. Do not call `gh pr merge` or `gh stack merge` by hand, do not add the `merge-it` label, and do not pipe the command through `tail` or `head`: read its exit status and output.
+Never add the `merge-it` label: Graphite is retired (repository-helpers#772), so the label does nothing and `merge-stack` refuses a `graphite` marker (see `${rh}/scripts/dev/merge-stack --help`). Merge only after the user explicitly confirms, and only with `${rh}/scripts/dev/merge-stack --pr <n>`, run from the feature worktree of the repository that owns the PR (unless the repository's `AGENTS.md` names a different command for release PRs, such as `make do-release` from the primary worktree: follow that for a release PR): it picks the right command for the repository's merge setup (`gh stack merge` for a stacked PR, the merge queue or auto-merge otherwise) and confirms the enqueue. For a PR in a gh stack, pass the top PR's number and run it from that stack's worktree: it refuses a lower layer, and it lands the top PR and every open PR below it (as `merge-stack --help` says), so name those PRs and get confirmation for the whole stack first. Also name every issue a PR's closing keywords (`Closes #N`, `Fixes #N`) will close, and get the user's confirmation that each is done: general approval to merge is not that confirmation. Do not call `gh pr merge` or `gh stack merge` by hand, do not add the `merge-it` label, and do not pipe the command through `tail` or `head`: read its exit status and output.
