@@ -40,7 +40,7 @@ Only after §1 quality gates pass. **Read** `.github/stacking-tool` (it must say
 The block below is a **template, not a script to paste**: every `<…>` is a placeholder to fill in, and every line is commented out so that pasting it runs nothing. Stage the named files of this change, never `git add -A` (it stages everything in the worktree, secrets included). A worktree made by `start-development --worktree` is normally already registered as a one-branch stack (it prints which): commit there and submit, and skip `init`, which would start a new branch from trunk and leave the commits already made out of the PR. If it printed that registration did not happen, follow the next step it printed instead of running `init` by hand. The gh-stack skill (`${rh}/.agents/skills/gh-stack/SKILL.md`) says why `init` and `add` take a branch name.
 
 ```bash
-# gh stack init <stack>/<topic>      # only for a branch not yet in a stack, never in a start-development worktree; for a higher layer: gh stack add <branch>
+# gh stack init <current-branch>     # only for a branch not yet in a stack: name the branch you are on, so its commits are kept (a new name starts from trunk); for a higher layer: gh stack add <branch>
 # git add <path> [<path> …]          # only the files that belong to this layer
 # git diff --cached --name-only      # must list only this layer's files; unstage others: git restore --staged <path>
 # git commit -m '<type>: <summary>'  # commits exactly the staged set checked above
@@ -77,7 +77,7 @@ Say in the PR description whether the merge should close the issue. Default, unl
 
 1. A PR that completes an issue puts `Closes #N.` in its description as its own sentence, so the merge closes the issue. For an issue in another repository, qualify it: `Closes OWNER/REPOSITORY#N.`, because a bare `#N` means an issue in the PR's own repository.
 2. A PR that is only one step of a larger issue says `Part of #N.` and does not close it (for an issue in another repository write `Part of OWNER/REPOSITORY#N.`). The last PR of the series closes the issue, and it must target the default branch when it merges: GitHub ignores a closing keyword on a PR into any other branch (for example a lower layer of a stack), so close the issue explicitly after the work lands.
-3. A PR with a closing keyword is merged only after the user agrees the issue is done, because the merge closes it. The merge confirmation this workflow already requires covers that.
+3. A PR with a closing keyword is merged only after the user agrees the issue is done, because the merge closes it. Ask for that confirmation explicitly, naming each issue: approval to merge is not it.
 
 Avoid applying a "no closing keywords" convention to every PR regardless of whether it finishes the issue: finished issues then stay open and need a manual close pass. Spell the keyword the way the "Unlinked closing keywords" failure mode in `${rh}/.agents/rules/github-content-formatting.md` requires.
 
