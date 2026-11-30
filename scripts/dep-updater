@@ -7712,6 +7712,10 @@ _gha_resolve_tag_commit_sha() {
 #   Commit SHA + "# vX.Y.Z" comment — bump by resolving the newer eligible tag
 #                                     to ITS commit SHA, keeping the pin SHA-anchored
 #
+# One line is emitted per action. When the oldest version of an action is pinned both
+# ways (`@vX.Y.Z` in one workflow, `@<sha> # vX.Y.Z` in another), the SHA pin is the line
+# and gha_patch_workflow_pins moves the tag pins of that version in the same pass.
+#
 # Optional $1: repository root containing .github/workflows (defaults to $dir).
 #
 # When the same action is pinned at multiple versions (e.g. checkout@v7 and
@@ -7790,6 +7794,17 @@ gha_outdated() {
     oldest_ref="${oldest_ref_by_action[$action]}"
     sortable_ref="$(_gha_ref_sortable_version "$ref")"
     sortable_oldest="$(_gha_ref_sortable_version "$oldest_ref")"
+    if [[ "$sortable_ref" == "$sortable_oldest" ]]; then
+      # The same version pinned two ways (one workflow on `@v1.2.3`, another on
+      # `@<sha> # v1.2.3`): emit the SHA pin, whichever file is read first. Its new
+      # SHA is already resolved here, and gha_patch_workflow_pins bumps the tag pins
+      # of that version in the same pass, so neither style is left behind.
+      if (( is_sha_pin )) && [[ -z "${oldest_sha_by_action[$action]:-}" ]]; then
+        oldest_ref_by_action[$action]="$ref"
+        oldest_sha_by_action[$action]="$sha_candidate"
+      fi
+      continue
+    fi
     if [[ "$sortable_ref" != "$sortable_oldest" \
       && "$(printf '%s\n%s\n' "$sortable_ref" "$sortable_oldest" | sort -V | head -1)" \
         == "$sortable_ref" ]]; then
@@ -7816,6 +7831,15 @@ gha_outdated() {
     if [[ -n "${oldest_sha_by_action[$action]:-}" ]]; then
       new_sha="$(_gha_resolve_tag_commit_sha "$action" "$new_ref" 2>/dev/null || true)"
       if [[ -z "$new_sha" ]]; then
+        # A SHA comment without the `v` (`# 1.2.3`) names the tag the way the pin does, not the way the
+        # upstream tag is spelled: try the other spelling before giving up on the bump.
+        if [[ "$new_ref" == v* ]]; then
+          new_sha="$(_gha_resolve_tag_commit_sha "$action" "${new_ref#v}" 2>/dev/null || true)"
+        else
+          new_sha="$(_gha_resolve_tag_commit_sha "$action" "v${new_ref}" 2>/dev/null || true)"
+        fi
+      fi
+      if [[ -z "$new_sha" ]]; then
         log "[github-actions] Could not resolve ${action}@${new_ref} to a commit SHA — skipping."
         continue
       fi
@@ -7825,6 +7849,146 @@ gha_outdated() {
       printf '%s\t%s\t%s\n' "$action" "$oldest_ref" "$new_ref"
     fi
   done
+}
+
+# _gha_ere_escape <text>
+# Prints text with every character that is special in a GNU sed -E pattern (or is the `~`
+# delimiter) escaped, so a ref such as `v1.2.3-rc+1` matches literally.
+_gha_ere_escape() {
+  local text="$1"
+  local ch
+
+  for ch in "\\" '.' '[' ']' '(' ')' '{' '}' '*' '+' '?' '|' '^' '$' '~'; do
+    text="${text//"$ch"/\\"$ch"}"
+  done
+  printf '%s' "$text"
+}
+
+# _gha_sed_rhs_escape <text>
+# Prints text with the characters that are special in the replacement of a `s~...~...~` command
+# (`\`, `&` and the `~` delimiter) escaped, so a ref is written back literally.
+_gha_sed_rhs_escape() {
+  local text="$1"
+  local ch
+
+  for ch in "\\" '&' '~'; do
+    text="${text//"$ch"/\\"$ch"}"
+  done
+  printf '%s' "$text"
+}
+
+# _gha_version_spellings_ere <version>
+# Prints a GNU `sed -E` group (one capture group, no nested ones) that matches every spelling
+# gha_outdated treats as <version>: with or without the `v`, and a major-only `X` as `X.0.0` (and
+# back). Used for the version comment of a SHA pin.
+_gha_version_spellings_ere() {
+  local -r version="$1"
+  local -a forms
+  local core="${version#v}"
+  local alternatives="" form
+
+  forms=("$core")
+  if [[ "$core" =~ ^([0-9]+)$ ]]; then
+    forms+=("${BASH_REMATCH[1]}.0.0")
+  elif [[ "$core" =~ ^([0-9]+)\.0\.0$ ]]; then
+    forms+=("${BASH_REMATCH[1]}")
+  fi
+  for form in "${forms[@]}"; do
+    alternatives+="|$(_gha_ere_escape "$form")|v$(_gha_ere_escape "$form")"
+  done
+  printf '(%s)' "${alternatives#|}"
+}
+
+# _gha_pin_sed_expr <action> <cur_ref> <new_ref>
+# Prints the GNU `sed -E` expression that rewrites `uses: <action>@<cur_ref>` to `@<new_ref>` in the
+# forms gha_outdated reads: any whitespace after `uses:`, an optionally quoted value, and for a SHA
+# pin (`<sha> # vX.Y.Z`) a closing quote before the comment and any spacing around the `#` (the
+# rewritten comment is `# <version>` with single spaces). A SHA pin is matched by its version
+# comment, not by the SHA text, so two SHAs recorded for one version both move. The match ends at
+# whitespace or the end of the line, so `@v1.2.3` never matches the start of `@v1.2.30`. \x22 and
+# \x27 are the two quote characters, which keeps this text free of quotes.
+_gha_pin_sed_expr() {
+  local -r action="$1"
+  local -r cur_ref="$2"
+  local -r new_ref="$3"
+  local -r sha_comment_re='^([0-9a-fA-F]{40})[[:space:]]*#[[:space:]]*([^[:space:]]+)[[:space:]]*$'
+  local head cur_ver new_sha new_ver
+
+  head="(uses:[[:space:]]*[\\x22\\x27]?$(_gha_ere_escape "$action")@)"
+  if [[ "$cur_ref" =~ $sha_comment_re ]]; then
+    cur_ver="${BASH_REMATCH[2]}"
+    if [[ "$new_ref" =~ $sha_comment_re ]]; then
+      new_sha="${BASH_REMATCH[1]}"
+      new_ver="${BASH_REMATCH[2]}"
+      printf 's~%s[0-9a-fA-F]{40}([\\x22\\x27]?)[[:space:]]*#[[:space:]]*%s([[:space:]]*)$~' \
+        "$head" "$(_gha_version_spellings_ere "$cur_ver")"
+      printf '\\1%s\\2 # %s\\4~g' "$new_sha" "$(_gha_sed_rhs_escape "$new_ver")"
+      return 0
+    fi
+  fi
+  printf 's~%s%s([\\x22\\x27]?([[:space:]]|$))~\\1%s\\2~g' \
+    "$head" "$(_gha_ere_escape "$cur_ref")" "$(_gha_sed_rhs_escape "$new_ref")"
+}
+
+# _gha_tag_pin_sibling_sed_expr <action> <cur_ref> <new_ref>
+# A SHA pin (`<sha> # vX.Y.Z`) is bumped by its own expression (_gha_pin_sed_expr), which a tag pin
+# of the same action (`@vX.Y.Z`, e.g. in another workflow) never matches. Prints the GNU `sed -E`
+# expression that moves those tag pins from the version in cur_ref's comment to the one in
+# new_ref's comment, so one action never ends up on two versions. Prints nothing when cur_ref or
+# new_ref is not a SHA pin with a bare version comment.
+_gha_tag_pin_sibling_sed_expr() {
+  local -r action="$1"
+  local -r cur_ref="$2"
+  local -r new_ref="$3"
+  local -r sha_comment_re='^[0-9a-fA-F]{40}[[:space:]]*#[[:space:]]*([^[:space:]]+)[[:space:]]*$'
+  local old_ver new_ver version_re suffix_group
+
+  [[ "$cur_ref" =~ $sha_comment_re ]] || return 0
+  old_ver="${BASH_REMATCH[1]#v}"
+  [[ "$new_ref" =~ $sha_comment_re ]] || return 0
+  new_ver="${BASH_REMATCH[1]#v}"
+
+  # A tag pin counts as the same version the way gha_outdated compares them
+  # (_gha_ref_sortable_version): with or without the `v`, and a major-only pin (`@v10`) equals
+  # `10.0.0`. Capture group 2 keeps each pin's own `v`; group 3 is the version, group 4 an optional
+  # `.0.0` tail for a major-only comparison, so the closing group is 4 or 5.
+  if [[ "$old_ver" =~ ^[0-9]+$ ]]; then
+    old_ver="${old_ver}.0.0"
+  fi
+  version_re="$(_gha_ere_escape "$old_ver")"
+  suffix_group=4
+  if [[ "$old_ver" =~ ^([0-9]+)\.0\.0$ ]]; then
+    version_re="${BASH_REMATCH[1]}(\\.0\\.0)?"
+    suffix_group=5
+  fi
+  # Same forms gha_outdated reads: any whitespace after `uses:` and an optionally quoted value
+  # (\x22 and \x27 are the two quote characters, which keeps this text free of quotes).
+  printf 's~(uses:[[:space:]]*[\\x22\\x27]?%s@)(v?)(%s)([\\x22\\x27]?([[:space:]]|$))~\\1\\2%s\\%s~g' \
+    "$(_gha_ere_escape "$action")" "$version_re" "$(_gha_sed_rhs_escape "$new_ver")" "$suffix_group"
+}
+
+# gha_patch_workflow_pins <workflows_dir> <action> <cur_ref> <new_ref>
+# Rewrites `uses: <action>@<cur_ref>` to `@<new_ref>` in every workflow file under
+# workflows_dir, then moves tag pins of the same version along with a SHA pin
+# (_gha_tag_pin_sibling_sed_expr). Shared by the single-action and batch update paths.
+gha_patch_workflow_pins() {
+  local -r workflows_dir="$1"
+  local -r action="$2"
+  local -r cur_ref="$3"
+  local -r new_ref="$4"
+  local gnu_sed_bin pin_expr sibling_expr
+
+  gnu_sed_bin="$(tooling_prereq_gnu_sed_path)"
+  pin_expr="$(_gha_pin_sed_expr "$action" "$cur_ref" "$new_ref")"
+  sibling_expr="$(_gha_tag_pin_sibling_sed_expr "$action" "$cur_ref" "$new_ref")"
+  run_command "gha pin rewrite ${action}" find "$workflows_dir" -maxdepth 1 \
+    \( -name '*.yml' -o -name '*.yaml' \) \
+    -exec "$gnu_sed_bin" -i -E -e "$pin_expr" {} +
+  if [[ -n "$sibling_expr" ]]; then
+    run_command "gha tag pin rewrite ${action}" find "$workflows_dir" -maxdepth 1 \
+      \( -name '*.yml' -o -name '*.yaml' \) \
+      -exec "$gnu_sed_bin" -i -E -e "$sibling_expr" {} +
+  fi
 }
 
 # Update a single GitHub Actions action across all workflow files in the
@@ -7861,14 +8025,8 @@ gha_update_one() {
   log "[github-actions] ${action}: ${current_ref} → ${new_ref}"
 
   # Patch all workflow files: replace `uses: action@current_ref` with
-  # `uses: action@new_ref`.  The sed delimiter is | to avoid escaping /.
-  local gnu_sed_bin
-  gnu_sed_bin="$(tooling_prereq_gnu_sed_path)"
-  find "${worktree_path}/.github/workflows" -maxdepth 1 \
-    \( -name '*.yml' -o -name '*.yaml' \) \
-    -exec "$gnu_sed_bin" -i \
-      -e "s|uses: ${action}@${current_ref}|uses: ${action}@${new_ref}|g" \
-      {} +
+  # `uses: action@new_ref` (and the tag pins that go with a SHA pin).
+  gha_patch_workflow_pins "${worktree_path}/.github/workflows" "$action" "$current_ref" "$new_ref"
 
   run_command "git worktree" git -C "$worktree_path" add .github/workflows/
 
@@ -8505,16 +8663,10 @@ batch_update_all() {
   # ── GitHub Actions ───────────────────────────────────────────────────────
   local any_gha=0
   if [[ "$has_gha" == '1' && -n "$gha_lines_arg" && "$security_only" == '0' ]]; then
-    local gnu_sed_bin
-    gnu_sed_bin="$(tooling_prereq_gnu_sed_path)"
     while IFS=$'\t' read -r action cur_ref new_ref; do
       [[ -z "$action" ]] && continue
       log "[github-actions] Batch update: ${action} ${cur_ref} → ${new_ref}"
-      find "${worktree_path}/.github/workflows" -maxdepth 1 \
-        \( -name '*.yml' -o -name '*.yaml' \) \
-        -exec "$gnu_sed_bin" -i \
-          -e "s|uses: ${action}@${cur_ref}|uses: ${action}@${new_ref}|g" \
-          {} +
+      gha_patch_workflow_pins "${worktree_path}/.github/workflows" "$action" "$cur_ref" "$new_ref"
     done <<< "$gha_lines_arg"
     run_command "git worktree" git -C "$worktree_path" add .github/workflows/ 2>/dev/null || true
     if ! git -C "$worktree_path" diff --cached --quiet -- .github/; then
@@ -11686,12 +11838,21 @@ if [[ "$dry_run" == '1' ]]; then
     fi
 
     if [[ -n "$gha_lines" ]]; then
+      local safe_gha gha_branch gha_commit gha_sed_plan gha_sibling_expr gha_find_prefix gha_gnu_sed
+      gha_find_prefix="find .github/workflows -maxdepth 1 \\( -name '*.yml' -o -name '*.yaml' \\)"
+      gha_gnu_sed="$(tooling_prereq_gnu_sed_path)"
       while IFS=$'\t' read -r action cur_ref new_ref; do
         [[ -z "$action" ]] && continue
-        local safe_gha gha_branch gha_commit
         safe_gha="$(sanitize_branch_name "$action")"
         gha_branch="dep-updates/gha-${safe_gha}"
         gha_commit="chore(deps): bump ${action} from ${cur_ref} to ${new_ref}"
+        gha_sed_plan="${gha_find_prefix} -exec $(printf '%q' "$gha_gnu_sed") -i -E -e"
+        gha_sed_plan+=" $(printf '%q' "$(_gha_pin_sed_expr "$action" "$cur_ref" "$new_ref")") {} +"
+        gha_sibling_expr="$(_gha_tag_pin_sibling_sed_expr "$action" "$cur_ref" "$new_ref")"
+        if [[ -n "$gha_sibling_expr" ]]; then
+          gha_sed_plan+=" && ${gha_find_prefix} -exec $(printf '%q' "$gha_gnu_sed") -i -E -e"
+          gha_sed_plan+=" $(printf '%q' "$gha_sibling_expr") {} +"
+        fi
         pr_index=$(( pr_index + 1 ))
         print_dry_run_pr_plan \
           "$pr_index" \
@@ -11700,7 +11861,7 @@ if [[ "$dry_run" == '1' ]]; then
           "$gha_commit" \
           ".github/workflows/" \
           "${action} ${cur_ref} ${new_ref}" \
-          "gnu_sed_inplace -e 's|uses: ${action}@${cur_ref}|uses: ${action}@${new_ref}|g' .github/workflows/*.yml"
+          "$gha_sed_plan"
       done <<< "$gha_lines"
     fi
   fi
