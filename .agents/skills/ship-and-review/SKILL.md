@@ -95,7 +95,7 @@ Exit **10** (`CI_FAILED`) is **coding-agent ownership**, not operator give-up â€
 
 1. Read the failure report from `post-pr-submission-checks` (or the loopâ€™s stderr CI lines / `gh run view <id> --log-failed`).
 2. Fix in the stack worktree; run `scripts/dev/pre-pr-checks`.
-3. Commit the fix (stage the named files, never `git add -A`), then push with `scripts/dev/submit-stack` (or `gh stack submit --auto --open --remote origin` for a bare push).
+3. Commit the fix (stage the named files, never `git add -A`), then push with `scripts/dev/submit-stack` (or `gh stack submit --auto --open --remote origin` for a bare push). `--open` marks every layer's PR ready, so while another layer of the stack is unfinished push with `scripts/dev/submit-stack --no-open` (or the bare command without `--open`) and the unfinished layers stay drafts.
 4. Re-run `scripts/dev/post-pr-submission-checks --pr <n>` until green.
 5. Resume `./scripts/wait-for-agent-review loop --pr <n>`.
 
