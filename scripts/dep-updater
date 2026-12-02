@@ -104,7 +104,9 @@ readonly batch_all_jobs_auto_cap=4
 include_private=0
 scan_roots_csv=""
 dir_explicit=0
-merge_timeout_min=15
+# Exceeds protect-main's 15m check_response_timeout_minutes (+ queue-eviction lag) so a timed-out
+# merge-queue run surfaces RemovedFromMergeQueueEvent instead of losing the race to WAIT_TIMEOUT.
+merge_timeout_min=20
 merge_via=""
 wt_tmpdir=""
 quiet=0
@@ -923,7 +925,7 @@ Options:
                     (default: host cores capped at 4; override via DEP_UPDATER_JOBS;
                     --jobs 1 is serial). Output is buffered per repo and replayed in
                     repo order; GitHub API pacing is shared across all jobs.
-  --merge-timeout <min>  Minutes to wait for all PRs to merge (default: 15)
+  --merge-timeout <min>  Minutes to wait for all PRs to merge (default: 20)
   --merge-via <mode>  How to land PRs after CI passes: gh | merge-queue
                     (default: gh — GitHub MQ via --auto --squash; override via
                     DEP_UPDATER_MERGE_VIA). merge-queue is an alias for the same
@@ -2862,8 +2864,13 @@ dep_runner_cargo_dir_stdout() {
   return "$exit_code"
 }
 
-# dep_runner_cargo_dir_capture <label> <dir> -- <cargo-args…>
+# dep_runner_cargo_dir_capture [--probe] <label> <dir> -- <cargo-args…>
 dep_runner_cargo_dir_capture() {
+  local is_probe=0
+  if [[ "${1:-}" == '--probe' ]]; then
+    is_probe=1
+    shift
+  fi
   local -r label="$1"
   local -r cargo_dir="$2"
   shift 2
@@ -2873,7 +2880,11 @@ dep_runner_cargo_dir_capture() {
 
   cmd_quoted="$(runner_quote_cmdline cargo "$@")"
   exit_code=0
-  out="$(runner_sh_stdout "$label" -- "cd $(printf '%q' "$cargo_dir") && ${cmd_quoted} 2>&1")" || exit_code=$?
+  if (( is_probe == 1 )); then
+    out="$(runner_sh_stdout "$label" --probe -- "cd $(printf '%q' "$cargo_dir") && ${cmd_quoted} 2>&1")" || exit_code=$?
+  else
+    out="$(runner_sh_stdout "$label" -- "cd $(printf '%q' "$cargo_dir") && ${cmd_quoted} 2>&1")" || exit_code=$?
+  fi
   printf '%s' "$out"
   return "$exit_code"
 }
@@ -7225,7 +7236,9 @@ rust_recover_post_bump_clippy() {
 
   log "[rust] Running post-bump clippy (--all-targets -D warnings)…"
   clippy_rc=0
-  clippy_out="$(dep_runner_cargo_dir_capture "cargo clippy post-bump" "$cargo_dir" -- \
+  # Probe: a host-incompatible crate (e.g. macOS-only deps on Linux) or a warning fixed by --fix
+  # is not a failure and must not linger in runner failure reports if a later step fails.
+  clippy_out="$(dep_runner_cargo_dir_capture --probe "cargo clippy post-bump" "$cargo_dir" -- \
     clippy --all-targets -- -D warnings)" || clippy_rc=$?
   if (( clippy_rc == 0 )); then
     log "[rust] Post-bump clippy clean."
@@ -7240,7 +7253,7 @@ rust_recover_post_bump_clippy() {
 
   log "[rust] Post-bump clippy failed (exit ${clippy_rc}); attempting cargo clippy --fix…"
   fix_rc=0
-  fix_out="$(dep_runner_cargo_dir_capture "cargo clippy --fix" "$cargo_dir" -- \
+  fix_out="$(dep_runner_cargo_dir_capture --probe "cargo clippy --fix" "$cargo_dir" -- \
     clippy --fix --allow-dirty --allow-staged)" || fix_rc=$?
   if (( fix_rc != 0 )); then
     log "[rust] cargo clippy --fix exited ${fix_rc} (continuing to re-check)."
@@ -9944,6 +9957,10 @@ merge_pr_via_gh_single() {
           if dep_updater_reenqueue_auto_merge "$pr_num"; then
             reenqueued=1
             removal_id_before="$removal_id_now"
+            # Give the re-enqueued merge-queue run a full merge budget instead of only the time left from the first attempt.
+            now_epoch="$(dep_updater_now_epoch)"
+            deadline=$(( now_epoch + timeout_min * 60 ))
+            last_queue_check=$now_epoch
           else
             # Prefer success if the PR merged while the re-enqueue / timeline lookup ran.
             merged="$(gh_pr_merged_for_number "$pr_num")"
