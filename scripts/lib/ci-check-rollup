@@ -731,8 +731,15 @@ ci_rollup_rerun_passed_runs() {
 # dependency did; a failed job that started earlier ran alongside the outage and is a real failure. An outage is
 # not a flaky test, and its documented fix is a rerun (#884). The jobs API does not say which job `needs:` which, so
 # "started after the outage gave up" is a timing heuristic, not an exact test: a job with no `needs:` that was
-# queued late and failed for real is taken for an aggregate (a known limit, pinned by a test). Exit 1 for anything else, including an unreadable job
-# list: an attempt that cannot be shown to be an outage counts as a failure.
+# queued late and failed for real is taken for an aggregate (a known limit, pinned by a test).
+# A job with no runner and no step that GitHub concluded `cancelled` is the same outage when its wait ran out
+# (the queue gave up after `ci_runner_wait_min_s`, #902): it ran no test, so it cannot be a flake. A shorter wait is a
+# job cancelled for another reason (a newer run through `concurrency:`), which is not evidence of an outage, so it is
+# left out of the verdict, and the cutoff is taken from the failed jobs when there are any, so a later cancelled job
+# never moves it. Exit 1 for anything else, including an unreadable job list: an attempt that cannot be shown to be an
+# outage counts as a failure.
+readonly ci_runner_wait_min_s=600
+
 ci_run_attempt_runner_never_acquired() {
   local -r run_id="$1"
   local -r attempt="$2"
@@ -745,17 +752,21 @@ ci_run_attempt_runner_never_acquired() {
     slug="$(ci_rollup_discover_repo_slug)" || return 1
   fi
   # Every page of jobs (--paginate): a real failed job on a later page must not hide behind an outage on page 1.
-  # One compact object per failed job.
+  # One compact object per failed job, plus each cancelled job that waited for a runner that never came.
   jobs="$(github_api_exec_with_rate_limit_retry "ci-rollup run attempt jobs" -- gh api --paginate \
     "repos/${slug}/actions/runs/${run_id}/attempts/${attempt}/jobs?per_page=100" \
-    --jq '.jobs[]? | select((.conclusion // "") as $c | ["failure", "timed_out", "startup_failure"] | index($c) != null)
-      | {never: (((.runner_id // 0) == 0) and ((.steps // []) | length == 0)),
-         started: (.started_at // ""), completed: (.completed_at // "")}')" || exit_code=$?
+    --jq '.jobs[]? | {c: (.conclusion // ""), never: (((.runner_id // 0) == 0) and ((.steps // []) | length == 0)),
+         started: (.started_at // ""), completed: (.completed_at // ""),
+         waited: (try ((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601)) catch 0)}
+      | select((.c | IN("failure", "timed_out", "startup_failure"))
+               or (.c == "cancelled" and .never and .waited >= '"${ci_runner_wait_min_s}"'))')" || exit_code=$?
   if (( exit_code != 0 )) || [[ -z "$jobs" ]]; then
     return 1
   fi
   verdict="$(ci_rollup_jq_file "ci-rollup run attempt outage" "$jobs" -s -r '
-    ([.[] | select(.never) | .completed] | max // "") as $gave_up
+    ([.[] | select(.never and .c != "cancelled") | .completed] | max) as $failed_gave_up
+    | ([.[] | select(.never) | .completed] | max // "") as $any_gave_up
+    | ($failed_gave_up // $any_gave_up) as $gave_up
     | (any(.[]; .never))
       and (all(.[]; .never or ((.started != "") and (.started >= $gave_up))))')" || return 1
   [[ "$verdict" == 'true' ]]
