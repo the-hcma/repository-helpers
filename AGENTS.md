@@ -160,7 +160,7 @@ Shared libraries live under `scripts/lib/` (runner, repo-practices, agent-review
 
 ## Repository practices (new and existing repos)
 
-Run **`scripts/github-repo-lint`** to audit or onboard a GitHub repository against org conventions (merge settings, GitHub native merge queue, branch cleanup, Dependabot auto-merge, and dependency release-age policy: Dependabot `cooldown` and pnpm `minimumReleaseAge` per `scripts/lib/release-age-defaults`).
+Run **`scripts/github-repo-lint`** to audit or onboard a GitHub repository against org conventions (merge settings, GitHub native merge queue, branch cleanup, and dependency release-age policy: Dependabot `cooldown` and pnpm `minimumReleaseAge` per `scripts/lib/release-age-defaults`).
 
 ```bash
 scripts/github-repo-lint --new-repo --repo OWNER/NAME       # checklist + SUGGEST hints
@@ -199,7 +199,8 @@ Operator-oriented copy of this table also lives in [README.md](README.md#github-
 | `protect-main` ruleset | yes | yes | Squash-only + GitHub `merge_queue` (`SQUASH`) + `required_signatures` + `pull_request` `require_code_owner_review` (with an `OrganizationAdmin` bypass) on `refs/heads/main` when GitHub MQ, Release Please, or strict onboarding; a missing `required_signatures` FAILS in every mode (signed commits are enforced org-wide, repository-helpers#782); a missing `require_code_owner_review` FAILS `--new-repo` / `--strict-onboarding` and SUGGESTs routine `--all` / `--suggest`; `--apply-fix` adds them; `require_code_owner_review` present without the `OrganizationAdmin` bypass FAILS always (repository-helpers#609, #626) |
 | Classic `main` protection | yes | — | CODEOWNERS reviews, CI contexts; no Graphite-only push restrictions (GitHub MQ profile) |
 | Main HEAD commit verification | yes | — | Default-branch HEAD reports `commit.verification.verified` (bot authors skipped); an unverified HEAD FAILS in every mode, and unverified human commits among the last 20 on the default branch are reported as a SUGGEST (history is immutable, so they age out as signed commits land); no `--apply-fix` — re-sign and re-push (repository-helpers#609, #782) |
-| GitHub merge queue wiring | yes | yes | `protect-main` `merge_queue`, `ci.yml` `merge_group`, dependabot auto-merge via `gh pr merge --auto` when `dependabot.yml` exists |
+| GitHub merge queue wiring | yes | yes | `protect-main` `merge_queue`, `ci.yml` `merge_group` |
+| Dependabot auto-merge retired | yes | — | SUGGEST-only: a leftover `.github/workflows/dependabot-auto-merge.yml` or `auto-merge-dependabot.yml` is reported (the repo is not red) and `--apply-fix` queues its deletion in the candidate PR, one file each (a deletion needs a local clone: run `--apply-fix` from the clone, because the API-only fallback warns and skips it, and `--dry-run` says so); Dependabot only opens PRs, and `pull_request_target` is restricted on public repos by default (see "Dependabot opens PRs, it does not merge them"); a GitHub API error reading the workflow FAILS |
 | Workflow file extensions | yes | — | `.github/workflows/*` use `.yml` (not `.yaml`) |
 | Branch cleanup workflows | yes | — | `cleanup-branch-on-merge.yml`, `cleanup-merged-branches.yml`, canonical `merged-pr-closer.yml` |
 | License / copyright / CODEOWNERS | yes | — | Top-level LICENSE with copyright notice; `.github/CODEOWNERS` with org owner |
@@ -273,7 +274,7 @@ Any repo with **GitHub merge queue** (`merge_queue` rule), **`release-please.yml
 
 **Bypass actor:** the `OrganizationAdmin` role (written as `actor_id` **1**; GitHub's ruleset GET normalises it back to `null`, so the checker matches on `actor_type` + `bypass_mode`) with **`bypass_mode: pull_request`**. This mirrors the classic-protection owner review bypass so the org owner can still land a PR past `require_code_owner_review`. `bypass_mode` **must** be `pull_request`, not `always` — an `always` org-admin actor would also bypass `required_signatures` on a direct push to `main`, re-opening the repository-helpers#609 hole; the checker treats `always` as *not* a valid bypass (FAIL) and `--apply-fix` rewrites it to `pull_request`. `require_code_owner_review` without a `pull_request`-mode `OrganizationAdmin` bypass is **always a FAIL** — CODEOWNERS is a catch-all in every org repo and GitHub forbids self-approval, so that state locks `main`.
 
-GitHub rejects the Dependabot app as a ruleset bypass actor (`Actor integration must be part of the ruleset source or owner organization`), so **Dependabot auto-merge PRs are subject to `require_code_owner_review` like any other PR** — dep-updater usually lands the equivalent bump first; otherwise the owner reviews/merges the Dependabot PR. (Classic protection's `bypass_pull_request_allowances` still lists Dependabot; the ruleset is the binding constraint.)
+GitHub rejects the Dependabot app as a ruleset bypass actor (`Actor integration must be part of the ruleset source or owner organization`), so **Dependabot PRs are subject to `require_code_owner_review` like any other PR** — dep-updater usually lands the equivalent bump first; otherwise the owner reviews/merges the Dependabot PR. (Classic protection's `bypass_pull_request_allowances` still lists Dependabot; the ruleset is the binding constraint.)
 
 Graphite App bypass (`actor_id` **158384**) is **not** required for the org GitHub MQ profile. Leftover Graphite Integration bypass actors may be removed via `--apply-fix`.
 
@@ -303,6 +304,16 @@ Create or repair ruleset + classic settings with `scripts/github-repo-lint --rep
 - Do **not** use the `merge-it` label to land PRs — leftover labels are harmless noise and are ignored by dep-updater
 
 Disable org repos in [Graphite merge queue settings](https://app.graphite.com/settings/merge-queue) so Graphite does not also try to land PRs. Graphite **stacking** (`gt`) is retired, and a leftover `graphite` marker in `.github/stacking-tool` is refused by the tooling and flagged by the audit.
+
+### Dependabot opens PRs, it does not merge them
+
+Dependabot is the catch-all that opens dependency PRs; merging one is dep-updater's job or the owner's, never a workflow's. The org therefore carries no Dependabot auto-merge workflow (it used to enable `gh pr merge --auto --squash` from a `pull_request_target` trigger).
+
+Why: GitHub now blocks `pull_request_target` by default on public repositories that have no Actions event policy ([default policy for `pull_request_target`](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target), with enforcement scheduled for 2 December 2026), and the run then fails at startup with "GitHub restricts `pull_request_target` on public repositories by default" and no jobs, which emailed a failure for every PR opened in those repos.
+
+The event is restricted because it runs the base repository's workflow with secrets and a write token on a PR anyone can open, the setup behind "pwn request" attacks ([Securely using `pull_request_target`](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)). Allowing it again would take an org Actions policy ([Actions policies REST API](https://docs.github.com/en/rest/actions/policies)) that has to be kept in step with every workflow, to enable an auto-merge that `require_code_owner_review` already stops from landing without the owner. The alternative, a plain `pull_request` trigger, cannot work: Dependabot-triggered runs get a read-only token.
+
+`github-repo-lint` therefore SUGGESTs removing a leftover `dependabot-auto-merge.yml` / `auto-merge-dependabot.yml` and `--apply-fix` queues its deletion in the candidate PR.
 
 ### Branch hygiene
 
@@ -398,14 +409,13 @@ Repositories with `/.github/workflows/release-please.yml` must use **squash merg
 
 ### GitHub merge queue
 
-Org default is GitHub’s native merge queue. The checker validates `protect-main` `merge_queue` (`SQUASH`), `ci.yml` `merge_group`, and Dependabot auto-merge via `gh pr merge --auto` when `dependabot.yml` exists.
+Org default is GitHub’s native merge queue. The checker validates `protect-main` `merge_queue` (`SQUASH`) and `ci.yml` `merge_group`.
 
 | Check | Org repos (GitHub MQ) |
 | --- | --- |
 | `protect-main` `merge_queue` (`SQUASH`) | required |
 | Graphite App bypass on `protect-main` | not required (remove leftover bypass via `--apply-fix`) |
 | `ci.yml` `merge_group` trigger | required |
-| `dependabot-auto-merge.yml` with `gh pr merge --auto` when `dependabot.yml` exists | required (strict / onboarding) |
 | Classic `main` protection (org standard) | required (no Graphite-only push restrictions) |
 | Label `merge-it` / `merge-mq` | leftover only — harmless; do not use to land PRs |
 
