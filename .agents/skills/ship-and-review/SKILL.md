@@ -199,7 +199,7 @@ Batch resolve threads and replied issue comments / review bodies:
 
 **Never** resolve via raw GraphQL/API without a human reply first.
 
-Then: commit the fix (named files), `scripts/dev/pre-pr-checks`, push with `scripts/dev/submit-stack`, **`scripts/dev/post-pr-submission-checks --pr <n>`** (add `--allow-draft` while the PR is still a draft after a `--no-open` push; wait for green CI; fix failures from the agent log report if red), and **start the next iteration**.
+Then: commit the fix (named files), `scripts/dev/pre-pr-checks`, push with `scripts/dev/submit-stack` (add `--no-open` while another layer of the stack is unfinished, so the push does not mark it ready), **`scripts/dev/post-pr-submission-checks --pr <n>`** (add `--allow-draft` while the PR is still a draft after a `--no-open` push; wait for green CI; fix failures from the agent log report if red), and **start the next iteration**.
 
 ### Restack when BEHIND (exit 4)
 

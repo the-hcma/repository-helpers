@@ -123,7 +123,7 @@ When `loop` exits **3**, triage each unaddressed agent thread:
 
 **Never** resolve via raw GraphQL/API without an on-thread human reply first.
 
-Then push fixes (a push that leaves the PR a draft runs its check as `"${rh}/scripts/dev/post-pr-submission-checks" --pr <n> --allow-draft`, otherwise without the flag), re-run the check, and start the next loop iteration.
+Then push fixes (while another layer is unfinished, push the bare command without `--open` as above; a push that leaves the PR a draft runs its check as `"${rh}/scripts/dev/post-pr-submission-checks" --pr <n> --allow-draft`, otherwise without the flag), re-run the check, and start the next loop iteration.
 
 When `check` reports `complete_ready: true`:
 
