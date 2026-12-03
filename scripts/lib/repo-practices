@@ -1392,8 +1392,8 @@ rp_pr_ship_and_review_rule_has_flaky_policy() {
 # True when the rule tells a repair push to leave `--open` off while another layer is unfinished (#900) and to run
 # its CI check with `--allow-draft` (the draft check would otherwise stop it): it carries "push the bare command
 # without" and the check itself, "post-pr-submission-checks --pr <n> --allow-draft" (the flag elsewhere does not
-# do), and says how to keep an already-ready layer a draft ("gh pr ready <n> --undo"). A rule that predates the sentence stays valid and is only a SUGGEST, like the flaky-test policy above; the
-# sync is `--apply-fix`.
+# do), and says how to keep an already-ready layer a draft ("gh pr ready <n> --undo"). A rule that predates
+# the sentence stays valid and is only a SUGGEST, like the flaky-test policy above; the sync is `--apply-fix`.
 rp_pr_ship_and_review_rule_has_repair_push_note() {
   grep -qF 'push the bare command without' <<<"$1" \
     && grep -qE 'post-pr-submission-checks"? --pr <n> --allow-draft' <<<"$1" \
@@ -5873,6 +5873,37 @@ rp_queue_candidate_file_delete() {
   rp_queue_candidate_file_fix "$slug" "$path" "$rp_candidate_delete_marker" 'delete-file' "$message"
 }
 
+# "delete" for a queued deletion, else "add or update" (the dry-run preview wording).
+rp_candidate_fix_verb() {
+  local -r key="${1}|${2}"
+
+  if [[ "${rp_candidate_fix_contents[$key]:-}" == "$rp_candidate_delete_marker" ]]; then
+    printf 'delete'
+  else
+    printf 'add or update'
+  fi
+}
+
+# Stage one queued candidate fix in WORKTREE: write PATH and `git add` it, or, for a queued
+# deletion, `git rm` it (an absent file is a no-op, so a repo that already dropped it stays clean).
+rp_stage_candidate_file() {
+  local -r worktree_path="$1"
+  local -r path="$2"
+  local -r content="$3"
+  local path_dir
+
+  if [[ "$content" == "$rp_candidate_delete_marker" ]]; then
+    runner_exec "repo-practices git rm candidate path" \
+      -- git -C "$worktree_path" rm --force --quiet --ignore-unmatch -- "$path"
+    return 0
+  fi
+  path_dir="$(dirname "${worktree_path}/${path}")"
+  mkdir -p "$path_dir"
+  printf '%s\n' "$content" >"${worktree_path}/${path}"
+  runner_exec "repo-practices git add candidate path" \
+    -- git -C "$worktree_path" add "$path"
+}
+
 rp_git_remote_slug_for_dir() {
   local repo_dir="$1"
   local remote_url
@@ -6263,7 +6294,7 @@ rp_apply_candidate_fixes_via_api() {
 
   if (( rp_dry_run )); then
     for path in "${paths[@]}"; do
-      rp_log_warn "[dry-run] ${slug}: would add or update ${path} in ${rp_candidate_batch_branch}"
+      rp_log_warn "[dry-run] ${slug}: would $(rp_candidate_fix_verb "$slug" "$path") ${path} in ${rp_candidate_batch_branch}"
     done
     rp_log_warn "[dry-run] ${slug}: would open one PR for ${#paths[@]} file(s) (unless a candidate PR is already open)"
     return 0
@@ -6691,8 +6722,8 @@ rp_candidate_pr_rollout_notice() {
 
 rp_apply_candidate_fix_stack() {
   local slug="$1"
-  local repo_dir default_branch worktree_path key key_slug path content message single_message
-  local branch created_any path_dir status
+  local repo_dir default_branch worktree_path key key_slug path message single_message
+  local branch created_any status
   local show_ref_exit_code diff_exit_code quoted_wt
   local pr_number pr_list_exit_code pr_edit_exit_code pr_body
   local pr_body_file mktemp_exit_code open_pr_url open_pr_exit_code
@@ -6714,7 +6745,7 @@ rp_apply_candidate_fix_stack() {
 
   if (( rp_dry_run )); then
     for path in "${paths[@]}"; do
-      rp_log_warn "[dry-run] ${slug}: would add or update ${path} in ${rp_candidate_batch_branch}"
+      rp_log_warn "[dry-run] ${slug}: would $(rp_candidate_fix_verb "$slug" "$path") ${path} in ${rp_candidate_batch_branch}"
     done
     rp_log_warn "[dry-run] ${slug}: would open one PR for ${#paths[@]} file(s) (unless a candidate PR is already open)"
     return 0
@@ -6770,17 +6801,7 @@ rp_apply_candidate_fix_stack() {
     key_slug="${key%%|*}"
     [[ "$key_slug" == "$slug" ]] || continue
     path="${rp_candidate_fix_paths[$key]}"
-    content="${rp_candidate_fix_contents[$key]}"
-    if [[ "$content" == "$rp_candidate_delete_marker" ]]; then
-      runner_exec "repo-practices git rm candidate path" \
-        -- git -C "$worktree_path" rm --force --quiet --ignore-unmatch -- "$path"
-      continue
-    fi
-    path_dir="$(dirname "${worktree_path}/${path}")"
-    mkdir -p "$path_dir"
-    printf '%s\n' "$content" >"${worktree_path}/${path}"
-    runner_exec "repo-practices git add candidate path" \
-      -- git -C "$worktree_path" add "$path"
+    rp_stage_candidate_file "$worktree_path" "$path" "${rp_candidate_fix_contents[$key]}"
   done
   diff_exit_code=0
   runner_exec "repo-practices git diff cached quiet" --probe \
@@ -7848,56 +7869,60 @@ rp_apply_classic_main_protection() {
     -X PUT "repos/${slug}/branches/main/protection"
 }
 
-# Prints the workflow path. Exit 1 when neither workflow exists, 2 on a GitHub API error (#800).
-rp_dependabot_auto_merge_workflow_path() {
+# Prints every Dependabot auto-merge workflow path that exists, one per line (both supported file
+# names can exist at once). Exit 1 when neither exists, 2 on a GitHub API error (#800).
+rp_dependabot_auto_merge_workflow_paths() {
   local slug="$1"
-  local name path_ec
+  local name path_ec found=0
 
   for name in dependabot-auto-merge.yml auto-merge-dependabot.yml; do
     path_ec=0
     rp_gh_path_check "$slug" ".github/workflows/${name}" || path_ec=$?
     if (( path_ec == 0 )); then
-      printf '%s' ".github/workflows/${name}"
-      return 0
-    fi
-    if (( path_ec == 2 )); then
+      printf '%s\n' ".github/workflows/${name}"
+      found=1
+    elif (( path_ec == 2 )); then
       return 2
     fi
   done
-  return 1
+  (( found == 1 )) || return 1
+  return 0
 }
 
 # The org no longer carries a Dependabot auto-merge workflow. Its `pull_request_target` trigger is
 # restricted by default on public repositories (GitHub's default policy for pull_request_target:
 # https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target), and
 # Dependabot only opens PRs here: dep-updater or the owner lands them. A leftover workflow is a
-# SUGGEST (the repo is not red), and --apply-fix queues its deletion in the candidate PR.
+# SUGGEST (the repo is not red), and --apply-fix queues the deletion of each one in the candidate
+# PR. It runs for every repo of a full audit, whether or not the repo has a merge queue.
 # Returns 1 only when the workflow lookup itself fails (a GitHub API error).
 rp_check_dependabot_auto_merge_retired() {
   local slug="$1"
-  local workflow=''
-  local workflow_ec=0
+  local workflows=''
+  local workflow workflow_ec=0
 
-  workflow="$(rp_dependabot_auto_merge_workflow_path "$slug")" || workflow_ec=$?
+  workflows="$(rp_dependabot_auto_merge_workflow_paths "$slug")" || workflow_ec=$?
   if (( workflow_ec == 2 )); then
     rp_log_gh_api_fail "$slug" 'could not read the dependabot auto-merge workflow'
     return 1
   fi
-  if (( workflow_ec != 0 )) || [[ -z "$workflow" ]]; then
+  if (( workflow_ec != 0 )) || [[ -z "$workflows" ]]; then
     return 0
   fi
-  if [[ "$rp_apply_fix" -eq 1 ]]; then
-    rp_queue_candidate_file_delete "$slug" "$workflow" \
-      'chore: remove the dependabot auto-merge workflow (pull_request_target is restricted)'
-  fi
-  if [[ "$rp_suggest" -eq 1 ]]; then
-    rp_log_suggest \
-      "${slug}: remove ${workflow} (Dependabot only opens PRs; GitHub restricts pull_request_target" \
-      "on public repos by default); refresh with --apply-fix, which deletes it"
-  fi
+  while IFS= read -r workflow; do
+    [[ -n "$workflow" ]] || continue
+    if [[ "$rp_apply_fix" -eq 1 ]]; then
+      rp_queue_candidate_file_delete "$slug" "$workflow" \
+        'chore: remove the dependabot auto-merge workflow (pull_request_target is restricted)'
+    fi
+    if [[ "$rp_suggest" -eq 1 ]]; then
+      rp_log_suggest \
+        "${slug}: remove ${workflow} (Dependabot only opens PRs; GitHub restricts pull_request_target" \
+        "on public repos by default); refresh with --apply-fix, which deletes it"
+    fi
+  done <<<"$workflows"
   return 0
 }
-
 rp_fetch_workflow_file_names() {
   local slug="$1"
   local response
@@ -9423,10 +9448,6 @@ rp_validate_graphite_workflows() {
     fail=1
   fi
 
-  if ! rp_check_dependabot_auto_merge_retired "$slug"; then
-    fail=1
-  fi
-
   return "$fail"
 }
 
@@ -10069,11 +10090,6 @@ rp_check_github_merge_queue() {
       fi
       repo_fail=1
     fi
-  fi
-
-  # Dependabot auto-merge is retired: a leftover workflow is a SUGGEST and --apply-fix deletes it.
-  if ! rp_check_dependabot_auto_merge_retired "$slug"; then
-    repo_fail=1
   fi
 
   if [[ "$repo_fail" -eq 0 ]]; then
@@ -11672,6 +11688,9 @@ rp_check_one_repo() {
       total_fail=$(( total_fail + 1 ))
     fi
     if ! rp_check_branch_hygiene "$slug"; then
+      total_fail=$(( total_fail + 1 ))
+    fi
+    if ! rp_check_dependabot_auto_merge_retired "$slug"; then
       total_fail=$(( total_fail + 1 ))
     fi
     if ! rp_check_license_metadata "$slug"; then

@@ -199,7 +199,8 @@ Operator-oriented copy of this table also lives in [README.md](README.md#github-
 | `protect-main` ruleset | yes | yes | Squash-only + GitHub `merge_queue` (`SQUASH`) + `required_signatures` + `pull_request` `require_code_owner_review` (with an `OrganizationAdmin` bypass) on `refs/heads/main` when GitHub MQ, Release Please, or strict onboarding; a missing `required_signatures` FAILS in every mode (signed commits are enforced org-wide, repository-helpers#782); a missing `require_code_owner_review` FAILS `--new-repo` / `--strict-onboarding` and SUGGESTs routine `--all` / `--suggest`; `--apply-fix` adds them; `require_code_owner_review` present without the `OrganizationAdmin` bypass FAILS always (repository-helpers#609, #626) |
 | Classic `main` protection | yes | — | CODEOWNERS reviews, CI contexts; no Graphite-only push restrictions (GitHub MQ profile) |
 | Main HEAD commit verification | yes | — | Default-branch HEAD reports `commit.verification.verified` (bot authors skipped); an unverified HEAD FAILS in every mode, and unverified human commits among the last 20 on the default branch are reported as a SUGGEST (history is immutable, so they age out as signed commits land); no `--apply-fix` — re-sign and re-push (repository-helpers#609, #782) |
-| GitHub merge queue wiring | yes | yes | `protect-main` `merge_queue`, `ci.yml` `merge_group`, no Dependabot auto-merge workflow (retired, see "Dependabot opens PRs, it does not merge them"): a leftover one is a SUGGEST and `--apply-fix` deletes it |
+| GitHub merge queue wiring | yes | yes | `protect-main` `merge_queue`, `ci.yml` `merge_group` |
+| Dependabot auto-merge retired | yes | — | SUGGEST-only: a leftover `.github/workflows/dependabot-auto-merge.yml` or `auto-merge-dependabot.yml` is reported (the repo is not red) and `--apply-fix` queues its deletion in the candidate PR, one file each; Dependabot only opens PRs, and `pull_request_target` is restricted on public repos by default (see "Dependabot opens PRs, it does not merge them"); a GitHub API error reading the workflow FAILS |
 | Workflow file extensions | yes | — | `.github/workflows/*` use `.yml` (not `.yaml`) |
 | Branch cleanup workflows | yes | — | `cleanup-branch-on-merge.yml`, `cleanup-merged-branches.yml`, canonical `merged-pr-closer.yml` |
 | License / copyright / CODEOWNERS | yes | — | Top-level LICENSE with copyright notice; `.github/CODEOWNERS` with org owner |
@@ -408,14 +409,13 @@ Repositories with `/.github/workflows/release-please.yml` must use **squash merg
 
 ### GitHub merge queue
 
-Org default is GitHub’s native merge queue. The checker validates `protect-main` `merge_queue` (`SQUASH`) and `ci.yml` `merge_group`; a leftover Dependabot auto-merge workflow is a SUGGEST (see "Dependabot opens PRs, it does not merge them").
+Org default is GitHub’s native merge queue. The checker validates `protect-main` `merge_queue` (`SQUASH`) and `ci.yml` `merge_group`.
 
 | Check | Org repos (GitHub MQ) |
 | --- | --- |
 | `protect-main` `merge_queue` (`SQUASH`) | required |
 | Graphite App bypass on `protect-main` | not required (remove leftover bypass via `--apply-fix`) |
 | `ci.yml` `merge_group` trigger | required |
-| No `dependabot-auto-merge.yml` | a leftover workflow is a SUGGEST; `--apply-fix` deletes it |
 | Classic `main` protection (org standard) | required (no Graphite-only push restrictions) |
 | Label `merge-it` / `merge-mq` | leftover only — harmless; do not use to land PRs |
 
