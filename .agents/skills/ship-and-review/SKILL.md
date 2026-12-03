@@ -95,7 +95,7 @@ Exit **10** (`CI_FAILED`) is **coding-agent ownership**, not operator give-up â€
 
 1. Read the failure report from `post-pr-submission-checks` (or the loopâ€™s stderr CI lines / `gh run view <id> --log-failed`).
 2. Fix in the stack worktree; run `scripts/dev/pre-pr-checks`.
-3. Commit the fix (stage the named files, never `git add -A`), then push with `scripts/dev/submit-stack` (or `gh stack submit --auto --open --remote origin` for a bare push). `--open` marks every layer's PR ready, so while another layer of the stack is unfinished push with `scripts/dev/submit-stack --no-open` (or the bare command without `--open`, then `scripts/dev/post-pr-submission-checks --pr <n> --allow-draft`) and the unfinished layers stay drafts; mark only the repaired PR ready with `gh pr ready <n>` once it has passed its quality gates.
+3. Commit the fix (stage the named files, never `git add -A`), then push with `scripts/dev/submit-stack` (or `gh stack submit --auto --open --remote origin` for a bare push). `--open` marks every layer's PR ready, so while another layer of the stack is unfinished push with `scripts/dev/submit-stack --no-open` (or the bare command without `--open`, then `scripts/dev/post-pr-submission-checks --pr <n> --allow-draft`) and the unfinished layers stay drafts; mark only the repaired PR ready with `gh pr ready <n>` once it has passed its quality gates (a layer that was already ready stays ready when pushed without `--open`: run `gh pr ready <n> --undo` first when the repair must stay a draft).
 4. Re-run `scripts/dev/post-pr-submission-checks --pr <n>` until green (add `--allow-draft` while the PR is still a draft after a `--no-open` repair, or the check stops at `PR is draft` before it waits for CI).
 5. Resume `./scripts/wait-for-agent-review loop --pr <n>`.
 
@@ -199,7 +199,7 @@ Batch resolve threads and replied issue comments / review bodies:
 
 **Never** resolve via raw GraphQL/API without a human reply first.
 
-Then: commit the fix (named files), `scripts/dev/pre-pr-checks`, push with `scripts/dev/submit-stack`, **`scripts/dev/post-pr-submission-checks --pr <n>`** (wait for green CI; fix failures from the agent log report if red), and **start the next iteration**.
+Then: commit the fix (named files), `scripts/dev/pre-pr-checks`, push with `scripts/dev/submit-stack`, **`scripts/dev/post-pr-submission-checks --pr <n>`** (add `--allow-draft` while the PR is still a draft after a `--no-open` push; wait for green CI; fix failures from the agent log report if red), and **start the next iteration**.
 
 ### Restack when BEHIND (exit 4)
 

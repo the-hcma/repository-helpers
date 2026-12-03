@@ -290,7 +290,7 @@ Invocation and flags: [`github-repo-lint`](#github-repo-lint). The audit covers 
 | `protect-main` `require_code_owner_review` | yes* | yes | Ruleset enforces CODEOWNER review (matching classic protection), with an `OrganizationAdmin` bypass (`bypass_mode: pull_request`) so the org owner can still land PRs (*missing rule FAILS `--new-repo` / `--strict-onboarding`, SUGGESTs routine `--all` / `--suggest`; rule present without the bypass FAILS always; `--apply-fix` adds both — repository-helpers#626) |
 | Main HEAD commit verification | yes | — | Default-branch HEAD reports `commit.verification.verified` (bot authors skipped); an unverified HEAD FAILS in every mode, and unverified human commits among the last 20 are a SUGGEST; no `--apply-fix` — repository-helpers#609, #782 |
 | Classic `main` protection | yes | — | CODEOWNERS reviews, CI contexts; no Graphite-only push restrictions (GitHub MQ profile) |
-| GitHub merge queue wiring | yes | yes | `protect-main` `merge_queue`, `ci.yml` `merge_group`, dependabot auto-merge via `gh pr merge --auto` when `dependabot.yml` exists |
+| GitHub merge queue wiring | yes | yes | `protect-main` `merge_queue`, `ci.yml` `merge_group`, no Dependabot auto-merge workflow (retired: a leftover one is a SUGGEST and `--apply-fix` deletes it) |
 | Workflow file extensions | yes | — | `.github/workflows/*` use `.yml` (not `.yaml`) |
 | Branch cleanup workflows | yes | — | `cleanup-branch-on-merge.yml`, `cleanup-merged-branches.yml`, canonical `merged-pr-closer.yml` |
 | License / copyright / CODEOWNERS | yes | — | Top-level LICENSE with copyright notice; `.github/CODEOWNERS` with org owner |
