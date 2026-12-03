@@ -50,6 +50,8 @@ scripts/ensure-pr-conventional-title --pr <n>
 
 **Multi-layer stacks (`gh-stack`):** `gh stack submit --auto` opens a PR per branch in one call. `stacking_tool_submit` (used by `scripts/dev/submit-stack`) automatically checks **every** PR currently in the stack after that submit — not just the branch you happened to submit from — via `scripts/lib/stacking-tool`'s `stacking_tool_ensure_stack_conventional_titles`. A non-compliant title on any layer that cannot be auto-derived fails the submit. Fix one layer by hand with `scripts/ensure-pr-conventional-title --pr <n>`.
 
+`--open` marks every layer's PR ready for review, not only the one you push. A push that repairs CI or answers review therefore runs `scripts/dev/submit-stack --no-open`, or push the bare command without `--open`, while another layer is unfinished, so that layer stays a draft (repository-helpers#900).
+
 ### GitHub body formatting
 
 Multi-paragraph issue/PR bodies and comments: write a temp file, lint, then `--body-file` — see `.agents/rules/github-content-formatting.md` and `scripts/lint-github-markdown`. For issues use `scripts/gh-issue create|edit` (lint runs before the API call). Do not hand-wrap paragraphs across short physical lines — GitHub’s issue/PR UI hard-breaks on a lone newline.
