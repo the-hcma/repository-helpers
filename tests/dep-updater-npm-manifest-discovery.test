@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# Regression tests for npm manifest discovery (#910).
+#
+# detect_ecosystem used to look only at immediate children (`*/package.json`) and, when more than
+# one project was found, skipped npm without saying so. A Python-first repo whose only package.json
+# sits two levels down (scripts/diagrams/package.json) was therefore never scanned. Now:
+#
+#   1. npm_nested_manifest_dirs finds a package.json at any depth, from origin/main, the work tree
+#      or (outside git) the file system, and drops dependency, build and fixture directories.
+#   2. More than one project is never skipped silently: detect_ecosystem logs one
+#      `NOTE: NPM_MANIFESTS_SKIPPED` line naming every path.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+updater_script="${script_dir}/../scripts/dep-updater"
+readonly updater_script
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# Stubs for the runner wrappers: drop the label and the optional --probe, run the command.
+# shellcheck disable=SC2317,SC2329  # called from the sourced helpers
+runner_exec() { shift; if [[ "${1:-}" == --probe ]]; then shift; fi; if [[ "${1:-}" == -- ]]; then shift; fi; "$@"; }
+# shellcheck disable=SC2317,SC2329
+runner_exec_stdout() { runner_exec "$@"; }
+# shellcheck disable=SC1090
+source <(awk '/^dep_runner_git_c_stdout\(\)/,/^}$/' "$updater_script")
+# shellcheck disable=SC1090
+source <(awk '/^npm_nested_manifest_dirs\(\)/,/^}$/' "$updater_script")
+# shellcheck disable=SC1090
+source <(awk '/^npm_select_nested_project\(\)/,/^}$/' "$updater_script")
+log_lines=()
+# shellcheck disable=SC2317,SC2329  # called from the sourced helper
+log() { log_lines+=("$*"); }
+
+# make_repo <name> <file>...: a committed repo whose origin/main is HEAD.
+make_repo() {
+  local -r name="$1"
+  shift
+  local -r dir="${work}/${name}"
+  local f
+  mkdir -p "$dir"
+  git -C "$dir" init -q -b main
+  git -C "$dir" config user.email t@example.com
+  git -C "$dir" config user.name t
+  git -C "$dir" config commit.gpgsign false
+  for f in "$@"; do
+    mkdir -p "${dir}/$(dirname "$f")"
+    printf '{}\n' >"${dir}/${f}"
+  done
+  git -C "$dir" add -A
+  git -C "$dir" commit -q -m fixture
+  git -C "$dir" update-ref refs/remotes/origin/main HEAD
+  printf '%s' "$dir"
+}
+
+# check_dirs <description> <expected comma list> <dir> <ref>
+check_dirs() {
+  local got
+  got="$(npm_nested_manifest_dirs "$3" "$4" | paste -sd, -)"
+  if [[ "$got" == "$2" ]]; then
+    pass_case "$1"
+  else
+    fail_case "$1 (expected [$2], got [$got])"
+  fi
+}
+
+printf '\n=== behavioural: npm_nested_manifest_dirs finds manifests at any depth ===\n'
+
+repo="$(make_repo deep uv.lock scripts/diagrams/package.json)"
+check_dirs "a sole package.json two levels down is found on origin/main" 'scripts/diagrams' "$repo" origin/main
+check_dirs "the same manifest is found in the work tree" 'scripts/diagrams' "$repo" worktree
+
+repo="$(make_repo last-entry uv.lock web/package.json zzz)"
+check_dirs "an immediate child that is not the last ls-tree entry is found" 'web' "$repo" origin/main
+
+repo="$(make_repo three a/package.json b/c/package.json docs/site/package.json)"
+check_dirs "every project is listed when there are several" 'a,b/c,docs/site' "$repo" origin/main
+
+repo="$(make_repo excluded web/node_modules/x/package.json vendor/y/package.json \
+  tests/fixtures/app/package.json e2e/__fixtures__/p/package.json build/package.json \
+  x/dist/package.json web/package.json)"
+check_dirs "dependency, build and fixture directories are not projects" 'web' "$repo" origin/main
+
+repo="$(make_repo nearmiss uv.lock foo-package.json package.jsonx)"
+check_dirs "names that only resemble package.json give nothing" '' "$repo" origin/main
+
+repo="${work}/nogit"
+mkdir -p "${repo}/tools/gen" "${repo}/node_modules/q"
+printf '{}\n' >"${repo}/tools/gen/package.json"
+printf '{}\n' >"${repo}/node_modules/q/package.json"
+check_dirs "outside git the file system is searched and node_modules is skipped" 'tools/gen' "$repo" worktree
+
+repo="$(make_repo workspace web/package.json web/packages/ui/package.json web/e2e/package.json)"
+check_dirs "a manifest under another project is still listed, nesting is not membership" \
+  'web/e2e,web,web/packages/ui' "$repo" origin/main
+
+repo="$(make_repo quoted 'sp"ace/package.json' web/package.json)"
+check_dirs "a git-quoted path is not matched as a project" 'web' "$repo" origin/main
+quoted_err="$(npm_nested_manifest_dirs "$repo" origin/main 2>&1 >/dev/null)"
+if [[ "$quoted_err" == *'NOTE: NPM_MANIFEST_PATH_QUOTED'* ]]; then
+  pass_case "a git-quoted manifest path is named on stderr, not dropped silently"
+else
+  fail_case "a git-quoted manifest path is named on stderr, not dropped silently (got [$quoted_err])"
+fi
+
+repo="$(make_repo unicode 'démo/package.json')"
+check_dirs "a non-ASCII directory name is read unquoted" 'démo' "$repo" origin/main
+
+printf '\n=== behavioural: npm_select_nested_project chooses or reports ===\n'
+
+repo="$(make_repo select-one uv.lock scripts/diagrams/package.json)"
+has_npm=0
+npm_project_prefix=''
+log_lines=()
+npm_select_nested_project "$repo" origin/main
+if [[ "$has_npm" == 1 && "$npm_project_prefix" == 'scripts/diagrams' \
+  && "${log_lines[*]}" == '[npm] Using nested package.json at: scripts/diagrams/package.json' ]]; then
+  pass_case "a sole manifest two levels down enables npm with its multi-segment prefix"
+else
+  fail_case "a sole manifest two levels down enables npm (has_npm=$has_npm prefix=$npm_project_prefix log=${log_lines[*]})"
+fi
+
+repo="$(make_repo select-many a/package.json b/package.json docs/site/package.json)"
+has_npm=0
+npm_project_prefix=''
+log_lines=()
+select_err="$(npm_select_nested_project "$repo" origin/main 2>&1 >/dev/null)"
+npm_select_nested_project "$repo" origin/main 2>/dev/null
+expected_note='NOTE: NPM_MANIFESTS_SKIPPED reason=multiple_projects count=3 paths=a/package.json,b/package.json,docs/site/package.json'
+if [[ "$has_npm" == 0 && -z "$npm_project_prefix" && "$select_err" == "$expected_note" ]]; then
+  pass_case "several projects leave npm off and print one NPM_MANIFESTS_SKIPPED line on stderr naming every path"
+else
+  fail_case "several projects print the skip note (has_npm=$has_npm err=$select_err)"
+fi
+
+repo="$(make_repo select-shallow web/package.json docs/site/package.json tests/e2e/package.json)"
+has_npm=0
+npm_project_prefix=''
+select_err="$(npm_select_nested_project "$repo" origin/main 2>&1 >/dev/null)"
+npm_select_nested_project "$repo" origin/main 2>/dev/null
+expected_note='NOTE: NPM_MANIFESTS_SKIPPED reason=deeper_than_selected selected=web/package.json count=2 paths=docs/site/package.json,tests/e2e/package.json'
+if [[ "$has_npm" == 1 && "$npm_project_prefix" == 'web' && "$select_err" == "$expected_note" ]]; then
+  pass_case "a lone immediate project wins and every deeper manifest is named as not scanned"
+else
+  fail_case "a lone immediate project wins and deeper ones are named (has_npm=$has_npm prefix=$npm_project_prefix err=$select_err)"
+fi
+
+repo="$(make_repo select-independent tools/package.json tools/diagrams/package.json)"
+has_npm=0
+npm_project_prefix=''
+select_err="$(npm_select_nested_project "$repo" origin/main 2>&1 >/dev/null)"
+if [[ "$select_err" == *'selected=tools/package.json count=1 paths=tools/diagrams/package.json'* ]]; then
+  pass_case "an inner manifest under the selected project is reported, not dropped without a word"
+else
+  fail_case "an inner manifest under the selected project is reported (err=$select_err)"
+fi
+
+repo="$(make_repo select-none uv.lock)"
+has_npm=0
+log_lines=()
+npm_select_nested_project "$repo" origin/main
+if [[ "$has_npm" == 0 && ${#log_lines[@]} -eq 0 ]]; then
+  pass_case "no manifest leaves npm off with nothing logged"
+else
+  fail_case "no manifest leaves npm off with nothing logged (has_npm=$has_npm log=${log_lines[*]})"
+fi
+
+printf '\n=== static: detect_ecosystem delegates to the helper ===\n'
+
+detect_body="$(awk '/^detect_ecosystem\(\)/,/^}$/' "$updater_script")"
+# shellcheck disable=SC2016  # the pattern is literal source text, not an expansion
+if grep -qF 'npm_select_nested_project "$dir" "$detect_ref"' <<<"$detect_body"; then
+  pass_case "detect_ecosystem selects the nested project through npm_select_nested_project"
+else
+  fail_case "detect_ecosystem selects the nested project through npm_select_nested_project"
+fi
+
+test_summary
