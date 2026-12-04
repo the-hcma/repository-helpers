@@ -148,7 +148,7 @@ Daily timer (optional): `scripts/setup-secret-audit` installs `secret-audit.serv
 | --- | --- | --- |
 | `scripts/dev/approve-pending-deployments` | Approve WAITING GitHub environments (`github-repo-lint`, `dep-updater`) | `scripts/dev/approve-pending-deployments --pr <n>` |
 | `scripts/dev/post-pr-submission-checks` | Poll required checks; print agent-friendly failure logs | `scripts/dev/post-pr-submission-checks --pr <n>` |
-| `scripts/dev/pre-pr-checks` | Detect-first local CI (shellcheck, tests, Python/TS/Rust when present; secret-scan when adopted; CodeRabbit CLI review when `cr` is installed) | from `.worktrees/<stack>-wt`: `scripts/dev/pre-pr-checks` |
+| `scripts/dev/pre-pr-checks` | Detect-first local CI (shellcheck, tests, Python/TS/Rust when present; secret-scan and `e2e-smoke` when the repo ships the wrapper; CodeRabbit CLI review when `cr` is installed) | from `.worktrees/<stack>-wt`: `scripts/dev/pre-pr-checks` |
 | `scripts/dev/coderabbit-cli-review` | Optional pre-push review with the CodeRabbit CLI (`cr`): own allowance, findings fail (or are answered with a logged `--decline`), each head once (max 2 per branch), a connection error is retried once and then skipped, never `--use-credits`; also the `coderabbit-cli` job of `pre-pr-checks` when `cr` is installed | `scripts/dev/coderabbit-cli-review` (after committing) |
 | `scripts/dev/model-review` | Pre-push review by a model other than the author: findings gate (logged `--decline`), each head once, incremental, at most 8 heads per branch; also the `model-review` job of `pre-pr-checks` when a reviewer command is available | `scripts/dev/model-review` (after committing) |
 | `scripts/dev/start-development` | Prune/sync; create or resume a stack worktree | `scripts/dev/start-development --worktree my-change --no-interactive` |
@@ -374,6 +374,8 @@ scripts/dev/submit-stack           # pre-pr-checks + stack submit + CI wait
 ```
 
 `pre-pr-checks` plans a **secret-scan** job when `.github/ci/secret-scan` or `scripts/dev/secret-scan` exists. That is the submit-path gate; CI `secret-scan` still runs after push for triage. Skip only with `PRE_PR_CHECKS_SKIP=secret-scan`. Org-wide / historical deep scans are tracked separately (repository-helpers#509).
+
+`pre-pr-checks` also plans an optional **e2e-smoke** job when `.github/ci/e2e-smoke` exists (repository-helpers#921). It runs that wrapper exactly as CI does, against the working tree of the stack worktree, and a non-zero exit fails the gate. The wrapper checks its own prerequisites (for example a container runtime) and says what to install. It may write screenshots, traces and logs under `$E2E_SMOKE_ARTIFACTS`, and a failing run prints that path. It is the slowest job, so `PRE_PR_CHECKS_JOBS` applies. The gate skips it, and logs why, when the branch diff holds only documentation (Markdown, reStructuredText, licence text, images under `docs/`) or with `PRE_PR_CHECKS_SKIP=e2e-smoke`. A repo without the wrapper gets no job and no output.
 
 End-to-end ship (submit + CI + agent review loop):
 

@@ -18,6 +18,10 @@ Before **`scripts/dev/submit-stack`** or opening a PR in this repository:
 
 Bare submit without a successful pre-pr-checks run is not acceptable unless the user explicitly overrides.
 
+## End-to-end smoke test (when the repo ships it)
+
+When the repo has `.github/ci/e2e-smoke`, `pre-pr-checks` plans an `e2e-smoke` job that runs it on the branch's own code. Do not open the PR while it fails. A missing prerequisite (such as a container runtime) is a failure with a message, not a skip. A failing run prints the `e2e-smoke artifacts:` path: read the screenshots and logs there. The gate skips the job, and logs why, for a docs-only diff. Use `PRE_PR_CHECKS_SKIP=e2e-smoke` only when the change cannot affect the product, and say so in the PR.
+
 ## Apply formatters before check (required)
 
 `pre-pr-checks` is **check-only** by default (e.g. `ruff format --check`, `cargo fmt -- --check`). After review-fix edits — especially string literals — **apply** formatters first, then run the gate:
