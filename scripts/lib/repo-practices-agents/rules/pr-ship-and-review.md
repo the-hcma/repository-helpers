@@ -56,6 +56,8 @@ Wait for CI:
 "${rh}/scripts/dev/post-pr-submission-checks" --pr <n>
 ```
 
+Run it bare once the PR is ready for review. While the PR is still a draft (an initial submit of a stack with an unfinished layer leaves every layer a draft, because `--open` is off), run it as `"${rh}/scripts/dev/post-pr-submission-checks" --pr <n> --allow-draft`, otherwise it stops at `PR is draft` before it waits for CI. The draft state is temporary: a layer stays a draft only while another layer is unfinished, and it is marked ready with `gh pr ready <n>` before it ships, so a repo rule that says PRs are published and the bare check passes after every push holds for every PR that ships.
+
 If stderr shows `NOTE: GITHUB_RATE_LIMIT_*`, the helpers are waiting on GitHub API quota reset — let them finish (do not treat as a hard local failure mid-wait).
 
 `--auto` / publish-generated PR titles are derived from the branch name (or a single commit subject), **not** always from Conventional Commits. Before the review loop or merge, verify/set the PR title to a Conventional Commits header whenever the repo's squash-merge config makes the PR title the release-please signal (`squash_merge_commit_title=PR_TITLE`, `squash_merge_commit_message=BLANK`):
