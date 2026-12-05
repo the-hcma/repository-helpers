@@ -1,0 +1,42 @@
+# Signed commits: what is enforced and where it can be bypassed
+
+Every commit of a pull request must show "Verified" on GitHub. `scripts/dev/check-signed-commits` is the one implementation of that check.
+
+## Two different guarantees
+
+- **Every commit on `main` is Verified.** `protect-main` `required_signatures` gives this on its own. With squash merging, GitHub creates and signs the commit that lands, so it says nothing about whether the PR's commits were signed.
+- **Every PR commit shows Verified:** it was signed with a key registered to the committer's GitHub account, or created and signed by GitHub itself (web editor, some bots). This has to be checked on the PR, before it merges. It says who made a commit, not that the code is safe: code-owner review is what judges the code.
+
+## Enforcement points for PR commits
+
+| Where | What runs | What it does not cover |
+| --- | --- | --- |
+| CI `signed commits` job on a pull request, part of the required `shellcheck + tests` check (#927) | The check, on every PR commit | A PR can edit its own copy of the workflow or the script |
+| The same job in the merge queue | The check, on the queue's range | It sees only the squash commits GitHub made, not the PR's commits, so it adds no protection for them |
+| `scripts/dev/merge-stack` (#929) | The check as it is on freshly fetched `main`, on every PR that would land | See below |
+
+## Run the main checkout's merge-stack
+
+Run it from the PR's worktree, but take the script from the main checkout, so a PR that edits `merge-stack` does not decide how it is judged:
+
+```bash
+"${REPOSITORY_HELPERS_DIR:-$HOME/work/ai/repository-helpers}/scripts/dev/merge-stack" --pr <n>
+```
+
+The main checkout must be on an up-to-date `main` (`scripts/dev/start-development --refresh`). This is an instruction, not an enforced rule: an edited script cannot be trusted to guard itself.
+
+## Known gaps
+
+- GitHub's merge button and a hand-run `gh pr merge` skip `merge-stack`.
+- `gh stack merge` cannot be pinned to the checked head.
+- A push made after auto-merge is enabled is not re-checked by `merge-stack`; only the CI job sees it.
+- A lower PR of a stack can change between its check and `gh stack merge`.
+- The check reads a PR's commit list between two reads of its head, so a head that moved away and back during the listing would not be noticed.
+- Anyone who can change or bypass the repository rules can bypass all of this.
+
+Until server-side enforcement exists (#932), code-owner review is the backstop: read any change to `ci.yml`, `merge-stack` or `check-signed-commits` closely, especially from a fork.
+
+## Open work
+
+- #928: extend the check to the other repositories of the organization.
+- #932: a required check reported by a separate GitHub App, which a PR cannot edit.
