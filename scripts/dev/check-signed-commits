@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# scripts/dev/check-signed-commits — fail when GitHub does not report a commit as verified.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # runner-bootstrap begins the session for runner_exec calls
+source "${script_dir}/../lib/runner-bootstrap"
+# shellcheck disable=SC1091  # sourced at runtime; CI shellcheck does not use -x
+# shellcheck source=scripts/lib/github-api-rate-limit
+source "${script_dir}/../lib/github-api-rate-limit"
+
+# The pull request and compare endpoints list at most this many commits in one answer.
+readonly csc_max_commits=250
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  scripts/dev/check-signed-commits --repo OWNER/NAME --pr <number> --head <sha>
+  scripts/dev/check-signed-commits --repo OWNER/NAME --base <sha> --head <sha>
+  scripts/dev/check-signed-commits --help
+
+Fail unless GitHub reports every commit as verified: all commits of a pull request
+(--pr, forks included), or the commits of a range (--base, as in a merge queue).
+--head must be among the listed commits and, with --pr, still be the PR's head, so a PR
+that moved is never passed.
+
+Exit codes: 0 all verified, 1 at least one unverified commit,
+2 usage error or the commits could not be read completely.
+USAGE
+}
+
+fail_read() {
+  printf 'ERROR: SIGNED_COMMITS_UNREADABLE %s\n' "$1" >&2
+  exit 2
+}
+
+# Fail unless the pull request's head is still --head: after an ordinary push the old head
+# stays among the commits, so finding it in the list is not enough. Sets total.
+read_pr_at_head() {
+  local answer
+  answer="$(github_api_exec_with_rate_limit_retry "signed-commits pr" -- gh api "repos/${repo}/pulls/${pr}" --jq '"\(.commits) \(.head.sha)"')" \
+    || fail_read "pr=${pr} detail=cannot read the pull request"
+  total="${answer%% *}"
+  [[ "${answer#* }" == "$head" ]] || fail_read "pr=${pr} head=${head} detail=the pull request head moved"
+}
+
+repo='' pr='' base='' head=''
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --repo | --pr | --base | --head)
+      [[ $# -ge 2 ]] || { printf 'ERROR: %s requires an argument\n' "$1" >&2; exit 2; }
+      case "$1" in
+        --repo) repo="$2" ;;
+        --pr) pr="$2" ;;
+        --base) base="$2" ;;
+        --head) head="$2" ;;
+      esac
+      shift 2
+      ;;
+    *)
+      printf 'ERROR: unknown argument: %s (see --help)\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
+sha_re='^[0-9a-f]{40}$'
+readonly sha_re
+if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ || ! "$head" =~ $sha_re ]]; then
+  printf 'ERROR: --repo OWNER/NAME and a full --head SHA are required (see --help)\n' >&2
+  exit 2
+fi
+if [[ "$pr" =~ ^[1-9][0-9]*$ && -z "$base" ]]; then
+  :
+elif [[ -z "$pr" && "$base" =~ $sha_re ]]; then
+  :
+else
+  printf 'ERROR: give exactly one of --pr <number> or --base <sha> (see --help)\n' >&2
+  exit 2
+fi
+
+row='.sha + " " + (.commit.verification.verified | tostring) + " " + (.commit.verification.reason // "unknown")'
+total=''
+rows=''
+if [[ -n "$pr" ]]; then
+  read_pr_at_head
+  rows="$(github_api_exec_with_rate_limit_retry "signed-commits pr commits" -- gh api --paginate "repos/${repo}/pulls/${pr}/commits?per_page=100" --jq ".[] | ${row}")" \
+    || fail_read "pr=${pr} detail=cannot list its commits"
+  # Again after the listing, to catch a push made while it was read.
+  read_pr_at_head
+else
+  answer="$(github_api_exec_with_rate_limit_retry "signed-commits compare" -- gh api "repos/${repo}/compare/${base}...${head}" --jq ".total_commits, (.commits[] | ${row})")" \
+    || fail_read "range=${base}...${head} detail=cannot compare"
+  total="${answer%%$'\n'*}"
+  rows="${answer#"$total"}"
+  rows="${rows#$'\n'}"
+fi
+
+[[ "$total" =~ ^[1-9][0-9]*$ ]] || fail_read "detail=unexpected commit count '${total}'"
+(( total <= csc_max_commits )) \
+  || fail_read "commits=${total} detail=more than ${csc_max_commits}; GitHub does not list them all"
+
+listed=0
+unverified=0
+head_seen=0
+while read -r sha verified reason; do
+  [[ -n "$sha" ]] || continue
+  listed=$((listed + 1))
+  [[ "$sha" != "$head" ]] || head_seen=1
+  if [[ "$verified" != 'true' ]]; then
+    unverified=$((unverified + 1))
+    printf 'ERROR: UNSIGNED_COMMIT sha=%s reason=%s\n' "$sha" "$reason" >&2
+  fi
+done <<<"$rows"
+
+(( listed == total )) || fail_read "detail=listed ${listed} of ${total} commits"
+(( head_seen == 1 )) || fail_read "head=${head} detail=head is not among the listed commits"
+
+if (( unverified > 0 )); then
+  cat >&2 <<'HELP'
+Every commit must show "Verified" on GitHub. Set up a signing key and register it:
+https://docs.github.com/en/authentication/managing-commit-signature-verification
+Then re-sign the branch and push it again:
+  $ git rebase --exec 'git commit --amend --no-edit -S' origin/main
+  $ git push --force-with-lease
+HELP
+  exit 1
+fi
+printf 'signed-commits: ok (%s verified commit(s))\n' "$listed"
