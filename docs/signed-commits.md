@@ -20,17 +20,22 @@ Every commit of a pull request must show "Verified" on GitHub. `scripts/dev/chec
 Run it from the PR's worktree, but take the script from the main checkout, so a PR that edits `merge-stack` does not decide how it is judged:
 
 ```bash
-"${REPOSITORY_HELPERS_DIR:-$HOME/work/ai/repository-helpers}/scripts/dev/merge-stack" --pr <n>
+"${REPOSITORY_HELPERS_DIR:-$HOME/work/ai/repository-helpers}"/scripts/dev/merge-stack --pr <n>
 ```
 
-The main checkout must be on an up-to-date `main` (`scripts/dev/start-development --refresh`). This is an instruction, not an enforced rule: an edited script cannot be trusted to guard itself.
+Refresh that checkout first, from inside it, because a stale copy merges without the current check:
+
+```bash
+cd "${REPOSITORY_HELPERS_DIR:-$HOME/work/ai/repository-helpers}" && scripts/dev/start-development --refresh
+```
+
+Both are instructions, not enforced rules: an old or edited script cannot be trusted to guard itself.
 
 ## Known gaps
 
 - GitHub's merge button and a hand-run `gh pr merge` skip `merge-stack`.
-- `gh stack merge` cannot be pinned to the checked head.
+- `gh stack merge` cannot be pinned to a head. `merge-stack` reads every head of the stack again just before it, which narrows the window but does not close it.
 - A push made after auto-merge is enabled is not re-checked by `merge-stack`; only the CI job sees it.
-- A lower PR of a stack can change between its check and `gh stack merge`.
 - The check reads a PR's commit list between two reads of its head, so a head that moved away and back during the listing would not be noticed.
 - Anyone who can change or bypass the repository rules can bypass all of this.
 
