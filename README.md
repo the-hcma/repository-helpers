@@ -14,6 +14,7 @@ Run scripts from a clone of this repo (paths below are relative to the repo root
 | --- | --- |
 | [`dep-updater`](#dep-updater) | Stacked dependency update PRs for one repo (or batch across clones) |
 | [`dep-updater-batch-run`](#dep-updater-batch-run) | Daily `dep-updater --batch --all` + email report (systemd entry point) |
+| [`desloppify`](#desloppify) | Local + CI diff-scoped code-quality ratchet via `desloppify` (canonical org helper) |
 | [`github-repo-lint`](#github-repo-lint) | Audit / onboard org repos against practices (merge queue, workflows, …) |
 | [`secret-scan`](#secret-scanning) | Local + CI gitleaks scan for leaked credentials (canonical org helper) |
 | [`secret-audit`](#secret-audit-deep-scan) | TruffleHog deep scan (full git history); intake marker + periodic org sweep |
@@ -106,6 +107,26 @@ Requires an authenticated `gh` CLI and `jq`. Merge-queue-only subset: `scripts/c
 
 Every GitHub call made through `github_api_exec_with_rate_limit_retry` (all of `scripts/lib/repo-practices`, the agent-review loop, `scripts/gh-api`) first passes `github_api_pace_gate`, which coordinates every process on the host through one state directory (`~/scratch/repository-helpers/github-api-state` by default): a shared `blocked_until` that any caller's rate-limit wait raises, the last observed core quota (read from real response headers, because `GET /rate_limit` reports a wrong core figure on some accounts), a minimum spacing between call starts, and a call counter. The gate stops at a quota reserve and waits for the real reset instead of failing, and it fails open with one NOTE if the state directory or lock is unusable. The lock is `flock` where available (Linux) with an atomic `mkdir` fallback. Environment: `GITHUB_API_PACING=0` disables the gate, `GITHUB_API_STATE_DIR` relocates the state, `GITHUB_API_MIN_INTERVAL_MS` (default 100), `GITHUB_API_QUOTA_RESERVE` (default 200) and `GITHUB_API_QUOTA_TTL_S` (default 30) tune it, and `GITHUB_API_PACE_LOCK=mkdir` forces the portable lock even where `flock` exists. Calls that are not `gh api`/`gh pr` (`gh auth status`, `gh stack`) are not paced.
 
+### Desloppify
+
+Opt-in code-quality gating uses [`desloppify`](https://pypi.org/project/desloppify/), wrapped by the canonical library `scripts/lib/ci-desloppify` (copied into consumer repos as `.github/ci/desloppify`). By default it runs in diff-scoped `ratchet` mode — comparing open T3/T4 findings on changed files between `DESLOPPIFY_BASE` (default: merge-base with `origin/main` or `main` locally, `pull_request.base.sha` in CI) and `HEAD` — so repositories can adopt it without a large upfront cleanup.
+
+```bash
+# Run the ratchet locally against the current repo or another clone
+scripts/dev/desloppify
+scripts/dev/desloppify /path/to/other-repo
+
+# Full-repo scan with objective profile
+scripts/dev/desloppify --mode full --profile objective /path/to/other-repo
+
+# Consumer repos that adopted the CI wrapper
+bash .github/ci/desloppify
+```
+
+`ci-desloppify` pins an exact PyPI release (`ci_desloppify_version`), installs it into an isolated cached virtualenv under `~/.cache/repository-helpers/venvs/desloppify-<ver>` via `uv` (with `python3 -m venv` fallback), auto-detects languages (`pyproject.toml`, `package.json`/`tsconfig.json`, `Cargo.toml`, `Package.swift`), and emits a `SKIPPED:` notice with exit 0 on unsupported repos or non-code diffs. Per-repo overrides live in `.github/ci/desloppify.json` (`mode`, `profile`, `min_tier`, `excludes`, `ignored_detectors`, `allowlist`, `languages`) so consumer repos never need to modify `.github/ci/desloppify`.
+
+`pre-pr-checks` plans a `desloppify` job automatically when `.github/ci/desloppify` is present in the check-root (escape hatch: `PRE_PR_CHECKS_SKIP=desloppify`). Pin freshness against PyPI's 9-day release-age gate is provided by `scripts/lib/ci-desloppify-policy`; the standard PR CI job template is `scripts/lib/repo-practices-workflows/ci-desloppify-job.snippet` ([#925](https://github.com/the-hcma/repository-helpers/issues/925)).
+
 ### Secret scanning
 
 Org secret detection is **gitleaks**, wrapped by the canonical library `scripts/lib/ci-secret-scan` (copied into consumer repos as `.github/ci/secret-scan` and synced via `github-repo-lint`). CI runs it on every PR as a post-push triage job; it is **not** currently a required merge-queue status check.
@@ -147,6 +168,7 @@ Daily timer (optional): `scripts/setup-secret-audit` installs `secret-audit.serv
 | Script | Purpose | Typical invocation |
 | --- | --- | --- |
 | `scripts/dev/approve-pending-deployments` | Approve WAITING GitHub environments (`github-repo-lint`, `dep-updater`) | `scripts/dev/approve-pending-deployments --pr <n>` |
+| `scripts/dev/desloppify` | Run the canonical `desloppify` quality gate locally (ratchet or full mode) | `scripts/dev/desloppify [--mode full] [repo_dir]` |
 | `scripts/dev/post-pr-submission-checks` | Poll required checks; print agent-friendly failure logs | `scripts/dev/post-pr-submission-checks --pr <n>` |
 | `scripts/dev/pre-pr-checks` | Detect-first local CI (shellcheck, tests, Python/TS/Rust when present; secret-scan when adopted; CodeRabbit CLI review when `cr` is installed) | from `.worktrees/<stack>-wt`: `scripts/dev/pre-pr-checks` |
 | `scripts/dev/coderabbit-cli-review` | Optional pre-push review with the CodeRabbit CLI (`cr`): own allowance, findings fail (or are answered with a logged `--decline`), each head once (max 2 per branch), a connection error is retried once and then skipped, never `--use-credits`; also the `coderabbit-cli` job of `pre-pr-checks` when `cr` is installed | `scripts/dev/coderabbit-cli-review` (after committing) |
