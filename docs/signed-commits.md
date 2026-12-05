@@ -34,7 +34,7 @@ Both are instructions, not enforced rules: an old or edited script cannot be tru
 ## Known gaps
 
 - GitHub's merge button and a hand-run `gh pr merge` skip `merge-stack`.
-- `gh stack merge` cannot be pinned to a head. `merge-stack` reads every head of the stack again just before it, which narrows the window but does not close it.
+- `gh stack merge` cannot be pinned to a head. With more than one open PR, `merge-stack` reads every head again just before it, which narrows the window but does not close it.
 - A push made after auto-merge is enabled is not re-checked by `merge-stack`; only the CI job sees it.
 - The check reads a PR's commit list between two reads of its head, so a head that moved away and back during the listing would not be noticed.
 - Anyone who can change or bypass the repository rules can bypass all of this.
