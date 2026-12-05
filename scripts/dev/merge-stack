@@ -23,6 +23,12 @@
 # one NOTE: MERGE_STACK_DIRECT line saying why, and confirms the PR is MERGED before reporting success. A stacked
 # PR never takes this path; it keeps using gh stack merge.
 #
+# Before anything merges, every PR that would land must have only commits GitHub reports as verified
+# (repository-helpers#929). The check (scripts/dev/check-signed-commits) and its libraries are taken from
+# main of the checkout merge-stack lives in, freshly fetched, never from the working tree, so a PR cannot
+# weaken the check that judges it. The merge is pinned to the head that was checked (not possible for
+# gh stack merge). Unverified or unreadable commits, or a main that cannot be fetched, refuse the merge.
+#
 # It never pipes the merge command through tail/head: the command's own exit status and output are shown,
 # and it confirms the PR is merged or queued (autoMergeRequest / merge queue entry) before reporting
 # success, so a failed enqueue cannot be mistaken for a pending merge. With --wait it then polls until the
@@ -54,6 +60,32 @@ source "${script_dir}/../lib/github-api-rate-limit"
 # Referenced below; assigned readonly in scripts/lib/stacking-tool.
 # shellcheck disable=SC2154
 : "${stacking_tool_value_gh_stack}" "${stacking_tool_value_graphite}"
+
+# The trusted copy of the check while one is loaded; removed on every exit, interrupts included.
+trusted_root=""
+trusted_dir=""
+trusted_ref=""
+
+drop_trusted_check() {
+  # The runner records the command it is waiting for; after an interrupt that is the check itself.
+  local -r running="${_runner_active_pid:-}"
+
+  [[ -n "$trusted_dir" ]] || return 0
+  # Stop it before removing the files it runs from.
+  if [[ "$running" =~ ^[1-9][0-9]*$ ]]; then
+    kill "$running" 2>/dev/null || true
+    wait "$running" 2>/dev/null || true
+  fi
+  runner_exec "merge-stack drop trusted ref" --probe --timeout 20 -- git -C "$trusted_root" update-ref -d "$trusted_ref" || true
+  # A leftover temp directory must not change the exit status.
+  rm -rf "${trusted_dir:?}" || printf 'merge-stack: NOTE: could not remove %s\n' "$trusted_dir" >&2
+  trusted_dir=""
+}
+
+# Chains the EXIT trap runner-bootstrap installed; INT and TERM exit so that it runs.
+trap 'drop_trusted_check; _runner_bootstrap_on_exit' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 pr_number=""
 repo_arg=""
@@ -261,6 +293,96 @@ ready_state() {
   printf '%s' "${state:-UNKNOWN}"
 }
 
+# checked_head — the head commit the signature check passed on; plain merges are pinned to it.
+checked_head=""
+
+# run_trusted_signed_check <scripts-parent-dir> <slug> <pr> <head> — one PR against main's copy of the check.
+run_trusted_signed_check() {
+  runner_exec_stdout "merge-stack signed commits ${3}" --timeout 600 -- \
+    bash "${1}/scripts/dev/check-signed-commits" --repo "$2" --pr "$3" --head "$4"
+}
+
+# exit_if_interrupted <status> — runner_exec handles Ctrl-C itself and only returns a status, so an interrupt
+# is passed on here instead of being read as a failed check.
+exit_if_interrupted() {
+  if (( $1 == 130 || $1 == 143 )); then
+    exit "$1"
+  fi
+}
+
+# load_trusted_check — fetch main of trusted_root into trusted_ref and unpack its scripts into trusted_dir.
+load_trusted_check() {
+  runner_exec "merge-stack fetch trusted main" --timeout 120 -- git -C "$trusted_root" fetch --quiet --no-tags origin "+refs/heads/main:${trusted_ref}" || return
+  runner_exec "merge-stack archive trusted scripts" --timeout 60 -- git -C "$trusted_root" archive --format=tar "--output=${trusted_dir}/scripts.tar" "$trusted_ref" scripts || return
+  runner_exec "merge-stack unpack trusted scripts" --timeout 60 -- tar --extract "--file=${trusted_dir}/scripts.tar" "--directory=${trusted_dir}" || return
+  [[ -f "${trusted_dir}/scripts/dev/check-signed-commits" ]]
+}
+
+# require_signed_commits <head-or-empty> <pr>... — refuse (exit 2) unless every commit of every named PR is
+# verified. With an empty head each PR's current head is read; the check itself refuses a head that moved.
+require_signed_commits() {
+  local -r expected_head="$1"
+  shift
+  local slug target head status=0 failed='' i
+  local -a checked_prs=() checked_heads=()
+  local -a repo_flags=()
+
+  if [[ -n "$repo_arg" ]]; then
+    repo_flags=(--repo "$repo_arg")
+  fi
+  slug="${repo_arg:-$(local_slug)}"
+  trusted_root="$(cd "${script_dir}/../.." && pwd)"
+  trusted_dir="$(mktemp -d)"
+  # A ref of this run's own: FETCH_HEAD is overwritten by any other fetch in the same checkout.
+  trusted_ref="refs/merge-stack/trusted-main-$$"
+  if [[ "$slug" != */* ]]; then
+    failed='the repository could not be resolved'
+  else
+    load_trusted_check || status=$?
+    exit_if_interrupted "$status"
+    if (( status != 0 )); then
+      failed="the check could not be loaded from main of ${trusted_root}"
+    fi
+  fi
+  if [[ -z "$failed" ]]; then
+    for target in "$@"; do
+      head="$expected_head"
+      if [[ -z "$head" ]]; then
+        head="$(gh_read "merge-stack gh pr view ${target} head" pr view "$target" "${repo_flags[@]+"${repo_flags[@]}"}" --json headRefOid --jq '.headRefOid')" || { exit_if_interrupted "$?"; head=''; }
+      fi
+      if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
+        failed="could not read the head commit of PR #${target}"
+        break
+      fi
+      run_trusted_signed_check "$trusted_dir" "$slug" "$target" "$head" || status=$?
+      exit_if_interrupted "$status"
+      if (( status != 0 )); then
+        failed="PR #${target} did not pass the signed-commit check (see above)"
+        break
+      fi
+      checked_head="$head"
+      checked_prs+=("$target")
+      checked_heads+=("$head")
+    done
+  fi
+  # A stack takes several checks and gh stack merge cannot be pinned, so every head is read again at the end:
+  # a push made while a later PR was being checked is refused.
+  if [[ -z "$failed" ]] && (( ${#checked_prs[@]} > 1 )); then
+    for i in "${!checked_prs[@]}"; do
+      head="$(gh_read "merge-stack gh pr view ${checked_prs[i]} head again" pr view "${checked_prs[i]}" "${repo_flags[@]+"${repo_flags[@]}"}" --json headRefOid --jq '.headRefOid')" || { exit_if_interrupted "$?"; head=''; }
+      if [[ "$head" != "${checked_heads[i]}" ]]; then
+        failed="the head of PR #${checked_prs[i]} moved (or could not be read again) after its commits were checked"
+        break
+      fi
+    done
+  fi
+  drop_trusted_check
+  if [[ -n "$failed" ]]; then
+    printf 'ERROR: merge-stack: %s; nothing was merged\n' "$failed" >&2
+    exit 2
+  fi
+}
+
 # plan_plain_merge — prints the gh pr merge flags that fit how the repository enqueues, read from GitHub:
 #   merge queue on the base branch → "--auto" (the queue decides the method; GitHub ignores a method flag there
 #                                    and only prints that the strategy is set by the queue)
@@ -425,8 +547,8 @@ enqueue_directly() {
   [[ -n "$node_id" && "$node_id" != 'null' ]] || return 1
   # shellcheck disable=SC2016  # $id is a GraphQL variable, not a shell expansion
   github_api_exec_with_rate_limit_retry "merge-stack gh enqueue ${pr_number}" -- timeout 60 gh api graphql \
-    -f query='mutation($id: ID!) { enqueuePullRequest(input: {pullRequestId: $id}) { mergeQueueEntry { id } } }' \
-    -f id="$node_id"
+    -f query='mutation($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { id } } }' \
+    -f id="$node_id" -f head="$checked_head"
 }
 
 # confirm_landed <stacked> — true once the PR shows as merged, auto-merge requested, or (stacked) merged or
@@ -474,7 +596,8 @@ confirm_merged() {
 
 main() {
   local state is_draft stacked=0 direct=0 checks_note merge_rc=0 merge_out tool open_pr open_prs merge_state landed_rc queue_rc plain_flags
-  local -a repo_flags=()
+  local pin_flag=''
+  local -a repo_flags=() stack_prs=()
 
   parse_args "$@"
   if [[ -n "$repo_arg" ]]; then
@@ -524,6 +647,8 @@ main() {
           ;;
       esac
     done <<<"$open_prs"
+    mapfile -t stack_prs <<<"$open_prs"
+    require_signed_commits '' "${stack_prs[@]}"
     printf 'merge-stack: PR #%s is the top of a gh stack: gh stack merge (auto-merge is not available for stacked PRs)\n' \
       "$pr_number"
     runner_exec "merge-stack gh stack merge" --timeout 180 -- gh stack merge --yes --squash || merge_rc=$?
@@ -536,17 +661,26 @@ main() {
     if [[ "$plain_flags" == 'direct' ]]; then
       direct=1
       require_direct_not_stacked "$tool"
+      # The signature check takes a while, so it runs first: the check state is then read right before the merge.
+      require_signed_commits '' "$pr_number"
       require_direct_ready
+      if [[ "$direct_head_oid" != "$checked_head" ]]; then
+        printf 'ERROR: merge-stack: the head of PR #%s moved after its commits were checked; nothing was merged\n' "$pr_number" >&2
+        exit 2
+      fi
       checks_note=''
       if [[ "$direct_checks" == 'none' ]]; then
         checks_note=' checks=none'
       fi
       printf 'NOTE: MERGE_STACK_DIRECT pr=#%s repo=%s reason=no-queue-no-auto-merge%s\n' \
         "$pr_number" "${repo_arg:-$(local_slug)}" "$checks_note"
-      plain_flags="--squash --match-head-commit ${direct_head_oid}"
+      plain_flags='--squash'
+    else
+      require_signed_commits '' "$pr_number"
     fi
-    printf 'merge-stack: PR #%s is not in a stack: gh pr merge %s\n' "$pr_number" "$plain_flags"
-    merge_out="$(runner_sh_stdout "merge-stack gh pr merge ${pr_number}" --timeout 180 -- "exec gh pr merge $(printf '%q' "$pr_number") ${repo_arg:+--repo $(printf '%q' "$repo_arg")} ${plain_flags} 2>&1")" || merge_rc=$?
+    pin_flag="--match-head-commit ${checked_head}"
+    printf 'merge-stack: PR #%s is not in a stack: gh pr merge %s %s\n' "$pr_number" "$plain_flags" "$pin_flag"
+    merge_out="$(runner_sh_stdout "merge-stack gh pr merge ${pr_number}" --timeout 180 -- "exec gh pr merge $(printf '%q' "$pr_number") ${repo_arg:+--repo $(printf '%q' "$repo_arg")} ${plain_flags} ${pin_flag} 2>&1")" || merge_rc=$?
     printf '%s\n' "$merge_out"
     if (( merge_rc != 0 )) && [[ "$plain_flags" == '--auto' && "$merge_out" == *'Auto merge is not allowed for this repository'* ]]; then
       printf 'merge-stack: auto-merge is off in this repository, so gh could not enqueue; enqueueing PR #%s directly (cli/cli#13398)\n' \

@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# Shared setup for the tests/merge-stack*.test files: the fixture checkout, the fake gh and run_merge.
+# The caller sets script_dir and has run test_init.
+# shellcheck disable=SC2154  # script_dir comes from the caller
+# shellcheck disable=SC2034  # the fixtures are read by the test files that source this
+
+# assert_eq <label> <actual> <expected>
+assert_eq() {
+  if [[ "$2" == "$3" ]]; then
+    pass_case "$1"
+  else
+    printf '  expected [%s], got [%s]\n' "$3" "$2" >&2
+    fail_case "$1"
+  fi
+}
+
+work_dir="$(mktemp -d)"
+readonly work_dir
+trap 'rm -rf "${work_dir}"' EXIT
+
+# merge-stack takes the signature check from main of the checkout it lives in, so the tests run a copy of
+# it from a fixture checkout whose origin is a local bare repository.
+helpers="${work_dir}/helpers"
+mkdir -p "${helpers}"
+cp -R "${script_dir}/../scripts" "${helpers}/scripts"
+git -C "${helpers}" init --quiet --initial-branch=main
+git -C "${helpers}" add scripts
+git -C "${helpers}" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit --quiet -m fixture
+git clone --quiet --bare "${helpers}" "${work_dir}/helpers-origin.git"
+git -C "${helpers}" remote add origin "${work_dir}/helpers-origin.git"
+merge_stack="${helpers}/scripts/dev/merge-stack"
+readonly merge_stack
+fake_bin="${work_dir}/bin"
+gh_log="${work_dir}/gh.log"
+mkdir -p "${fake_bin}"
+
+# merge-stack reads the stacking-tool marker and the origin of the directory it runs in, so every case runs
+# from a fixture clone instead of whatever directory the test was started from.
+fixture_repo="${work_dir}/clone"
+mkdir -p "${fixture_repo}/.github"
+git -C "${fixture_repo}" init --quiet
+git -C "${fixture_repo}" remote add origin https://github.com/the-hcma/example.git
+printf 'gh-stack\n' >"${fixture_repo}/.github/stacking-tool"
+
+# Fake gh. `gh pr view` applies the caller's --jq to the PR fixture; `gh stack view --json` prints the
+# stack fixture (or fails like gh does outside a stack); the merge commands log and exit as told.
+cat >"${fake_bin}/gh" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${FAKE_GH_LOG}"
+case "$1 $2" in
+  'pr view')
+    if [[ "$*" == *'--json headRefOid --jq .headRefOid' ]]; then
+      reads=$(( $(cat "${FAKE_GH_LOG}.heads" 2>/dev/null || printf 0) + 1 ))
+      printf '%s' "${reads}" >"${FAKE_GH_LOG}.heads"
+      if [[ -n "${FAKE_HEAD_MOVES_AFTER_READS:-}" ]] && (( reads > FAKE_HEAD_MOVES_AFTER_READS )); then
+        printf '%s\n' fedcba9876543210fedcba9876543210fedcba98
+        exit 0
+      fi
+      printf '%s\n' 0123456789abcdef0123456789abcdef01234567
+      exit 0
+    fi
+    filter='.'
+    args=("$@")
+    for ((i = 0; i < ${#args[@]}; i++)); do
+      if [[ "${args[$i]}" == '--jq' ]]; then filter="${args[$((i + 1))]}"; fi
+    done
+    if [[ "${filter}" == '.state' && -n "${FAKE_MERGED_AFTER_STATE_READS:-}" ]]; then
+      reads=$(( $(cat "${FAKE_GH_LOG}.reads" 2>/dev/null || printf 0) + 1 ))
+      printf '%s' "${reads}" >"${FAKE_GH_LOG}.reads"
+      if (( reads > FAKE_MERGED_AFTER_STATE_READS )); then
+        printf 'MERGED\n'
+        exit 0
+      fi
+    fi
+    if [[ "${filter}" == *'statusCheckRollup'* && -n "${FAKE_HEAD_MOVES_ON_READ:-}" ]]; then
+      snaps=$(( $(cat "${FAKE_GH_LOG}.snaps" 2>/dev/null || printf 0) + 1 ))
+      printf '%s' "${snaps}" >"${FAKE_GH_LOG}.snaps"
+      if (( snaps == FAKE_HEAD_MOVES_ON_READ )); then
+        sed 's/0123456789abcdef0123456789abcdef01234567/fedcba9876543210fedcba9876543210fedcba98/' "${FAKE_PR_FIXTURE}" | exec jq -r "${filter}"
+      fi
+    fi
+    exec jq -r "${filter}" "${FAKE_PR_FIXTURE}"
+    ;;
+  'api --paginate')
+    [[ -z "${FAKE_LIST_FAIL:-}" ]] || exit 1
+    [[ -z "${FAKE_LIST_EMPTY:-}" ]] || exit 0
+    if [[ -n "${FAKE_TERM_IN_CHECK:-}" ]]; then
+      # The trusted ref name ends in merge-stack's pid: interrupt it while the check is running.
+      ref="$(git -C "${FAKE_TERM_IN_CHECK}" for-each-ref --format='%(refname)' refs/merge-stack)"
+      kill "-${FAKE_SIGNAL:-TERM}" "${ref##*-}"
+    fi
+    printf '0123456789abcdef0123456789abcdef01234567 %s %s\n' "${FAKE_VERIFIED:-true}" "${FAKE_VERIFY_REASON:-valid}"
+    ;;
+  'api repos/'*)
+    if [[ "$2" == */pulls/* ]]; then
+      printf '1 0123456789abcdef0123456789abcdef01234567\n'
+      exit 0
+    fi
+    if [[ "$*" == *'default_branch'* ]]; then
+      [[ -z "${FAKE_DEFAULT_BRANCH_FAIL:-}" ]] || exit 1
+      printf '%s\n' "${FAKE_DEFAULT_BRANCH:-main}"
+      exit 0
+    fi
+    [[ -z "${FAKE_SETUP_FAIL:-}" ]] || exit 1
+    printf '%s\n' "${FAKE_ALLOW_AUTO:-true}"
+    exit 0
+    ;;
+  'api graphql')
+    if [[ "$*" == *'enqueuePullRequest'* ]]; then
+      exit "${FAKE_ENQUEUE_RC:-0}"
+    fi
+    if [[ "$*" == *'mergeQueue(branch'* ]]; then
+      [[ -z "${FAKE_SETUP_FAIL:-}" ]] || exit 1
+      if (( ${FAKE_QUEUE_RULES:-0} > 0 )); then printf 'MQ_fake\n'; fi
+      exit 0
+    fi
+    calls=$(( $(cat "${FAKE_GH_LOG}.queue" 2>/dev/null || printf 0) + 1 ))
+    printf '%s' "${calls}" >"${FAKE_GH_LOG}.queue"
+    if [[ -n "${FAKE_QUEUE_FAIL_AFTER:-}" ]] && (( calls > FAKE_QUEUE_FAIL_AFTER )); then
+      exit 1
+    fi
+    if [[ -n "${FAKE_IN_QUEUE_CALLS:-}" ]] && (( calls > FAKE_IN_QUEUE_CALLS )); then
+      printf 'false\n'
+      exit 0
+    fi
+    printf '%s\n' "${FAKE_IN_QUEUE:-false}"
+    exit 0
+    ;;
+  'stack view')
+    if [[ -n "${FAKE_STACK_FAIL_AFTER:-}" ]]; then
+      views=$(( $(cat "${FAKE_GH_LOG}.views" 2>/dev/null || printf 0) + 1 ))
+      printf '%s' "${views}" >"${FAKE_GH_LOG}.views"
+      if (( views > FAKE_STACK_FAIL_AFTER )); then
+        printf 'timed out\n' >&2
+        exit 1
+      fi
+    fi
+    if [[ -n "${FAKE_NO_STACK:-}" ]]; then
+      printf 'current branch is not part of a stack\n' >&2
+      exit 2
+    fi
+    cat "${FAKE_STACK_FIXTURE}"
+    ;;
+  'stack merge')
+    printf 'stack merge output\n'
+    exit "${FAKE_STACK_MERGE_RC:-0}"
+    ;;
+  'pr merge')
+    printf '%s\n' "${FAKE_PR_MERGE_OUT:-pr merge output}"
+    if [[ -n "${FAKE_MERGE_MARKS_MERGED:-}" && "${FAKE_PR_MERGE_RC:-0}" == 0 ]]; then
+      printf '%s' "${FAKE_MERGED_JSON}" >"${FAKE_PR_FIXTURE}"
+    fi
+    exit "${FAKE_PR_MERGE_RC:-0}"
+    ;;
+esac
+exit 0
+FAKE
+chmod +x "${fake_bin}/gh"
+
+head_sha='0123456789abcdef0123456789abcdef01234567'
+pr_open='{"headRefOid":"0123456789abcdef0123456789abcdef01234567","state":"OPEN","mergeStateStatus":"CLEAN","isDraft":false,"autoMergeRequest":null,"mergedAt":null,"baseRefName":"main"}'
+pr_queued='{"state":"OPEN","mergeStateStatus":"CLEAN","isDraft":false,"autoMergeRequest":{"enabledAt":"x"},"mergedAt":null}'
+pr_checks_green='{"headRefOid":"0123456789abcdef0123456789abcdef01234567","state":"OPEN","mergeStateStatus":"CLEAN","isDraft":false,"autoMergeRequest":null,"mergedAt":null,"statusCheckRollup":[{"conclusion":"SUCCESS"},{"state":"SUCCESS"},{"conclusion":"SKIPPED"},{"conclusion":"NEUTRAL"}],"baseRefName":"main"}'
+pr_checks_failing='{"headRefOid":"0123456789abcdef0123456789abcdef01234567","state":"OPEN","mergeStateStatus":"CLEAN","isDraft":false,"autoMergeRequest":null,"mergedAt":null,"statusCheckRollup":[{"conclusion":"SUCCESS"},{"conclusion":"FAILURE"}],"baseRefName":"main"}'
+pr_checks_pending='{"headRefOid":"0123456789abcdef0123456789abcdef01234567","state":"OPEN","mergeStateStatus":"CLEAN","isDraft":false,"autoMergeRequest":null,"mergedAt":null,"statusCheckRollup":[{"conclusion":"SUCCESS"},{"conclusion":"","status":"IN_PROGRESS"}],"baseRefName":"main"}'
+pr_merged='{"state":"MERGED","mergeStateStatus":"UNKNOWN","isDraft":false,"autoMergeRequest":null,"mergedAt":"2026-10-19T00:00:00Z"}'
+stack_json='{"branches":[{"name":"a","pr":{"number":10},"isQueued":true},{"name":"b","pr":{"number":11},"isQueued":true}]}'
+stack_unqueued_json='{"branches":[{"name":"a","pr":{"number":10},"isQueued":false},{"name":"b","pr":{"number":11},"isQueued":false}]}'
+printf '%s' "${stack_json}" >"${work_dir}/stack.json"
+
+# run_merge <pr-json> [env assignments…] -- <merge-stack args…>
+run_merge() {
+  local -r pr_json="$1"
+  shift
+  local -a envs=()
+  while [[ "$1" != '--' ]]; do
+    envs+=("$1")
+    shift
+  done
+  shift
+  printf '%s' "${pr_json}" >"${work_dir}/pr.json"
+  : >"${gh_log}"
+  rm -f "${gh_log}.views" "${gh_log}.reads" "${gh_log}.queue" "${gh_log}.snaps" "${gh_log}.heads"
+  rc=0
+  out="$(cd "${fixture_repo}" && env --default-signal=INT PATH="${fake_bin}:${PATH}" MERGE_STACK_POLL_INTERVAL_S=0 MERGE_STACK_RETRY_SLEEP_S=0 FAKE_GH_LOG="${gh_log}" FAKE_PR_FIXTURE="${work_dir}/pr.json" \
+    FAKE_STACK_FIXTURE="${work_dir}/stack.json" "${envs[@]+"${envs[@]}"}" \
+    bash "${merge_stack}" "$@" 2>&1)" || rc=$?
+}
+# A repository with neither a merge queue nor auto-merge, where a merge command marks the PR merged.
+direct_envs=(FAKE_NO_STACK=1 FAKE_QUEUE_RULES=0 FAKE_ALLOW_AUTO=false FAKE_MERGE_MARKS_MERGED=1 "FAKE_MERGED_JSON=${pr_merged}")
