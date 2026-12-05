@@ -23,10 +23,10 @@ Run it from the PR's worktree, but take the script from the main checkout, so a 
 "${REPOSITORY_HELPERS_DIR:-$HOME/work/ai/repository-helpers}"/scripts/dev/merge-stack --pr <n>
 ```
 
-Refresh that checkout first, from inside it, because a stale copy merges without the current check:
+Refresh that checkout first, because a stale copy merges without the current check. The subshell keeps you in the PR's worktree, and the last command fails if that checkout's scripts are not those of `main`, even when the refresh reported success. Set `REPOSITORY_HELPERS_DIR` if the checkout is not at the default path:
 
 ```bash
-cd "${REPOSITORY_HELPERS_DIR:-$HOME/work/ai/repository-helpers}" && scripts/dev/start-development --refresh
+(cd "${REPOSITORY_HELPERS_DIR:-$HOME/work/ai/repository-helpers}" && scripts/dev/start-development --refresh) && git -C "${REPOSITORY_HELPERS_DIR:-$HOME/work/ai/repository-helpers}" fetch origin main && git -C "${REPOSITORY_HELPERS_DIR:-$HOME/work/ai/repository-helpers}" diff --quiet FETCH_HEAD -- scripts
 ```
 
 Both are instructions, not enforced rules: an old or edited script cannot be trusted to guard itself.
