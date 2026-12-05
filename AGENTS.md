@@ -301,7 +301,7 @@ Create or repair ruleset + classic settings with `scripts/github-repo-lint --rep
 
 - `protect-main` includes a `merge_queue` rule (`SQUASH`)
 - `ci.yml` triggers on `merge_group` (and ignores `gh-readonly-queue/**` pushes when needed)
-- Merge with `scripts/dev/merge-stack --pr <n>` once the user explicitly confirms: it picks `gh stack merge --yes --squash` (a PR in a gh stack cannot use auto-merge), the merge queue, or auto-merge for the repository's setup
+- Merge with `${REPOSITORY_HELPERS_DIR:-$HOME/work/ai/repository-helpers}/scripts/dev/merge-stack --pr <n>` once the user explicitly confirms: it picks `gh stack merge --yes --squash` (a PR in a gh stack cannot use auto-merge), the merge queue, or auto-merge for the repository's setup
 - Do **not** use the `merge-it` label to land PRs — leftover labels are harmless noise and are ignored by dep-updater
 
 Disable org repos in [Graphite merge queue settings](https://app.graphite.com/settings/merge-queue) so Graphite does not also try to land PRs. Graphite **stacking** (`gt`) is retired, and a leftover `graphite` marker in `.github/stacking-tool` is refused by the tooling and flagged by the audit.
