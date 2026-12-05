@@ -1628,6 +1628,19 @@ else
 fi
 git -C "$e2e_fix" reset -q --hard HEAD
 
+# A docs file whose name holds a tab is still documentation: the raw path is classified, not git's quoted form.
+git -C "$e2e_fix" checkout -q main
+git -C "$e2e_fix" checkout -q -b tab-branch
+printf '# notes\n' >"${e2e_fix}/docs-release"$'\t'"notes.md"
+git -C "$e2e_fix" add -A
+git -C "$e2e_fix" commit -q -m 'docs with a tab in the name'
+prec_detect_profile "$e2e_fix" 2>"$e2e_err"
+if [[ "$(prec_format_planned_jobs)" != *e2e-smoke* ]] && grep -qF 'skip job (docs-only diff): e2e-smoke' "$e2e_err"; then
+  pass_case 'e2e-smoke: a docs path with a tab in its name is classified by its raw name'
+else
+  fail_case 'e2e-smoke: a tab in a docs file name must not defeat the docs-only skip'
+fi
+
 # PRE_PR_CHECKS_SKIP=e2e-smoke: skipped, with a logged reason.
 PRE_PR_CHECKS_SKIP=e2e-smoke prec_detect_profile "$e2e_fix" 2>"$e2e_err"
 planned="$(PRE_PR_CHECKS_SKIP=e2e-smoke prec_format_planned_jobs)"
@@ -1640,12 +1653,13 @@ rm -f "$e2e_err"
 rm -rf "$e2e_fix"
 
 # A licence file with an .mdx suffix is application content, not documentation.
-if prec_path_is_docs_only 'src/routes/LICENSE.mdx' || prec_path_is_docs_only 'LICENSE.mdx'; then
-  fail_case 'e2e-smoke: LICENSE.mdx must not count as documentation'
-elif prec_path_is_docs_only 'LICENSE.txt' && prec_path_is_docs_only 'docs/a/b/diagram.png'; then
-  pass_case 'e2e-smoke: LICENSE.mdx is not documentation, LICENSE.txt and nested docs images are'
+if prec_path_is_docs_only 'src/routes/LICENSE.mdx' || prec_path_is_docs_only 'LICENSE.mdx' \
+  || prec_path_is_docs_only 'src/LICENSE.go' || prec_path_is_docs_only '.github/workflows/LICENSE.yml'; then
+  fail_case 'e2e-smoke: only plain licence text may count as documentation'
+elif prec_path_is_docs_only 'LICENSE' && prec_path_is_docs_only 'sub/LICENSE.txt' && prec_path_is_docs_only 'docs/a/b/diagram.png'; then
+  pass_case 'e2e-smoke: LICENSE, LICENSE.txt and nested docs images are documentation, LICENSE.go/.yml/.mdx are not'
 else
-  fail_case 'e2e-smoke: LICENSE.txt and nested docs images must count as documentation'
+  fail_case 'e2e-smoke: LICENSE, LICENSE.txt and nested docs images must count as documentation'
 fi
 
 printf '\n=== behavioural: e2e-smoke runner (#921) ===\n'
@@ -1689,7 +1703,7 @@ rm -rf "${e2e_tmp:?}"/*
 printf '#!/usr/bin/env bash\nexit 1\n' >"${e2e_run}/.github/ci/e2e-smoke"
 e2e_rc=0
 e2e_out="$(TMPDIR="$e2e_tmp" prec_run_e2e_smoke "$e2e_run" 2>&1)" || e2e_rc=$?
-if [[ "$e2e_rc" -eq 1 ]] && ! grep -qE '^e2e-smoke artifacts: /' <<<"$e2e_out" \
+if [[ "$e2e_rc" -eq 1 ]] && ! grep -qE '^[[:space:]]*e2e-smoke artifacts: /' <<<"$e2e_out" \
   && compgen -G "${e2e_tmp}/*/*/e2e-smoke/*" >/dev/null; then
   pass_case 'e2e-smoke: a failing wrapper with no artifacts prints no path and keeps its layout run directory'
 else
@@ -1708,40 +1722,54 @@ else
   fail_case "e2e-smoke: missing prerequisite (rc=${e2e_rc})\n${e2e_out}"
 fi
 
-# A TERM that reaches with-tmp-layout alone must reach the wrapper, and the job must wait for it (#837).
-e2e_mark="${e2e_tmp}/term-mark"
-e2e_pidfile="${e2e_tmp}/wrapper-pid"
+# A TERM that reaches with-tmp-layout alone must reach the wrapper, and the job must wait for the wrapper (#837).
+# Deterministic handshake over FIFOs, no timing: the wrapper reports its pid on "ready", acknowledges the TERM on "ack",
+# then stays in its TERM handler until "release" is written. The job must still be pending while the wrapper is held.
+e2e_ready="${e2e_tmp}/ready.fifo"
+e2e_ack="${e2e_tmp}/ack.fifo"
+e2e_release="${e2e_tmp}/release.fifo"
+mkfifo "$e2e_ready" "$e2e_ack" "$e2e_release"
 cat >"${e2e_run}/.github/ci/e2e-smoke" <<WRAPPER
 #!/usr/bin/env bash
-trap 'echo got-term >"${e2e_mark}"; exit 143' TERM
-echo \$\$ >"${e2e_pidfile}"
-sleep 30 &
-wait \$!
+sleep 300 &
+child=\$!
+trap 'echo got-term >"${e2e_ack}"; read -r _ <"${e2e_release}"; kill "\$child" 2>/dev/null; exit 143' TERM
+echo \$\$ >"${e2e_ready}"
+wait "\$child"
 WRAPPER
 chmod +x "${e2e_run}/.github/ci/e2e-smoke"
 (TMPDIR="$e2e_tmp" prec_run_e2e_smoke "$e2e_run" >/dev/null 2>&1) &
 e2e_job=$!
-for _ in $(seq 1 50); do [[ -s "$e2e_pidfile" ]] && break; sleep 0.2; done
+# Safety net only: a hung fixture is killed after 60 s so the suite cannot hang.
+( sleep 60; kill -KILL "$e2e_job" 2>/dev/null ) >/dev/null 2>&1 &
+e2e_watchdog=$!
+e2e_wrapper_pid="$(timeout 30 head -n1 "$e2e_ready" 2>/dev/null || true)"
 # The layout process is the grandparent of the fixture wrapper (wrapper -> inner bash -c -> with-tmp-layout), so a
 # concurrent smoke run elsewhere on the host is never selected.
 e2e_layout_pid=""
-if [[ -s "$e2e_pidfile" ]]; then
-  e2e_inner_pid="$(ps -o ppid= -p "$(cat "$e2e_pidfile")" 2>/dev/null | tr -d ' ' || true)"
+if [[ -n "$e2e_wrapper_pid" ]]; then
+  e2e_inner_pid="$(ps -o ppid= -p "$e2e_wrapper_pid" 2>/dev/null | tr -d ' ' || true)"
   [[ -n "$e2e_inner_pid" ]] && e2e_layout_pid="$(ps -o ppid= -p "$e2e_inner_pid" 2>/dev/null | tr -d ' ' || true)"
+  [[ -n "$e2e_layout_pid" ]] && kill -TERM "$e2e_layout_pid" 2>/dev/null || true
 fi
-if [[ -n "$e2e_layout_pid" ]]; then
-  kill -TERM "$e2e_layout_pid" 2>/dev/null || true
+e2e_ack_msg="$(timeout 30 head -n1 "$e2e_ack" 2>/dev/null || true)"
+e2e_pending=0
+if kill -0 "$e2e_job" 2>/dev/null && kill -0 "$e2e_wrapper_pid" 2>/dev/null; then
+  e2e_pending=1  # the wrapper is held in its TERM handler: the job must still be waiting for it
 fi
-for _ in $(seq 1 50); do kill -0 "$e2e_job" 2>/dev/null || break; sleep 0.2; done
-e2e_wrapper_pid="$(cat "$e2e_pidfile" 2>/dev/null || true)"
-if [[ -n "$e2e_layout_pid" && -s "$e2e_mark" && -n "$e2e_wrapper_pid" ]] && ! kill -0 "$e2e_wrapper_pid" 2>/dev/null; then
-  pass_case 'e2e-smoke: a TERM sent to with-tmp-layout reaches the wrapper and the wrapper is gone when the job ends'
+if [[ -n "$e2e_wrapper_pid" ]]; then
+  timeout 30 bash -c 'echo go >"$1"' _ "$e2e_release" 2>/dev/null || true
+fi
+wait "$e2e_job" 2>/dev/null || true
+kill "$e2e_watchdog" 2>/dev/null || true
+wait "$e2e_watchdog" 2>/dev/null || true
+if [[ "$e2e_ack_msg" == 'got-term' && "$e2e_pending" -eq 1 ]] && ! kill -0 "$e2e_wrapper_pid" 2>/dev/null; then
+  pass_case 'e2e-smoke: a TERM sent to with-tmp-layout reaches the wrapper, the job waits while it is held, and it is gone at the end'
 else
-  fail_case "e2e-smoke: TERM forwarding (layout pid='${e2e_layout_pid}', mark='$(cat "$e2e_mark" 2>/dev/null)', wrapper pid='${e2e_wrapper_pid}')"
+  fail_case "e2e-smoke: TERM forwarding (wrapper pid='${e2e_wrapper_pid}', layout pid='${e2e_layout_pid}', ack='${e2e_ack_msg}', pending=${e2e_pending})"
   [[ -n "$e2e_wrapper_pid" ]] && kill -KILL "$e2e_wrapper_pid" 2>/dev/null || true
 fi
-kill -KILL "$e2e_job" 2>/dev/null || true
-wait "$e2e_job" 2>/dev/null || true
+rm -f "$e2e_ready" "$e2e_ack" "$e2e_release"
 
 # Not executable: fails with a chmod hint, as CI would fail, whatever the shebang. The wrapper must not run.
 for e2e_shebang in '#!/usr/bin/env bash' '#!/usr/bin/env sh' '#!/usr/bin/env python3'; do
