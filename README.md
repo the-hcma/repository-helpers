@@ -4,7 +4,7 @@
 
 Pure Bash helpers for keeping repositories maintained: dependency update PRs, repository practice audits, agent review automation, systemd user services, and stacked PR workflow support (`gh-stack`; Graphite is retired).
 
-Headline tools: **`dep-updater`** (stacked dependency PRs), **`github-repo-lint`** (org repo practices audit), **secret scanning** (gitleaks via `scripts/dev/secret-scan` / CI), and **secret audit** (TruffleHog deep history via `scripts/secret-audit` — see [docs/secret-audit-trufflehog.md](docs/secret-audit-trufflehog.md)).
+Headline tools: **`dep-updater`** (one combined dependency PR), **`github-repo-lint`** (org repo practices audit), **secret scanning** (gitleaks via `scripts/dev/secret-scan` / CI), and **secret audit** (TruffleHog deep history via `scripts/secret-audit` — see [docs/secret-audit-trufflehog.md](docs/secret-audit-trufflehog.md)).
 
 ## Command-line tools
 
@@ -12,7 +12,7 @@ Run scripts from a clone of this repo (paths below are relative to the repo root
 
 | Tool | What it does |
 | --- | --- |
-| [`dep-updater`](#dep-updater) | Stacked dependency update PRs for one repo (or batch across clones) |
+| [`dep-updater`](#dep-updater) | One combined dependency update PR for one repo (or across org clones with `--all`) |
 | [`dep-updater-batch-run`](#dep-updater-batch-run) | Daily `dep-updater --batch --all` + email report (systemd entry point) |
 | [`github-repo-lint`](#github-repo-lint) | Audit / onboard org repos against practices (merge queue, workflows, …) |
 | [`secret-scan`](#secret-scanning) | Local + CI gitleaks scan for leaked credentials (canonical org helper) |
