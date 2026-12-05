@@ -147,6 +147,7 @@ Daily timer (optional): `scripts/setup-secret-audit` installs `secret-audit.serv
 | Script | Purpose | Typical invocation |
 | --- | --- | --- |
 | `scripts/dev/approve-pending-deployments` | Approve WAITING GitHub environments (`github-repo-lint`, `dep-updater`) | `scripts/dev/approve-pending-deployments --pr <n>` |
+| `scripts/dev/check-signed-commits` | Fail when GitHub does not report every PR commit as verified; part of the required CI check | `scripts/dev/check-signed-commits --repo OWNER/NAME --pr <n> --head <sha>` |
 | `scripts/dev/post-pr-submission-checks` | Poll required checks; print agent-friendly failure logs | `scripts/dev/post-pr-submission-checks --pr <n>` |
 | `scripts/dev/pre-pr-checks` | Detect-first local CI (shellcheck, tests, Python/TS/Rust when present; secret-scan when adopted; CodeRabbit CLI review when `cr` is installed) | from `.worktrees/<stack>-wt`: `scripts/dev/pre-pr-checks` |
 | `scripts/dev/coderabbit-cli-review` | Optional pre-push review with the CodeRabbit CLI (`cr`): own allowance, findings fail (or are answered with a logged `--decline`), each head once (max 2 per branch), a connection error is retried once and then skipped, never `--use-credits`; also the `coderabbit-cli` job of `pre-pr-checks` when `cr` is installed | `scripts/dev/coderabbit-cli-review` (after committing) |
