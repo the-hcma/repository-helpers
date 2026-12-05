@@ -5,7 +5,7 @@ Every commit of a pull request must show "Verified" on GitHub. `scripts/dev/chec
 ## Two different guarantees
 
 - **Every commit on `main` is Verified.** `protect-main` `required_signatures` gives this on its own. With squash merging, GitHub creates and signs the commit that lands, so it says nothing about whether the PR's commits were signed.
-- **Every PR commit came from someone holding a signing key registered to their GitHub account.** This has to be checked on the PR, before it merges. It says who made a commit, not that the code is safe: code-owner review is what judges the code.
+- **Every PR commit shows Verified:** it was signed with a key registered to the committer's GitHub account, or created and signed by GitHub itself (web editor, some bots). This has to be checked on the PR, before it merges. It says who made a commit, not that the code is safe: code-owner review is what judges the code.
 
 ## Enforcement points for PR commits
 
