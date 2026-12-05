@@ -5076,7 +5076,12 @@ rp_candidate_ci_guard_permissions_yaml() {
 # A guard that skips CI when CodeRabbit edits the PR description reports the required check as
 # skipped, which GitHub counts as passing, so it can override a failed check on the same head (#931).
 rp_ci_workflow_guard_has_coderabbit_edited_skip() {
-  grep -qE '^[^#]*coderabbitai\[bot\]' <<<"$(rp_ci_workflow_guard_skip_step_text "$1")"
+  awk '
+    /^  guard:[[:space:]]*$/ { in_guard = 1; next }
+    /^  [a-zA-Z0-9_.-]+:/ { in_guard = 0 }
+    in_guard && !/^[[:space:]]*#/ && /coderabbitai\[bot\]/ { found = 1 }
+    END { exit(found ? 0 : 1) }
+  ' <<<"$1"
 }
 
 rp_ci_workflow_has_pull_request_edited_type() {
@@ -5555,39 +5560,51 @@ rp_fix_ci_workflow_guard_push_dedup() {
   rm -f "$run_path"
 }
 
-# Remove the whole `if` statement that tests for coderabbitai[bot], with the comment lines above it.
-# A skip written in another shape is left unchanged; the audit then asks for a manual removal.
+# Remove, from the guard job only, an `if` whose condition tests for coderabbitai[bot] and whose body is
+# nothing but echo and exit lines, closed by `fi` at the same indentation, with the comments above it.
+# Anything else is left unchanged; the audit then asks for a manual removal.
 rp_fix_ci_workflow_remove_coderabbit_edited_skip() {
   local -r text="$1"
   awk '
-    function flush_held() { printf "%s", held; held = "" }
-    in_if {
+    function indent(line) { return match(line, /[^ ]/) - 1 }
+    function give_up() { printf "%s%s", held, block; held = ""; block = ""; state = 0 }
+    state == 1 {
       block = block $0 "\n"
-      if ($0 ~ /^[[:space:]]*if[[:space:]]/ && $0 !~ /;[[:space:]]*fi[[:space:]]*$/) { depth++ }
-      if ($0 ~ /^[[:space:]]*fi[[:space:]]*$/) { depth-- }
-      if (depth == 0) {
-        if (block ~ /coderabbitai\[bot\]/ && block ~ /skip=true/ && block !~ /\n[[:space:]]*(else|elif)/) {
-          held = ""
-        } else {
-          flush_held()
-          printf "%s", block
-        }
-        in_if = 0
+      if ($0 ~ /(^|;)[[:space:]]*then[[:space:]]*$/) {
+        if (block ~ /coderabbitai\[bot\]/) { state = 2 } else { give_up() }
+      } else if ($0 !~ /(\\|&&|\|\|)[[:space:]]*$/) {
+        give_up()
       }
       next
     }
-    /^[[:space:]]*#/ { held = held $0 "\n"; next }
-    /^[[:space:]]*if[[:space:]]/ && $0 !~ /;[[:space:]]*fi[[:space:]]*$/ {
-      in_if = 1
-      depth = 1
-      block = $0 "\n"
-      next
+    state == 2 {
+      if ($0 ~ /^[[:space:]]*fi[[:space:]]*$/ && indent($0) == if_indent && block ~ /skip=true/) {
+        held = ""
+        block = ""
+        state = 0
+        next
+      }
+      if ($0 ~ /^[[:space:]]*(echo[[:space:]]|exit([[:space:]]|$)|#|$)/) {
+        block = block $0 "\n"
+        next
+      }
+      give_up()
     }
-    { flush_held(); print }
-    END {
-      flush_held()
-      if (in_if) { printf "%s", block }
+    /^  guard:[[:space:]]*$/ { in_guard = 1 }
+    /^  [a-zA-Z0-9_.-]+:/ && !/^  guard:/ { in_guard = 0 }
+    in_guard && /^[[:space:]]*#/ { held = held $0 "\n"; next }
+    in_guard && /^[[:space:]]*if[[:space:]]/ {
+      if_indent = indent($0)
+      if ($0 ~ /;[[:space:]]*then[[:space:]]*$/) {
+        if ($0 ~ /coderabbitai\[bot\]/) { block = $0 "\n"; state = 2; next }
+      } else if ($0 ~ /(\\|&&|\|\|)[[:space:]]*$/) {
+        block = $0 "\n"
+        state = 1
+        next
+      }
     }
+    { printf "%s", held; held = ""; print }
+    END { printf "%s%s", held, block }
   ' <<<"$text"
 }
 
@@ -9410,27 +9427,6 @@ rp_validate_graphite_workflows() {
         fail=1
       fi
 
-      # SUGGEST while the other repositories drop it (#931); it never fails the audit.
-      if rp_ci_workflow_guard_has_coderabbit_edited_skip "$ci_text"; then
-        ci_fixed="$(rp_fix_ci_workflow_remove_coderabbit_edited_skip "$ci_text")"
-        if rp_ci_workflow_guard_has_coderabbit_edited_skip "$ci_fixed"; then
-          if [[ "$rp_suggest" -eq 1 ]]; then
-            rp_log_suggest "${slug}: remove the CodeRabbit-edit skip from the ci.yml guard by hand; a skipped required check counts as passing"
-          fi
-        else
-          if [[ "$rp_suggest" -eq 1 ]]; then
-            rp_log_suggest "${slug}: remove the CodeRabbit-edit skip from the ci.yml guard (scripts/github-repo-lint --apply-fix); a skipped required check counts as passing"
-          fi
-          if [[ "$rp_apply_fix" -eq 1 ]]; then
-            rp_queue_candidate_file_fix "$slug" '.github/workflows/ci.yml' \
-              "$ci_fixed" \
-              'remove-ci-coderabbit-edit-skip' \
-              'fix(ci): do not skip CI on CodeRabbit description edits'
-            rp_compact_record_fix "$slug" "${slug}: candidate PR: remove the CodeRabbit-edit CI skip"
-          fi
-        fi
-      fi
-
       if ! rp_ci_workflow_has_hardened_concurrency "$ci_text"; then
         rp_log_fail \
           "${slug}: ci.yml concurrency must key on head SHA (avoids zombie secret-scan checks)"
@@ -11695,6 +11691,51 @@ rp_check_protection_mechanism_consistency() {
   return 0
 }
 
+# SUGGEST-only while the other repositories drop the skip (#931): it never fails the audit.
+rp_check_ci_coderabbit_edit_skip() {
+  local -r slug="$1"
+  local -r path='.github/workflows/ci.yml'
+  local -r key="${slug}|${path}"
+  local ci_text ci_fixed
+  local path_ec=0
+  local fetch_ec=0
+
+  rp_gh_path_check "$slug" "$path" || path_ec=$?
+  if (( path_ec == 1 )); then
+    return 0
+  fi
+  if (( path_ec == 0 )); then
+    ci_text="$(rp_fetch_github_text_file "$slug" "$path")" || fetch_ec=$?
+  fi
+  if (( path_ec != 0 || fetch_ec != 0 )); then
+    rp_log_warn "${slug}: could not read ${path}; the CodeRabbit-edit CI skip was not checked"
+    return 0
+  fi
+  rp_ci_workflow_guard_has_coderabbit_edited_skip "$ci_text" || return 0
+
+  ci_fixed="$(rp_fix_ci_workflow_remove_coderabbit_edited_skip "$ci_text")"
+  if rp_ci_workflow_guard_has_coderabbit_edited_skip "$ci_fixed"; then
+    if [[ "$rp_suggest" -eq 1 ]]; then
+      rp_log_suggest "${slug}: remove the CodeRabbit-edit skip from the ci.yml guard by hand; a skipped required check counts as passing"
+    fi
+    return 0
+  fi
+  if [[ "$rp_suggest" -eq 1 ]]; then
+    rp_log_suggest "${slug}: remove the CodeRabbit-edit skip from the ci.yml guard (scripts/github-repo-lint --apply-fix); a skipped required check counts as passing"
+  fi
+  if [[ "$rp_apply_fix" -eq 1 ]]; then
+    # Another check may already have queued ci.yml: only the first write of a path is kept, so edit that one.
+    if [[ -n "${rp_candidate_fix_seen[$key]:-}" ]]; then
+      rp_candidate_fix_contents[$key]="$(rp_fix_ci_workflow_remove_coderabbit_edited_skip "${rp_candidate_fix_contents[$key]}")"
+    else
+      rp_queue_candidate_file_fix "$slug" "$path" "$ci_fixed" 'remove-ci-coderabbit-edit-skip' \
+        'fix(ci): do not skip CI on CodeRabbit description edits'
+    fi
+    rp_compact_record_fix "$slug" "${slug}: candidate PR: remove the CodeRabbit-edit CI skip"
+  fi
+  return 0
+}
+
 rp_check_one_repo() {
   local slug="$1"
   local total_fail=0
@@ -11823,6 +11864,7 @@ rp_check_one_repo() {
       total_fail=$(( total_fail + 1 ))
     fi
     rp_check_protection_mechanism_consistency "$slug"
+    rp_check_ci_coderabbit_edit_skip "$slug"
   fi
   rp_apply_candidate_fix_stack "$slug"
 
