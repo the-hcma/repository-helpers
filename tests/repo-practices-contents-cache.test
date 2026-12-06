@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# Tests for the per-repository contents cache of scripts/lib/repo-practices (repository-helpers#944).
+set -euo pipefail
+
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_SYSTEM=/dev/null
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+rh_root="${script_dir}/.."
+readonly rh_root
+
+pass=0
+fail=0
+
+# shellcheck disable=SC1091
+source "${rh_root}/scripts/lib/repo-practices"
+
+work_dir="$(mktemp -d "${TMPDIR:-/tmp}/rp-contents-cache.XXXXXX")"
+trap 'rm -rf "${work_dir:?}"' EXIT
+calls_file="${work_dir}/calls"
+
+# The stubs and counters are read by the sourced library, which shellcheck does not see.
+# shellcheck disable=SC2034,SC2317,SC2329
+stub_gh() {
+  : >"$calls_file"
+  # One line per GitHub call: the endpoint. The reply depends on the path:
+  #   present.yml -> a file with the text "hello"; missing.yml -> 404; flaky.yml -> a 503.
+  rp_runner_gh_api_stream() {
+    local endpoint
+    for endpoint in "$@"; do
+      [[ "$endpoint" == repos/* ]] && break
+    done
+    printf '%s\n' "$endpoint" >>"$calls_file"
+    case "$endpoint" in
+      */present.yml*)
+        printf '{"content":"%s"}\n' "$(printf 'hello' | base64)"
+        ;;
+      */dir*)
+        printf '[{"name":"x"}]\n'
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  }
+  rp_runner_last_stderr_summary() {
+    case "$(tail -n 1 "$calls_file")" in
+      */flaky.yml) printf 'HTTP 503: Service Unavailable' ;;
+      */missing.yml) printf 'HTTP 404: Not Found' ;;
+    esac
+  }
+  rp_gh_api_retry_sleep() { return 125; }
+  rp_gh_api_max_attempts() { printf '1\n'; }
+}
+
+call_count() { wc -l <"$calls_file" | tr -d ' '; }
+
+check() {
+  local -r name="$1"
+  shift
+  if "$@"; then
+    printf '[PASS] %s\n' "$name"
+    pass=$(( pass + 1 ))
+  else
+    printf '[FAIL] %s\n' "$name"
+    fail=$(( fail + 1 ))
+  fi
+}
+
+printf '\n=== without a cache directory every read goes to GitHub ===\n'
+stub_gh
+rp_contents_cache_dir=''
+rp_fetch_github_text_file o/r present.yml >/dev/null
+rp_fetch_github_text_file o/r present.yml >/dev/null
+rp_gh_path_check o/r present.yml
+check 'three reads of one path make three calls when no cache is set' [ "$(call_count)" = 3 ]
+
+printf '\n=== with a cache directory a repeated read is answered locally ===\n'
+stub_gh
+rp_contents_cache_begin
+first="$(rp_fetch_github_text_file o/r present.yml)"
+second="$(rp_fetch_github_text_file o/r present.yml)"
+check 'the first read returns the file text' [ "$first" = hello ]
+check 'the cached read returns the same text' [ "$second" = hello ]
+check 'a second read of a present file makes no call' [ "$(call_count)" = 1 ]
+rp_gh_path_check o/r present.yml
+check 'an existence check after a text read makes no call' [ "$(call_count)" = 1 ]
+
+stub_gh
+rc=0
+rp_fetch_github_text_file o/r missing.yml >/dev/null || rc=$?
+rp_fetch_github_text_file o/r missing.yml >/dev/null || rc=$?
+check 'a missing file stays missing (exit 1)' [ "$rc" = 1 ]
+check 'a missing file is read once' [ "$(call_count)" = 1 ]
+
+stub_gh
+rc=0
+rp_gh_path_check o/r missing.yml || rc=$?
+rp_gh_path_check o/r missing.yml || rc=$?
+check 'a missing path stays missing (exit 1)' [ "$rc" = 1 ]
+check 'a missing path is checked once' [ "$(call_count)" = 1 ]
+rc=0
+rp_fetch_github_text_file o/r missing.yml >/dev/null || rc=$?
+check 'a path known to be missing reads as missing (exit 1)' [ "$rc" = 1 ]
+check 'a path known to be missing is not fetched' [ "$(call_count)" = 1 ]
+
+stub_gh
+rc=0
+rp_gh_path_check o/r flaky.yml || rc=$?
+first_rc="$rc"
+rc=0
+rp_gh_path_check o/r flaky.yml || rc=$?
+check 'a GitHub error (exit 2) is reported' [ "$first_rc" = 2 ]
+check 'a GitHub error is not cached and is read again' [ "$(call_count)" = 2 ]
+
+stub_gh
+rc=0
+rp_gh_path_check o/r unknown.yml || rc=$?
+rp_gh_path_check o/r unknown.yml || rc=$?
+check 'a failure with empty stderr is not taken for not found: it is read again' [ "$(call_count)" = 2 ]
+stub_gh
+rc=0
+rp_fetch_github_text_file o/r unknown.yml >/dev/null || rc=$?
+rp_fetch_github_text_file o/r unknown.yml >/dev/null || rc=$?
+check 'a text read that failed with empty stderr is read again' [ "$(call_count)" = 2 ]
+
+stub_gh
+rp_gh_path_check o/r dir
+rp_fetch_github_text_file o/r dir >/dev/null || true
+check 'a directory found by an existence check is still read when its text is asked for' \
+  [ "$(call_count)" = 2 ]
+
+rp_contents_cache_end
+rp_contents_cache_begin
+stub_gh
+rp_fetch_github_text_file o/r present.yml >/dev/null
+rp_fetch_github_text_file o/r present.yml main >/dev/null
+check 'a read at a ref is cached apart from the default branch' [ "$(call_count)" = 2 ]
+rp_fetch_github_text_file o/r present.yml main >/dev/null
+check 'the same ref is cached' [ "$(call_count)" = 2 ]
+
+printf '\n=== a read with no usable cache key goes to GitHub ===\n'
+key_one="$(rp_contents_cache_key f o/r a.yml)"
+key_two="$(rp_contents_cache_key f o/r b.yml)"
+digest_pattern='^[0-9a-f]{64}$'
+check 'a cache key is a sha-256 digest' grep --extended-regexp --quiet "$digest_pattern" <<<"$key_one"
+check 'two paths get two different keys' [ "$key_one" != "$key_two" ]
+rp_contents_cache_end
+rp_contents_cache_begin
+stub_gh
+# A host with no hash tool: the key function fails, and no read may share a key or be cached.
+real_key_function="$(declare -f rp_contents_cache_key)"
+# shellcheck disable=SC2329  # called by the library under test
+rp_contents_cache_key() { return 1; }
+rp_fetch_github_text_file o/r present.yml >/dev/null
+rp_fetch_github_text_file o/r present.yml >/dev/null
+rp_gh_path_check o/r present.yml
+check 'with no cache key every read goes to GitHub and no result is shared' [ "$(call_count)" = 3 ]
+rc=0
+rp_gh_path_check o/r missing.yml || rc=$?
+present_rc=0
+rp_gh_path_check o/r present.yml || present_rc=$?
+check 'a missing path still reads as missing when keys fail' [ "$rc" = 1 ]
+check 'an existing path does not look missing after a missing one when keys fail' [ "$present_rc" = 0 ]
+eval "$real_key_function"
+rp_contents_cache_end
+rp_contents_cache_begin
+
+printf '\n=== the cache is per repository and removed afterwards ===\n'
+session_dir="$(mktemp -d "${work_dir}/session.XXXXXX")"
+rp_contents_cache_end
+RUNNER_SESSION_DIR="$session_dir" rp_contents_cache_begin
+check 'the cache directory is created under the runner session directory so its cleanup removes it' \
+  [ "$(dirname "$rp_contents_cache_dir")" = "$session_dir" ]
+rp_contents_cache_end
+rp_contents_cache_begin
+cache_dir="$rp_contents_cache_dir"
+check 'the cache directory exists while a repository is audited' [ -d "$cache_dir" ]
+rp_contents_cache_end
+check 'the cache directory is removed at the end' [ ! -e "$cache_dir" ]
+check 'the cache directory variable is cleared at the end' [ -z "$rp_contents_cache_dir" ]
+
+# SC2016: literal patterns searched in the source.
+# shellcheck disable=SC2016
+check 'rp_check_one_repo opens the cache before its checks and closes it after the candidate fixes' \
+  awk '
+    /^rp_check_one_repo\(\) \{/ { inside = 1 }
+    inside && /^    rp_contents_cache_begin$/ { begin = NR }
+    inside && /^  rp_apply_candidate_fix_stack "\$slug"$/ { apply = NR }
+    inside && /^  rp_contents_cache_end$/ { end = NR }
+    inside && /^}/ { exit(begin && apply && end && begin < apply && apply < end ? 0 : 1) }
+  ' "${rh_root}/scripts/lib/repo-practices"
+
+# shellcheck disable=SC2016
+check 'the audit script ends the runner session in its own EXIT handler, which replaces the bootstrap trap' \
+  awk '
+    /^enforcer_cleanup_temp_files\(\) \{/ { inside = 1 }
+    inside && /runner_session_end/ { found = 1 }
+    inside && /^}/ { exit(found ? 0 : 1) }
+  ' "${rh_root}/scripts/github-repo-lint"
+
+# shellcheck disable=SC2016
+check 'rp_check_one_repo opens the cache only when --apply-fix is off, so a fix run never reads a stale answer' \
+  awk '
+    /^rp_check_one_repo\(\) \{/ { inside = 1 }
+    inside && /^  if \(\( ! rp_apply_fix \)\); then$/ { guard = NR }
+    inside && /^    rp_contents_cache_begin$/ { begin = NR }
+    inside && /^}/ { exit(guard && begin && guard + 1 == begin ? 0 : 1) }
+  ' "${rh_root}/scripts/lib/repo-practices"
+
+printf '\n=== summary ===\n%s passed, %s failed\n' "$pass" "$fail"
+[[ "$fail" -eq 0 ]]
