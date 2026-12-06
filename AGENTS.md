@@ -35,9 +35,10 @@ Attribution that is never allowed in a commit message or author identity: a `Co-
 
 ```bash
 scripts/dev/check-signed-commits --repo OWNER/NAME --pr <n> --head <head-sha>
-gh pr view <n> --json commits --jq '.commits[] | [.oid[0:7], .messageHeadline] | @tsv'
-git log --format='%h %an <%ae>%n%B' origin/main..HEAD | rg -i '^(co-authored-by|made-with|signed-off-by)|generated with'
+scripts/gh-api api --paginate "repos/OWNER/NAME/pulls/<n>/commits" --jq '.[] | "\(.sha[0:7]) \(.commit.author.email)\n\(.commit.message)"' | rg --ignore-case '^(co-authored-by|made-with|signed-off-by):|generated with|noreply'
 ```
+
+These read the PR's own commits from GitHub, so they work for a fork PR and do not depend on what is checked out locally. A match on `noreply` is only a lead: a contributor's own private noreply address is fine, an agent's is not.
 
 If any commit is unsigned or carries attribution, say so to the user in the first message you write about that PR, name the commits, and (for a contributor's PR) post one comment asking for them to be re-signed or reworded and force-pushed. Do not describe a PR as clean, ready or addressed while this is open, and do not push to a contributor's branch to fix it without the user's explicit go-ahead, because rewriting their commits replaces their signatures.
 
