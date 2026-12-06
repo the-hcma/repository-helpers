@@ -772,26 +772,32 @@ ci_run_attempt_runner_never_acquired() {
   [[ "$verdict" == 'true' ]]
 }
 
-# ci_rerun_runner_outage_runs <pr> <repo> [runs-json]
+# ci_rerun_runner_outage_runs <pr> <repo> [runs-json] [rollup-json]
 # Re-runs, with `gh run rerun --failed`, the runs on the PR head that failed only because no runner was ever acquired
 # (an infrastructure outage, not a flaky test, #922). The caller keeps waiting while this returns 0.
 #   0  a rerun was queued, or one is due after its backoff: treat CI as pending
 #   1  nothing applies: no failed run, a failure that is not an outage (a real failure stands; nothing is rerun when
 #      any failed run on the head is a real failure), the rerun itself failed, or the budget is 0
-#   2  the budget is spent and the runner is still never acquired: an `ERROR: CI_RUNNER_NOT_ACQUIRED` line names the
-#      run and its link, as an outage and not as a CI failure
+#   2  the budget is spent and the runner is still never acquired: one `ERROR: CI_RUNNER_NOT_ACQUIRED` line (the
+#      first time only) names the run and its link, as an outage and not as a CI failure
+# When the rollup is given (the gated rows of the caller), every failing or cancelled row in it must belong to one of
+# the outage runs: a real failure in a check that is not an Actions run (a commit status, a third-party check app)
+# stands, and is never hidden behind an outage rerun.
 # The budget is `CI_RUNNER_RERUN_MAX` reruns per run (default 2, so at most 3 attempts), read from the run's own
 # attempt number, so it holds across processes. The wait before the next rerun grows with the attempt
 # (`CI_RUNNER_RERUN_BACKOFF_S` times the attempt, default 60 s): the outage is capacity, hammering does not help. State
-# (when a failed attempt was first seen, which attempts were already re-queued) lives in files under
-# `CI_RUNNER_RERUN_STATE_DIR` (default a per-user directory in the temp dir), because callers poll from subshells.
-# One attempt of one run is re-queued at most once. A job that ran and failed is never rerun.
+# (when a failed attempt was first seen, which attempts were claimed, which budgets were reported) lives in files in a
+# private directory (`CI_RUNNER_RERUN_STATE_DIR`, default under ~/scratch/repository-helpers, mode 700, owned by the
+# caller, never a symlink), because callers poll from subshells and from two processes at once. An attempt is claimed
+# atomically before its rerun, so it is re-run at most once. A job that ran and failed is never rerun.
 ci_rerun_runner_outage_runs() {
   local -r pr="$1"
   local -r repo="$2"
   local runs_json="${3:-}"
-  local slug="$repo" max backoff state_dir candidates run attempt item now first key spent waiting
+  local -r rollup="${4:-}"
+  local slug="$repo" max backoff state_dir candidates run attempt item now first key spent waiting covered
   local -a outages=()
+  local -a outage_ids=()
 
   max="${CI_RUNNER_RERUN_MAX:-2}"
   backoff="${CI_RUNNER_RERUN_BACKOFF_S:-60}"
@@ -804,40 +810,66 @@ ci_rerun_runner_outage_runs() {
   if [[ -z "$runs_json" ]]; then
     runs_json="$(ci_pr_head_runs_json "$pr" "$slug")" || return 1
   fi
-  # The newest completed run per workflow and trigger event, when it did not succeed: the run a person would rerun.
+  # The newest run per workflow and trigger event, whatever its state, and only when that one completed without
+  # success: a rerun that is still running is the newest run, so the older failed attempt is not picked again.
   candidates="$(ci_rollup_jq_file "ci-rollup runner outage candidates" "$runs_json" -r '
-    [.[]? | select((.status // "") == "completed")]
+    [.[]?]
     | group_by([(.workflowDatabaseId // 0), (.event // "")])
     | map(max_by(.databaseId))
     | .[]
+    | select((.status // "") == "completed")
     | select((.conclusion // "") | IN("failure", "timed_out", "startup_failure", "cancelled"))
-    | "\(.databaseId)\t\(.attempt // 1)"')" || return 1
+    | "\(.databaseId)\t\(.attempt // "")"')" || return 1
   [[ -n "$candidates" ]] || return 1
   while IFS=$'\t' read -r run attempt; do
     [[ -n "$run" ]] || continue
+    # An older gh lists no attempt number: read it from the run, and act on nothing that cannot be read (the budget
+    # is counted from it).
+    if [[ -z "$attempt" ]]; then
+      attempt="$(github_api_exec_with_rate_limit_retry "ci-rollup run attempt number" -- gh api \
+        "repos/${slug}/actions/runs/${run}" --jq '.run_attempt // empty')" || return 1
+      [[ "$attempt" =~ ^[0-9]+$ ]] || return 1
+    fi
     # One real failure among the failed runs and the failure stands: rerunning the outage would only hide it.
     if ! ci_run_attempt_runner_never_acquired "$run" "$attempt" "$slug"; then
       return 1
     fi
     outages+=("${run}:${attempt}")
+    outage_ids+=("$run")
   done <<<"$candidates"
   (( ${#outages[@]} > 0 )) || return 1
-  state_dir="${CI_RUNNER_RERUN_STATE_DIR:-${TMPDIR:-/tmp}/ci-runner-rerun-$(id -u)}"
-  mkdir -p "$state_dir" 2>/dev/null || return 1
+  if [[ -n "$rollup" ]]; then
+    covered="$(ci_rollup_jq_file "ci-rollup outage covers failures" "$rollup" --argjson ids "$(printf '%s\n' "${outage_ids[@]}" | jq -Rn '[inputs | tonumber]')" -r '
+      [.[]?
+       | select((.conclusion // "") | ascii_upcase | IN("FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "CANCELLED", "ERROR", "ACTION_REQUIRED"))
+       | (((.detailsUrl // "") | capture("/actions/runs/(?<id>[0-9]+)")? | .id | tonumber) // null) as $id
+       | select($id == null or ($ids | index($id)) == null)] | length == 0')" || return 1
+    [[ "$covered" == 'true' ]] || return 1
+  fi
+  state_dir="${CI_RUNNER_RERUN_STATE_DIR:-${HOME:-/tmp}/scratch/repository-helpers/ci-runner-rerun}"
+  if [[ ! -d "$state_dir" ]]; then
+    { mkdir -p "${state_dir%/*}" && mkdir -m 700 "$state_dir"; } 2>/dev/null || return 1
+  fi
+  # A directory that is a symlink or belongs to someone else could plant claim files or redirect the writes.
+  if [[ -L "$state_dir" || ! -d "$state_dir" || ! -O "$state_dir" ]]; then
+    return 1
+  fi
   now="$(date +%s)"
   spent=0
   waiting=0
   for item in "${outages[@]}"; do
     run="${item%%:*}"
     attempt="${item##*:}"
+    key="${slug//\//_}.${run}.${attempt}"
     # The reruns already made are the attempts after the first: a budget of N allows attempt N + 1 and no more.
     if (( attempt > max )); then
-      printf 'ERROR: CI_RUNNER_NOT_ACQUIRED pr=%s run=%s attempts=%s url=https://github.com/%s/actions/runs/%s (infrastructure outage: no runner was acquired after %s reruns; not a CI failure, rerun when capacity returns)\n' \
-        "$pr" "$run" "$attempt" "$slug" "$run" "$max" >&2
+      if ( set -o noclobber; : >"${state_dir}/spent.${key}" ) 2>/dev/null; then
+        printf 'ERROR: CI_RUNNER_NOT_ACQUIRED pr=%s run=%s attempts=%s url=https://github.com/%s/actions/runs/%s (infrastructure outage: no runner was acquired after %s reruns; not a CI failure, rerun when capacity returns)\n' \
+          "$pr" "$run" "$attempt" "$slug" "$run" "$max" >&2
+      fi
       spent=1
       continue
     fi
-    key="${slug//\//_}.${run}.${attempt}"
     if [[ -e "${state_dir}/queued.${key}" ]]; then
       waiting=1
       continue
@@ -853,13 +885,18 @@ ci_rerun_runner_outage_runs() {
       waiting=1
       continue
     fi
+    # Claim the attempt before the rerun: two pollers (the CI wait and the review loop) must not both re-run it.
+    if ! ( set -o noclobber; : >"${state_dir}/queued.${key}" ) 2>/dev/null; then
+      waiting=1
+      continue
+    fi
     if github_api_exec_with_rate_limit_retry "ci-rollup rerun runner outage" -- gh run rerun "$run" --failed \
       --repo "$slug" >/dev/null; then
-      : >"${state_dir}/queued.${key}"
       printf 'NOTE: CI_RUNNER_RERUN pr=%s run=%s attempt=%s next=%s budget=%s (no runner was acquired; an outage, not a flake)\n' \
         "$pr" "$run" "$attempt" "$(( attempt + 1 ))" "$max" >&2
       waiting=1
     else
+      rm -f "${state_dir}/queued.${key}"
       printf 'NOTE: CI_RUNNER_RERUN_FAILED pr=%s run=%s attempt=%s\n' "$pr" "$run" "$attempt" >&2
       return 1
     fi
