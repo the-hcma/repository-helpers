@@ -109,7 +109,7 @@ Every GitHub call made through `github_api_exec_with_rate_limit_retry` (all of `
 
 ### Desloppify
 
-Opt-in code-quality gating uses [`desloppify`](https://pypi.org/project/desloppify/), wrapped by the canonical library `scripts/lib/ci-desloppify` (copied into consumer repos as `.github/ci/desloppify`). By default it runs in diff-scoped `ratchet` mode — comparing open T3/T4 findings on changed files between `DESLOPPIFY_BASE` (default: merge-base with `origin/main` or `main` locally, `pull_request.base.sha` in CI) and `HEAD` — so repositories can adopt it without a large upfront cleanup.
+Opt-in code-quality gating uses [`desloppify`](https://pypi.org/project/desloppify/), wrapped by the canonical library `scripts/lib/ci-desloppify` (copied into consumer repos as `.github/ci/desloppify` by hand; no lint check syncs the copy yet). By default it runs in diff-scoped `ratchet` mode — comparing open T3/T4 findings on changed files between `DESLOPPIFY_BASE` (default: merge-base with `origin/main` or `main` locally, `pull_request.base.sha` in CI) and `HEAD` — so repositories can adopt it without a large upfront cleanup.
 
 ```bash
 # Run the ratchet locally against the current repo or another clone
@@ -123,9 +123,9 @@ scripts/dev/desloppify --mode full --profile objective /path/to/other-repo
 bash .github/ci/desloppify
 ```
 
-`ci-desloppify` pins an exact PyPI release (`ci_desloppify_version`), installs it into an isolated cached virtualenv under `~/.cache/repository-helpers/venvs/desloppify-<ver>` via `uv` (with `python3 -m venv` fallback), auto-detects languages (`pyproject.toml`, `package.json`/`tsconfig.json`, `Cargo.toml`, `Package.swift`), and emits a `SKIPPED:` notice with exit 0 on unsupported repos or non-code diffs. Per-repo overrides live in `.github/ci/desloppify.json` (`mode`, `profile`, `min_tier`, `excludes`, `ignored_detectors`, `allowlist`, `languages`) so consumer repos never need to modify `.github/ci/desloppify`.
+`ci-desloppify` pins an exact PyPI release (`ci_desloppify_version`), installs it into an isolated cached virtualenv under `~/.cache/repository-helpers/venvs/desloppify-<ver>` via `uv` (with `python3 -m venv` fallback), auto-detects languages (`pyproject.toml`, `package.json`/`tsconfig.json`, `Cargo.toml`, `Package.swift`), and emits a `SKIPPED:` notice with exit 0 on unsupported repos or non-code diffs. Per-repo overrides live in `.github/ci/desloppify.json` (`mode`, `profile`, `min_tier`, `excludes`, `ignored_detectors`, `allowlist`, `languages`) so consumer repos never need to modify `.github/ci/desloppify`. A `languages` entry must be one of `python`, `typescript`, `javascript`, `rust`, `swift`, and `min_tier` must be `T1` to `T4`; anything else fails the gate. `ignored_detectors` replaces the default list (`orphaned`, `test_coverage`, `untested`, `stale_exclude`) instead of extending it. The gate refuses any `.desloppify/config.json` in a scanned tree, tracked or not, and only the cached venv with the `treesitter` extras is used (a `desloppify` already on `PATH` is ignored).
 
-`pre-pr-checks` plans a `desloppify` job automatically when `.github/ci/desloppify` is present in the check-root (escape hatch: `PRE_PR_CHECKS_SKIP=desloppify`). Pin freshness against PyPI's 9-day release-age gate is provided by `scripts/lib/ci-desloppify-policy`; the standard PR CI job template is `scripts/lib/repo-practices-workflows/ci-desloppify-job.snippet` ([#925](https://github.com/the-hcma/repository-helpers/issues/925)).
+`pre-pr-checks` plans a `desloppify` job automatically when `.github/ci/desloppify` is present in the check-root (escape hatch: `PRE_PR_CHECKS_SKIP=desloppify`). `scripts/lib/ci-desloppify-policy` can list the eligible newer PyPI pin (9-day release-age gate) but no lint check calls it yet, so bump `ci_desloppify_version` by hand; the standard PR CI job template is `scripts/lib/repo-practices-workflows/ci-desloppify-job.snippet` ([#925](https://github.com/the-hcma/repository-helpers/issues/925)).
 
 ### Secret scanning
 
