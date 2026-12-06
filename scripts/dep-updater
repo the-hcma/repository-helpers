@@ -3,8 +3,9 @@
 # (gh-stack, selected by .github/stacking-tool; missing marker → gh-stack;
 # a leftover graphite marker is refused).
 #
-# Creates one stacked PR per outdated package inside a dedicated git worktree,
-# waits for CI on each PR, then cleans up the worktree once the stack is merged.
+# Creates one combined PR for every outdated package inside a dedicated git worktree
+# (the default since issue #908; --per-package stacks one PR per package instead),
+# waits for CI, then cleans up the worktree once the PR is merged.
 #
 # macOS: GNU sed is required for in-place edits (brew install gnu-sed).
 # See scripts/lib/gnu-sed and AGENTS.md.
@@ -95,7 +96,11 @@ semver_only=0
 no_wait_ci=0
 no_wait_merge=0
 security_only=0
-batch=0
+# One combined PR is the default (issue #908): a per-package stack of 24+ PRs exhausted the hourly API quota and ran CI
+# and a deploy per PR. --per-package restores the stack (one PR per package) for bisecting a failure.
+batch=1
+batch_explicit=0
+per_package=0
 batch_all=0
 # Empty means "auto": resolved at dispatch (batch_all_default_jobs). --jobs N overrides.
 batch_all_jobs=""
@@ -899,13 +904,13 @@ Usage:
   dep-updater --rebase [--dir <path>]
 
 Modes:
-  (no flags)        Update: create worktree, stack PRs, wait for merge, cleanup
-  --cleanup         Read saved state and clean up after stack is merged
+  (no flags)        Update: create worktree, open one combined PR, wait for merge, cleanup
+  --cleanup         Read saved state and clean up after the PR (or --per-package stack) is merged
   --dry-run         Preview exact per-PR plan and scope; no git or worktree changes
   --rebase          Rebase existing stack on top of newest main
 
 Options:
-  --all             With --batch: discover org repos via the GitHub API
+  --all             Discover org repos via the GitHub API
                     (DEP_UPDATER_ORG, default the-hcma), then run batch updates
                     for each eligible org repository. Uses an existing checkout
                     under --scan-root when present; otherwise materializes a
@@ -915,13 +920,14 @@ Options:
                     private GitHub repositories unless --include-private is set.
                     For quick runs, combine with both --no-wait-ci and
                     --no-wait-merge.
-  --batch           Combine all updates into a single PR instead of one per package
+  --batch           Combine all updates into a single PR (the default; accepted so existing
+                    --batch commands keep working)
   --dir <path>      Project root (default: current directory)
   --ecosystem <e>   Force: npm | python | rust | gha | auto  (default: auto)
   --include-private Include private GitHub repositories in --batch --all discovery
                     (default: skip private repos; explicit --dir is always processed).
                     Override via DEP_UPDATER_INCLUDE_PRIVATE=1.
-  --jobs <n>        With --batch --all: process up to n repositories concurrently
+  --jobs <n>        With --all: process up to n repositories concurrently
                     (default: host cores capped at 4; override via DEP_UPDATER_JOBS;
                     --jobs 1 is serial). Output is buffered per repo and replayed in
                     repo order; GitHub API pacing is shared across all jobs.
@@ -930,8 +936,10 @@ Options:
                     (default: gh — GitHub MQ via --auto --squash; override via
                     DEP_UPDATER_MERGE_VIA). merge-queue is an alias for the same
                     enqueue helper (also --auto --squash; leftover merge-it is ignored).
-  --no-wait-ci      Skip CI polling between PRs
-  --no-wait-merge   Exit after stack is submitted; print cleanup command
+  --no-wait-ci      Skip CI polling (between PRs in a --per-package stack)
+  --no-wait-merge   Exit after the PR (or stack) is submitted; print cleanup command
+  --per-package     Stack one PR per package instead of one combined PR (use it to bisect a
+                    failing bump; a --per-package run on a uv repository can open dozens of PRs)
   --quiet           Suppress non-error log lines
   --report-json     Emit JSON scan report on stdout (implies --dry-run --quiet)
   --scan-root <path>  Parent directory whose immediate child folders are git clones
@@ -976,6 +984,7 @@ parse_args() {
         ;;
       --batch)
         batch=1
+        batch_explicit=1
         ;;
       --cleanup)
         cleanup_mode=1
@@ -1018,6 +1027,10 @@ parse_args() {
         ;;
       --no-wait-merge)
         no_wait_merge=1
+        ;;
+      --per-package)
+        per_package=1
+        batch=0
         ;;
       --quiet)
         quiet=1
@@ -1071,14 +1084,16 @@ parse_args() {
     *) die "Invalid --ecosystem: '$ecosystem'. Valid values: npm | python | rust | gha | auto" ;;
   esac
 
-  [[ "$batch_all" == '1' && "$batch" != '1' ]] \
-    && die "--all requires --batch."
+  [[ "$per_package" == '1' && "$batch_all" == '1' ]] \
+    && die "--all cannot be used with --per-package (a --batch --all run opens one combined PR per repository)."
+  [[ "$per_package" == '1' && "$batch_explicit" == '1' ]] \
+    && die "--batch and --per-package cannot be combined (one combined PR or one PR per package, not both)."
 
   [[ -n "$batch_all_jobs" && ( "$batch_all" != '1' || "$batch" != '1' ) ]] \
-    && die "--jobs requires --batch --all."
+    && die "--jobs requires --all."
 
   [[ -n "$scan_roots_csv" && ( "$batch_all" != '1' || "$batch" != '1' ) ]] \
-    && die "--scan-root requires --batch --all."
+    && die "--scan-root requires --all."
 
   if [[ "$batch_all" == '1' ]]; then
     [[ "$dir_explicit" == '1' ]] \
@@ -8148,6 +8163,45 @@ gha_update_one() {
   add_summary_line "github-actions" "$action" "$current_ref" "$new_ref" "$branch" "$pr_num" "no" "-"
 }
 
+# npm_lockfile_diff_against_head <worktree> <lockfile path relative to it>
+# The batch has usually staged the lockfile already, so a plain `git diff` (index vs working tree) is empty: compare
+# with HEAD, which sees both staged and unstaged changes.
+npm_lockfile_diff_against_head() {
+  dep_runner_git_stdout "git diff lockfile" -- -C "$1" diff HEAD --unified=0 -- "$2" 2>/dev/null || true
+}
+
+# npm_semver_only_lockfile_rows <planned "pkg old new" lines> <actual "pkg old new" lines> <lockfile diff> <pkg>…
+# A pnpm update inside the existing range can change only pnpm-lock.yaml, so the package.json diff behind the PR table
+# and the JSON report misses it (#938). Print the planned row of each given package that the lockfile diff mentions and
+# the package.json diff does not already list.
+npm_semver_only_lockfile_rows() {
+  local -r planned="$1" actual="$2" lock_diff="$3"
+  shift 3
+  local pkg old_ver new_ver seen_pkg _rest listed changed diff_line
+  [[ -n "$planned" && -n "$lock_diff" ]] || return 0
+  while IFS=' ' read -r pkg old_ver new_ver; do
+    [[ -z "$pkg" ]] && continue
+    [[ " $* " == *" ${pkg} "* ]] || continue
+    listed=0
+    while IFS=' ' read -r seen_pkg _rest; do
+      if [[ "$seen_pkg" == "$pkg" ]]; then listed=1; fi
+    done <<<"$actual"
+    [[ "$listed" == '0' ]] || continue
+    # pnpm-lock.yaml lists a resolved package as "<name>@<version>:" under packages and snapshots; only a changed
+    # line ("+" or "-", not context) whose key starts with "<name>@" counts, so react does not match preact.
+    changed=0
+    while IFS= read -r diff_line; do
+      [[ "$diff_line" == [+-]* && "$diff_line" != '+++'* && "$diff_line" != '---'* ]] || continue
+      diff_line="${diff_line:1}"
+      diff_line="${diff_line#"${diff_line%%[![:space:]]*}"}"
+      diff_line="${diff_line#[\'\"]}"
+      if [[ "$diff_line" == "${pkg}@"* ]]; then changed=1; break; fi
+    done <<<"$lock_diff"
+    [[ "$changed" == '1' ]] || continue
+    printf '%s %s %s\n' "$pkg" "$old_ver" "$new_ver"
+  done <<<"$planned"
+}
+
 # ---------------------------------------------------------------------------
 # Batch update — one branch + one PR for all changes
 # ---------------------------------------------------------------------------
@@ -8163,6 +8217,8 @@ gha_update_one() {
 #   $4  py_lines         (may be empty; ignored when security_only=1)
 #   $5  gha_lines        (may be empty; ignored when security_only=1)
 #   $6  rust_lines       (may be empty; ignored when security_only=1)
+
+
 batch_update_all() {
   local -r npm_audit_lines_arg="$1"
   local -r py_audit_lines_arg="$2"
@@ -8283,6 +8339,8 @@ batch_update_all() {
     else
       # npm / pnpm: patch package.json once with all target versions, then install.
       local updates_json='{}'
+      local -a semver_pkgs=()
+      local semver_pnpm_ok=0
       if [[ -n "$npm_audit_lines_arg" ]]; then
         while IFS=' ' read -r pkg _current fix _cves; do
           [[ -z "$pkg" ]] && continue
@@ -8296,12 +8354,31 @@ batch_update_all() {
       if [[ -n "$npm_lines_arg" && "$security_only" == '0' ]]; then
         while IFS=' ' read -r pkg _old new_ver; do
           [[ -z "$pkg" ]] && continue
+          if [[ "$npm_tool" == 'pnpm' && "$semver_only" == '1' ]]; then
+            # --semver-only: stay inside the existing range (no --latest, no exact pin), the same call
+            # as the per-package path makes (pnpm update <pkgs>); pnpm decides what it writes to package.json.
+            semver_pkgs+=("$pkg")
+            log "[${npm_tool}] Update (within range): ${pkg}"
+            continue
+          fi
           # shellcheck disable=SC2016  # jq filter uses jq variables, not shell expansion
           updates_json="$(dep_runner_jq_with_args "jq merge pkg version" "$updates_json" \
             --arg k "$pkg" --arg v "$new_ver" '. + {($k): $v}')"
           log "[${npm_tool}] Update: ${pkg} → ${new_ver}"
         done <<< "$npm_lines_arg"
         any_npm=1
+      fi
+      if [[ "${#semver_pkgs[@]}" -gt 0 ]]; then
+        local pnpm_semver_rc=0
+        pnpm_in_project "$npm_root" update "${semver_pkgs[@]}" || pnpm_semver_rc=$?
+        if [[ "$pnpm_semver_rc" -ne 0 ]]; then
+          run_command "git worktree" git -C "$worktree_path" checkout -- "$(npm_repo_rel_path package.json)" 2>/dev/null || true
+          run_command "git worktree" git -C "$worktree_path" checkout -- "$(npm_repo_rel_path pnpm-lock.yaml)" 2>/dev/null || true
+          dep_updater_append_ecosystem_failure "npm|batch pnpm update (semver-only) failed (exit ${pnpm_semver_rc})"
+          log "[pnpm] WARNING: batch pnpm update failed (exit ${pnpm_semver_rc}); continuing."
+        else
+          semver_pnpm_ok=1
+        fi
       fi
       if [[ "$updates_json" != '{}' ]]; then
         local tmp_pkg
@@ -8313,7 +8390,11 @@ batch_update_all() {
                and (.value != null) then
               .value |= with_entries(
                 (.key) as $k |
-                if $updates | has($k) then .value = $updates[$k] else . end
+                if $updates | has($k) then
+                  # Keep the range prefix (^, ~, >=) like the per-package path: the first digit starts the version.
+                  (.value | explode | map(. >= 48 and . <= 57) | index(true) // 0) as $di |
+                  .value = (.value[0:$di] + $updates[$k])
+                else . end
               )
             else . end
           ) | from_entries
@@ -8775,6 +8856,16 @@ batch_update_all() {
           | select($old_deps[.key] != .value)
           | "\(.key) \($old_deps[.key] // "-") \(.value)"
       ' 2>/dev/null || true)"
+  fi
+
+  # A pnpm --semver-only update can leave package.json alone and change only the lockfile: add those packages.
+  if [[ "$any_npm" == '1' && "${semver_pnpm_ok:-0}" == '1' && "${#semver_pkgs[@]}" -gt 0 ]]; then
+    local semver_lock_diff semver_lock_rows
+    semver_lock_diff="$(npm_lockfile_diff_against_head "$worktree_path" "$(npm_repo_rel_path pnpm-lock.yaml)")"
+    semver_lock_rows="$(npm_semver_only_lockfile_rows "$npm_lines_arg" "$actual_npm_lines" "$semver_lock_diff" "${semver_pkgs[@]}")"
+    if [[ -n "$semver_lock_rows" ]]; then
+      actual_npm_lines="${actual_npm_lines:+${actual_npm_lines}$'\n'}${semver_lock_rows}"
+    fi
   fi
 
   # Report lines: uv uses lock/pyproject ground truth only (never planned lines —

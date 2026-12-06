@@ -4,7 +4,7 @@
 
 Pure Bash helpers for keeping repositories maintained: dependency update PRs, repository practice audits, agent review automation, systemd user services, and stacked PR workflow support (`gh-stack`; Graphite is retired).
 
-Headline tools: **`dep-updater`** (stacked dependency PRs), **`github-repo-lint`** (org repo practices audit), **secret scanning** (gitleaks via `scripts/dev/secret-scan` / CI), and **secret audit** (TruffleHog deep history via `scripts/secret-audit` — see [docs/secret-audit-trufflehog.md](docs/secret-audit-trufflehog.md)).
+Headline tools: **`dep-updater`** (one combined dependency PR), **`github-repo-lint`** (org repo practices audit), **secret scanning** (gitleaks via `scripts/dev/secret-scan` / CI), and **secret audit** (TruffleHog deep history via `scripts/secret-audit` — see [docs/secret-audit-trufflehog.md](docs/secret-audit-trufflehog.md)).
 
 ## Command-line tools
 
@@ -12,7 +12,7 @@ Run scripts from a clone of this repo (paths below are relative to the repo root
 
 | Tool | What it does |
 | --- | --- |
-| [`dep-updater`](#dep-updater) | Stacked dependency update PRs for one repo (or batch across clones) |
+| [`dep-updater`](#dep-updater) | One combined dependency update PR for one repo (or across org clones with `--all`) |
 | [`dep-updater-batch-run`](#dep-updater-batch-run) | Daily `dep-updater --batch --all` + email report (systemd entry point) |
 | [`github-repo-lint`](#github-repo-lint) | Audit / onboard org repos against practices (merge queue, workflows, …) |
 | [`secret-scan`](#secret-scanning) | Local + CI gitleaks scan for leaked credentials (canonical org helper) |
@@ -24,7 +24,7 @@ Run scripts from a clone of this repo (paths below are relative to the repo root
 
 ### `dep-updater`
 
-Creates **stacked dependency update PRs** for a single repository (or, with `--batch --all`, org repos from the GitHub API that have a local clone under configured scan roots). Supported ecosystems: npm/pnpm, Python (`pip`, `uv`, `poetry`, `pipenv`), Rust/Cargo, and GitHub Actions. Stacking follows the target repo’s `.github/stacking-tool` marker (`gh-stack` when absent; a leftover `graphite` marker is refused). npm, PyPI, and GitHub Actions releases newer than **9 days** are skipped unless the bump fixes a CVE. Work runs in a throwaway worktree under `--tmpdir` — the primary clone is not used for stack submit.
+Creates **one combined dependency update PR** for a single repository (add `--per-package` for a stack with one PR per package) (or, with `--batch --all`, org repos from the GitHub API that have a local clone under configured scan roots). Supported ecosystems: npm/pnpm, Python (`pip`, `uv`, `poetry`, `pipenv`), Rust/Cargo, and GitHub Actions. Stacking follows the target repo’s `.github/stacking-tool` marker (`gh-stack` when absent; a leftover `graphite` marker is refused). npm, PyPI, and GitHub Actions releases newer than **9 days** are skipped unless the bump fixes a CVE. Work runs in a throwaway worktree under `--tmpdir` — the primary clone is not used for stack submit.
 
 ```bash
 # Preview the plan (no git / worktree changes)
@@ -33,8 +33,8 @@ scripts/dep-updater --dry-run --dir /path/to/repo
 # Apply updates for one repo (wait for CI + merge by default)
 scripts/dep-updater --dir /path/to/repo
 
-# One combined PR instead of one PR per package
-scripts/dep-updater --batch --dir /path/to/repo
+# One PR per package, stacked (the default is one combined PR; use this to bisect a failing bump)
+scripts/dep-updater --per-package --dir /path/to/repo
 
 # CVE-fix bumps only
 scripts/dep-updater --security-only --dir /path/to/repo
@@ -252,7 +252,7 @@ See [docs/SYSTEMD.md](docs/SYSTEMD.md) for service configuration, logs, timers, 
 
 ## Dependency Updates
 
-Invocation and flags: [`dep-updater`](#dep-updater) / [`dep-updater-batch-run`](#dep-updater-batch-run). Supported ecosystems and policy defaults:
+Invocation and flags: [`dep-updater`](#dep-updater) / [`dep-updater-batch-run`](#dep-updater-batch-run). A plain `dep-updater --dir <repo>` opens **one combined PR** (one CI run, one review, one deploy); `--batch` is still accepted and means the same. `--per-package` stacks one PR per package, which is only worth it to bisect a failing bump: on a uv repository it can open dozens of PRs (transitive packages included) and exhaust the hourly GitHub API quota. A failing major bump blocks the whole combined PR, so rerun with `--per-package` or fix that package first. `dep-updater-batch-run` and `--batch --all` are unchanged: they already opened one combined PR per repository. Supported ecosystems and policy defaults:
 
 - **npm / pnpm:** reads `package.json`, lockfiles, and workspace config. Exact pins are updated in place; workspace, local, file, link, and git refs are skipped.
 - **Python / pip:** supports `requirements.txt` and `pyproject.toml`, writes `>=` floor constraints, and respects intentional `==` pins.
