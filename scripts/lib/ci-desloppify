@@ -72,11 +72,12 @@ ci_desloppify_venv_bin_dir() {
   fi
 }
 
-# Runs the install while holding a per-version lock directory in the venv root, so two runs on one
-# host never remove or rebuild the same venv at once. A lock whose owner pid is gone is taken over.
-# CI_DESLOPPIFY_LOCK_WAIT_S bounds the wait (default 600; 0 fails at once when the lock is held).
+# Runs the install while holding a per-version flock in the venv root, so two runs on one host
+# never remove or rebuild the same venv at once. The kernel drops the lock when its holder dies,
+# so there is no stale lock to take over. CI_DESLOPPIFY_LOCK_WAIT_S bounds the wait (default 600;
+# 0 fails at once when the lock is held). A host without flock installs unguarded, with a NOTE.
 ci_desloppify_install() {
-  local cd_want cd_venv_root cd_lock cd_waited=0 cd_limit cd_owner cd_stale cd_rc=0
+  local cd_want cd_venv_root cd_lock cd_limit cd_fd cd_rc=0 cd_locked=0
   cd_want="${DESLOPPIFY_VERSION:-$ci_desloppify_version}"
   cd_venv_root="$(ci_desloppify_venv_root)"
   cd_lock="${cd_venv_root}/.lock-desloppify-${cd_want}"
@@ -86,31 +87,25 @@ ci_desloppify_install() {
     return 1
   fi
   mkdir -p "$cd_venv_root"
-  until mkdir "$cd_lock" 2>/dev/null; do
-    cd_owner="$(cat "${cd_lock}/pid" 2>/dev/null || true)"
-    if [[ -n "$cd_owner" ]] && ! kill -0 "$cd_owner" 2>/dev/null; then
-      # Rename the dead owner's lock away: only one waiter can win the rename, so two waiters
-      # never delete each other's fresh lock.
-      cd_stale="${cd_lock}.stale.$$.${cd_waited}"
-      if mv "$cd_lock" "$cd_stale" 2>/dev/null; then
-        rm -rf -- "$cd_stale"
-      fi
-      continue
-    fi
-    if (( cd_waited >= cd_limit )); then
-      printf 'ERROR: WAIT_TIMEOUT what=desloppify-install-lock lock=%s waited=%ss\n' \
-        "$cd_lock" "$cd_waited" >&2
-      return 1
-    fi
-    sleep 1
-    cd_waited=$((cd_waited + 1))
-  done
-  printf '%s\n' "$$" >"${cd_lock}/pid"
-  ci_desloppify_install_locked || cd_rc=$?
-  # Release only a lock that is still ours.
-  if [[ "$(cat "${cd_lock}/pid" 2>/dev/null || true)" == "$$" ]]; then
-    rm -rf -- "$cd_lock"
+  if ! command -v flock >/dev/null 2>&1; then
+    printf 'NOTE: flock not found; installing desloppify without a lock\n' >&2
+    ci_desloppify_install_locked
+    return
   fi
+  exec {cd_fd}>"$cd_lock"
+  if (( cd_limit == 0 )); then
+    flock --nonblock "$cd_fd" && cd_locked=1
+  else
+    flock --timeout "$cd_limit" "$cd_fd" && cd_locked=1
+  fi
+  if (( cd_locked == 0 )); then
+    printf 'ERROR: WAIT_TIMEOUT what=desloppify-install-lock lock=%s waited=%ss\n' \
+      "$cd_lock" "$cd_limit" >&2
+    exec {cd_fd}>&-
+    return 1
+  fi
+  ci_desloppify_install_locked || cd_rc=$?
+  exec {cd_fd}>&-
   return "$cd_rc"
 }
 
@@ -320,7 +315,9 @@ ci_desloppify_collect_renames() {
   git -C "$cd_repo_dir" -c core.quotePath=false diff --name-status --find-renames \
     "${cd_base}...${cd_head}" | awk -F'\t' '$1 ~ /^R/ { print $2 "\t" $3 }'
   if [[ "$cd_head" == 'HEAD' ]]; then
-    # Renames made in the working tree since HEAD (staged or not) move findings too.
+    # Renames made in the working tree since HEAD move findings too, but git reports only a
+    # staged rename (git mv, or git add after mv) as one: an unstaged mv is a deletion plus an
+    # untracked file, so its existing findings look new until the rename is staged.
     git -C "$cd_repo_dir" -c core.quotePath=false diff --name-status --find-renames HEAD \
       | awk -F'\t' '$1 ~ /^R/ { print $2 "\t" $3 }'
   fi
