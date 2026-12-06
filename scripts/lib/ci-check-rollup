@@ -778,8 +778,10 @@ ci_run_attempt_runner_never_acquired() {
 #   0  a rerun was queued, or one is due after its backoff: treat CI as pending
 #   1  nothing applies: no failed run, a failure that is not an outage (a real failure stands; nothing is rerun when
 #      any failed run on the head is a real failure), the rerun itself failed, or the budget is 0
-#   2  the budget is spent and the runner is still never acquired: one `ERROR: CI_RUNNER_NOT_ACQUIRED` line (the
-#      first time only) names the run and its link, as an outage and not as a CI failure
+#   2  the budget is spent and the runner is still never acquired: an `ERROR: CI_RUNNER_NOT_ACQUIRED` line names the
+#      run and its link, as an outage and not as a CI failure. It is printed on every such call unless
+#      `CI_RUNNER_RERUN_NOTE_EVERY_S` (default 0) sets a window in seconds, which a caller that polls repeatedly (the
+#      review loop) uses to avoid repeating it; the process that fails the gate on it always sees it
 # When the rollup is given (the gated rows of the caller), every failing or cancelled row in it must belong to one of
 # the outage runs: a real failure in a check that is not an Actions run (a commit status, a third-party check app)
 # stands, and is never hidden behind an outage rerun.
@@ -795,7 +797,7 @@ ci_rerun_runner_outage_runs() {
   local -r repo="$2"
   local runs_json="${3:-}"
   local -r rollup="${4:-}"
-  local slug="$repo" max backoff state_dir candidates run attempt item now first key spent waiting covered
+  local slug="$repo" max backoff note_every claim_ttl state_dir candidates run attempt item now first key spent waiting covered
   local -a outages=()
   local -a outage_ids=()
 
@@ -803,6 +805,10 @@ ci_rerun_runner_outage_runs() {
   backoff="${CI_RUNNER_RERUN_BACKOFF_S:-60}"
   [[ "$max" =~ ^[0-9]+$ ]] || max=2
   [[ "$backoff" =~ ^[0-9]+$ ]] || backoff=60
+  note_every="${CI_RUNNER_RERUN_NOTE_EVERY_S:-0}"
+  claim_ttl="${CI_RUNNER_RERUN_CLAIM_TTL_S:-600}"
+  [[ "$note_every" =~ ^[0-9]+$ ]] || note_every=0
+  [[ "$claim_ttl" =~ ^[0-9]+$ ]] || claim_ttl=600
   (( max > 0 )) || return 1
   if [[ -z "$slug" ]]; then
     slug="$(ci_rollup_discover_repo_slug)" || return 1
@@ -828,8 +834,8 @@ ci_rerun_runner_outage_runs() {
     if [[ -z "$attempt" ]]; then
       attempt="$(github_api_exec_with_rate_limit_retry "ci-rollup run attempt number" -- gh api \
         "repos/${slug}/actions/runs/${run}" --jq '.run_attempt // empty')" || return 1
-      [[ "$attempt" =~ ^[0-9]+$ ]] || return 1
     fi
+    [[ "$attempt" =~ ^[0-9]+$ ]] || return 1
     # One real failure among the failed runs and the failure stands: rerunning the outage would only hide it.
     if ! ci_run_attempt_runner_never_acquired "$run" "$attempt" "$slug"; then
       return 1
@@ -852,7 +858,7 @@ ci_rerun_runner_outage_runs() {
     { mkdir -p "${state_dir%/*}" && mkdir -m 700 "$state_dir"; } 2>/dev/null || [[ -d "$state_dir" ]] || return 1
   fi
   # A directory that is a symlink or belongs to someone else could plant claim files or redirect the writes.
-  if [[ -L "$state_dir" || ! -d "$state_dir" || ! -O "$state_dir" ]]; then
+  if [[ -L "$state_dir" || ! -d "$state_dir" || ! -O "$state_dir" || ! -w "$state_dir" ]]; then
     return 1
   fi
   now="$(date +%s)"
@@ -864,13 +870,13 @@ ci_rerun_runner_outage_runs() {
     key="${slug//\//_}.${run}.${attempt}"
     # The reruns already made are the attempts after the first: a budget of N allows attempt N + 1 and no more.
     if (( attempt > max )); then
-      # Printed once per window, not once ever: a later run of the gate on the same head must still say why it fails.
+      # Within a window the line is not repeated (a poller asked for one); by default every call prints it.
       first=0
       if [[ -r "${state_dir}/spent.${key}" ]]; then
         first="$(<"${state_dir}/spent.${key}")"
       fi
       [[ "$first" =~ ^[0-9]+$ ]] || first=0
-      if (( now - first >= ${CI_RUNNER_RERUN_NOTE_EVERY_S:-300} )); then
+      if (( now - first >= $note_every )); then
         printf '%s\n' "$now" >"${state_dir}/spent.${key}" 2>/dev/null || true
         printf 'ERROR: CI_RUNNER_NOT_ACQUIRED pr=%s run=%s attempts=%s url=https://github.com/%s/actions/runs/%s (infrastructure outage: no runner was acquired after %s rerun(s); not a CI failure, rerun when capacity returns)\n' \
           "$pr" "$run" "$attempt" "$slug" "$run" "$(( attempt - 1 ))" >&2
@@ -883,7 +889,7 @@ ci_rerun_runner_outage_runs() {
     if [[ -e "${state_dir}/queued.${key}" ]]; then
       first="$(<"${state_dir}/queued.${key}")" || first=0
       [[ "$first" =~ ^[0-9]+$ ]] || first=0
-      if (( now - first >= ${CI_RUNNER_RERUN_CLAIM_TTL_S:-600} )); then
+      if (( now - first >= $claim_ttl )); then
         rm -f "${state_dir}/queued.${key}"
       else
         waiting=1
@@ -894,7 +900,8 @@ ci_rerun_runner_outage_runs() {
       first="$(<"${state_dir}/seen.${key}")"
     else
       first="$now"
-      printf '%s\n' "$now" >"${state_dir}/seen.${key}" 2>/dev/null || true
+      # A directory that cannot be written would keep the caller waiting for ever: nothing applies then.
+      printf '%s\n' "$now" >"${state_dir}/seen.${key}" 2>/dev/null || return 1
     fi
     [[ "$first" =~ ^[0-9]+$ ]] || first="$now"
     if (( now - first < backoff * attempt )); then
@@ -903,6 +910,8 @@ ci_rerun_runner_outage_runs() {
     fi
     # Claim the attempt before the rerun: two pollers (the CI wait and the review loop) must not both re-run it.
     if ! ( set -o noclobber; printf '%s\n' "$now" >"${state_dir}/queued.${key}" ) 2>/dev/null; then
+      # The claim exists: another poller has it. It does not: the write failed, and nothing can be re-run.
+      [[ -e "${state_dir}/queued.${key}" ]] || return 1
       waiting=1
       continue
     fi
