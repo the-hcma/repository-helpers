@@ -4,7 +4,7 @@ repository-helpers reads three GitHub custom properties to configure agent revie
 
 | Property | Type | Allowed values | When unset | Environment override | Read by |
 | --- | --- | --- | --- | --- | --- |
-| `agent-reviewers` | multi-select | `coderabbit`, `copilot`, `bugbot` | `coderabbit` only | `AGENT_REVIEW_QUOTA_FALLBACK_CHAIN` (comma-separated; `none` turns agent review off) | `scripts/lib/agent-review-reviewers` |
+| `agent-reviewers` | multi-select | `coderabbit`, `copilot`, `bugbot` | `copilot`, then `coderabbit` | `AGENT_REVIEW_QUOTA_FALLBACK_CHAIN` (comma-separated; `none` turns agent review off) | `scripts/lib/agent-review-reviewers` |
 | `agent-review-enabled` | true/false | `true`, `false` | on | `AGENT_REVIEW_QUOTA_FALLBACK_CHAIN=none` | `scripts/lib/agent-review-reviewers` |
 | `agent-review-max-rounds` | single-select | `0`, `1`, `2`, `3`, `4`, `5` | `3` | `AGENT_REVIEW_MAX_ROUNDS` (a non-negative integer of at most six digits, no leading zeros) | `scripts/lib/agent-review-max-rounds` |
 
@@ -12,7 +12,7 @@ GitHub has no numeric property type, which is why the round cap is a single-sele
 
 ## `agent-reviewers`
 
-Which agent reviewers watch a repository's pull requests: `coderabbit`, `copilot`, `bugbot`. The property filters the set only; the escalation order stays fixed in code (`coderabbit`, then `copilot`, then `bugbot`) and is used when an agent's daily quota is exhausted. Unset means `coderabbit` only. A value with no known reviewer, or `none` mixed into the list, warns and uses the default. `scripts/github-repo-lint` FAILS a repository whose value is not one of the allowed reviewers (`rp_check_agent_reviewers_property`).
+Which agent reviewers watch a repository's pull requests: `coderabbit`, `copilot`, `bugbot`. The property filters the set only; the escalation order stays fixed in code (`copilot`, then `coderabbit`, then `bugbot`) and is used when an agent's daily quota is exhausted. Unset means `copilot` first with `coderabbit` second. The operator's `AGENT_REVIEW_AGENT` (the value the run started with) moves that reviewer to the front of the order but never adds one the property or `AGENT_REVIEW_QUOTA_FALLBACK_CHAIN` turned off; precedence is the chain override, then the property, then this default (repository-helpers#946). A value with no known reviewer, or `none` mixed into the list, warns and uses the default. `scripts/github-repo-lint` FAILS a repository whose value is not one of the allowed reviewers (`rp_check_agent_reviewers_property`).
 
 Precedence, highest first: `AGENT_REVIEW_QUOTA_FALLBACK_CHAIN` (an explicit operator override; the property is not read, but it still cannot make the loop request a reviewer the repository's property turns off), then the property, then the default.
 
