@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Tests for ci_rerun_runner_outage_runs (scripts/lib/ci-check-rollup): a run that failed only because no runner was
+# ever acquired is re-run within a budget; a real failure is never re-run (#922).
+# shellcheck disable=SC2016  # the single-quoted bash -c program and the grepped source text are literals, not expansions
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime
+source "${script_dir}/lib/test-assert"
+test_init
+
+# shellcheck disable=SC1091  # runner-bootstrap begins the session ci_rollup_jq_file needs
+source "${script_dir}/../scripts/lib/runner-bootstrap"
+# shellcheck disable=SC1091  # the library under test
+source "${script_dir}/../scripts/lib/ci-check-rollup"
+
+work="$(mktemp -d)"
+readonly work
+trap 'rm -rf "$work"' EXIT
+rerun_log="${work}/rerun.log"
+readonly rerun_log
+
+# run_case <runs-json> [VAR=value…] — prints the exit code, then everything the helper wrote to stderr.
+run_case() {
+  local -r runs="$1"
+  shift
+  local rc=0 out
+  out="$(env "$@" RERUN_LOG="$rerun_log" CI_RUNNER_RERUN_STATE_DIR="${work}/state" CI_RUNNER_RERUN_BACKOFF_S="${BACKOFF:-0}" \
+    bash -c 'source "$0"; source "$1"
+      # The two outside calls, replaced: the attempt verdict (runs in MOCK_REAL_FAILURES ran and failed) and gh.
+      ci_run_attempt_runner_never_acquired() { [[ " ${MOCK_REAL_FAILURES:-} " != *" $1 "* ]]; }
+      github_api_exec_with_rate_limit_retry() { shift 2; printf "%s\n" "$*" >>"$RERUN_LOG"; [[ -z "${MOCK_RERUN_FAIL:-}" ]]; }
+      ci_rerun_runner_outage_runs 42 the-hcma/example "$2"' \
+    "${script_dir}/../scripts/lib/runner-bootstrap" "${script_dir}/../scripts/lib/ci-check-rollup" "$runs" 2>&1)" || rc=$?
+  printf 'rc=%s\n%s\n' "$rc" "$out"
+}
+# assert_lines <label> <log file> <expected number of lines>
+assert_lines() {
+  local -r label="$1" file="$2" expected="$3"
+  local actual
+  actual="$(grep -c . "$file" || true)"
+  assert_contains "$label" "lines=${actual}" "lines=${expected}"
+}
+reset() {
+  rm -rf "${work}/state"
+  : >"$rerun_log"
+}
+
+run_json() {
+  # run_json <id> <conclusion> <attempt> [workflow]
+  printf '{"databaseId":%s,"conclusion":"%s","status":"completed","workflowDatabaseId":%s,"attempt":%s,"event":"pull_request"}' \
+    "$1" "$2" "${4:-7}" "$3"
+}
+
+printf '\n=== a run that never got a runner is re-run (#922) ===\n'
+reset
+out="$(run_case "[$(run_json 300 cancelled 1)]")"
+assert_contains 'the helper reports CI as pending (exit 0)' "$out" 'rc=0'
+assert_contains 'the failed jobs of that run are re-queued' "$(<"$rerun_log")" 'run rerun 300 --failed --repo the-hcma/example'
+assert_contains 'one NOTE names the run, the attempt and the budget' "$out" 'NOTE: CI_RUNNER_RERUN pr=42 run=300 attempt=1 next=2 budget=2'
+
+printf '\n=== the same attempt is not re-run twice ===\n'
+out="$(run_case "[$(run_json 300 cancelled 1)]")"
+assert_contains 'a second poll of the same attempt keeps waiting' "$out" 'rc=0'
+assert_lines 'and queues no second rerun' "$rerun_log" '1'
+
+printf '\n=== a run that ran and failed is never re-run ===\n'
+reset
+out="$(run_case "[$(run_json 300 failure 1)]" MOCK_REAL_FAILURES=300)"
+assert_contains 'a real failure leaves the failure standing (exit 1)' "$out" 'rc=1'
+assert_lines 'and nothing is re-run' "$rerun_log" '0'
+
+printf '\n=== one real failure among the failed runs stops every rerun ===\n'
+reset
+out="$(run_case "[$(run_json 300 cancelled 1 7),$(run_json 301 failure 1 8)]" MOCK_REAL_FAILURES=301)"
+assert_contains 'the failure stands (exit 1)' "$out" 'rc=1'
+assert_lines 'and the outage run is not re-run behind it' "$rerun_log" '0'
+
+printf '\n=== the budget is honoured ===\n'
+reset
+out="$(run_case "[$(run_json 300 cancelled 2)]")"
+assert_contains 'the third attempt is still within a budget of 2' "$out" 'rc=0'
+reset
+out="$(run_case "[$(run_json 300 cancelled 3)]")"
+assert_contains 'after 2 reruns the budget is spent (exit 2)' "$out" 'rc=2'
+assert_contains 'the outage is named with the run link, not as a CI failure' "$out" 'ERROR: CI_RUNNER_NOT_ACQUIRED pr=42 run=300 attempts=3 url=https://github.com/the-hcma/example/actions/runs/300'
+assert_contains 'and says it is not a CI failure' "$out" 'not a CI failure'
+assert_lines 'and nothing more is re-run' "$rerun_log" '0'
+reset
+out="$(run_case "[$(run_json 300 cancelled 2)]" CI_RUNNER_RERUN_MAX=1)"
+assert_contains 'CI_RUNNER_RERUN_MAX lowers the budget' "$out" 'rc=2'
+reset
+out="$(run_case "[$(run_json 300 cancelled 1)]" CI_RUNNER_RERUN_MAX=0)"
+assert_contains 'a budget of 0 turns the rerun off (exit 1)' "$out" 'rc=1'
+
+printf '\n=== a rerun waits for its backoff ===\n'
+reset
+out="$(BACKOFF=3600 run_case "[$(run_json 300 cancelled 1)]")"
+assert_contains 'inside the backoff the helper keeps waiting (exit 0)' "$out" 'rc=0'
+assert_lines 'and queues no rerun yet' "$rerun_log" '0'
+
+printf '\n=== other cases ===\n'
+reset
+out="$(run_case "[$(run_json 300 success 1)]")"
+assert_contains 'a run that passed has nothing to re-run (exit 1)' "$out" 'rc=1'
+out="$(run_case '[]')"
+assert_contains 'no runs at all has nothing to re-run (exit 1)' "$out" 'rc=1'
+reset
+out="$(run_case "[$(run_json 300 cancelled 1)]" MOCK_RERUN_FAIL=1)"
+assert_contains 'a rerun that fails leaves the failure standing (exit 1)' "$out" 'rc=1'
+assert_contains 'and says the rerun failed' "$out" 'NOTE: CI_RUNNER_RERUN_FAILED pr=42 run=300 attempt=1'
+
+printf '\n=== static: the CI waits call the helper ===\n'
+assert_contains 'post-pr-submission-checks re-runs an outage before reporting a failure' \
+  "$(<"${script_dir}/../scripts/dev/post-pr-submission-checks")" 'ci_rerun_runner_outage_runs "$pr" "$repo" "$runs_json"'
+assert_contains 'the review loop re-runs an outage in its CI status' \
+  "$(<"${script_dir}/../scripts/lib/agent-review")" 'ci_rerun_runner_outage_runs "${pr}" "${repo}"'
+
+test_summary
