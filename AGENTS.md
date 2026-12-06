@@ -20,6 +20,29 @@ Skills live under `.agents/skills/<name>/SKILL.md` (Cursor and other harnesses t
 
 ---
 
+## Signed commits and clean attribution (check this first, on every PR)
+
+**Every commit on every PR in this repository must be signed (GitHub shows it as Verified) and must carry no agent attribution.** This holds for your own commits and for a contributor's, fork PRs included. It is enforced in several places, so a violation is never something to leave for later:
+
+- **Server side:** the `protect-main` ruleset has `required_signatures`, so GitHub rejects an unverified commit at merge.
+- **CI:** `scripts/dev/check-signed-commits` runs on every PR (forks included) and every merge-queue group, and is part of the required `shellcheck + tests` rollup. A first-time contributor's CI waits for a maintainer's approval (`action_required`), so a PR can sit with no CI result at all: do not read a missing result as a clean one.
+- **At landing:** `scripts/dev/merge-stack` re-checks every commit that would land and refuses an unverified or unreadable one.
+- **Locally:** the `verified-commits` job of `scripts/dev/pre-pr-checks` runs `git verify-commit` and compares GitHub's `verified` flag, and also rejects the attribution below.
+
+Attribution that is never allowed in a commit message or author identity: a `Co-authored-by:` trailer (a coding agent such as Copilot included), `Made-with:`, a `Signed-off-by:` from anyone but the committer, a `Generated with [...](...)` footer, and an agent author address. Only `scripts/dev/pre-pr-checks` checks this today, not CI, so it is on you to catch it.
+
+**Agents must flag it, not wait for CI.** When you open, review, triage or resume a PR (your own or someone else's), look at its commits before anything else:
+
+```bash
+scripts/dev/check-signed-commits --repo OWNER/NAME --pr <n> --head <head-sha>
+gh pr view <n> --json commits --jq '.commits[] | [.oid[0:7], .messageHeadline] | @tsv'
+git log --format='%h %an <%ae>%n%B' origin/main..HEAD | rg -i '^(co-authored-by|made-with|signed-off-by)|generated with'
+```
+
+If any commit is unsigned or carries attribution, say so to the user in the first message you write about that PR, name the commits, and (for a contributor's PR) post one comment asking for them to be re-signed or reworded and force-pushed. Do not describe a PR as clean, ready or addressed while this is open, and do not push to a contributor's branch to fix it without the user's explicit go-ahead, because rewriting their commits replaces their signatures.
+
+---
+
 ## Utilities overview
 
 Top-level scripts (see [README.md](./README.md) for operator-oriented summaries):
