@@ -1,0 +1,1130 @@
+#!/usr/bin/env bash
+# Hermetic tests for scripts/lib/ci-desloppify, scripts/lib/ci-desloppify-policy,
+# scripts/dev/desloppify, and pre-pr-ecosystem desloppify wiring (#925).
+set -euo pipefail
+
+# Never read the caller's git config (#862): host signing or hook settings must not reach test repos.
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_SYSTEM=/dev/null
+# A hook or worktree shell can export these: they would redirect every fixture git call.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+rh_root="$(cd "${script_dir}/.." && pwd)"
+readonly rh_root
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+lib="${rh_root}/scripts/lib/ci-desloppify"
+policy="${rh_root}/scripts/lib/ci-desloppify-policy"
+dev="${rh_root}/scripts/dev/desloppify"
+snippet="${rh_root}/scripts/lib/repo-practices-workflows/ci-desloppify-job.snippet"
+ecosystem_lib="${rh_root}/scripts/lib/pre-pr-ecosystem"
+pre_pr_checks="${rh_root}/scripts/dev/pre-pr-checks"
+readonly lib policy dev snippet ecosystem_lib pre_pr_checks
+
+work_tmp="$(mktemp -d)"
+readonly work_tmp
+trap 'rm -rf "$work_tmp"' EXIT
+
+init_test_git_repo() {
+  local -r dir="$1"
+  mkdir -p "$dir"
+  git -C "$dir" init -q -b main
+  git -C "$dir" config user.name 'Test User'
+  git -C "$dir" config user.email 'test@example.com'
+}
+
+# Create a stub desloppify script that emits predetermined JSON depending on
+# whether --path points to the base worktree or the repo head.
+make_desloppify_stub() {
+  local -r stub_path="$1"
+  local -r base_json="$2"
+  local -r head_json="$3"
+  cat >"$stub_path" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == '--version' || "\${1:-}" == 'version' ]]; then
+  printf 'desloppify 1.0\\n'
+  exit 0
+fi
+scan_path=''
+state_file=''
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    --path)
+      scan_path="\$2"
+      shift 2
+      ;;
+    --state)
+      state_file="\$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+if [[ "\$(basename "\$scan_path")" == base-worktree ]]; then
+  cp "${base_json}" "\$state_file"
+else
+  cp "${head_json}" "\$state_file"
+fi
+EOF
+  chmod +x "$stub_path"
+}
+
+printf '\n=== static: canonical files and wiring exist ===\n'
+if [[ -f "$lib" && -f "$policy" && -x "$dev" && -f "$snippet" ]]; then
+  pass_case 'ci-desloppify, policy, dev wrapper, and CI snippet exist'
+else
+  fail_case 'missing one or more desloppify entrypoints'
+fi
+
+if grep -qF 'prec_should_plan_desloppify' "$ecosystem_lib" \
+  && grep -qF 'prec_run_desloppify' "$ecosystem_lib" \
+  && grep -qF 'prec_desloppify_set_range_env' "$ecosystem_lib" \
+  && grep -qF '.github/ci/desloppify' "$ecosystem_lib" \
+  && grep -qF "desloppify) start_parallel_job 'desloppify' prec_run_desloppify" "$pre_pr_checks" \
+  && grep -qF 'PRE_PR_CHECKS_SKIP=desloppify' "$pre_pr_checks"; then
+  pass_case 'desloppify detect-first wiring in pre-pr-ecosystem and pre-pr-checks'
+else
+  fail_case 'missing desloppify wiring in pre-pr-ecosystem or pre-pr-checks'
+fi
+
+if grep -qF 'DESLOPPIFY_BASE:' "$snippet" \
+  && grep -qF 'DESLOPPIFY_HEAD:' "$snippet" \
+  && grep -qF 'bash .github/ci/desloppify' "$snippet" \
+  && grep -qF 'fetch-depth: 0' "$snippet"; then
+  pass_case 'ci-desloppify-job.snippet wires fetch-depth, env, and wrapper'
+else
+  fail_case 'ci-desloppify-job.snippet missing expected fields'
+fi
+
+printf '\n=== behavior: SKIPPED on unsupported language repo (deferred install) ===\n'
+bash_repo="${work_tmp}/bash-only-repo"
+init_test_git_repo "$bash_repo"
+printf '#!/usr/bin/env bash\necho hi\n' >"${bash_repo}/hello.sh"
+git -C "$bash_repo" add hello.sh
+git -C "$bash_repo" commit -q -m 'init'
+
+fail_uv_bin="${work_tmp}/fail-uv-bin"
+mkdir -p "$fail_uv_bin"
+cat >"${fail_uv_bin}/uv" <<'EOF'
+#!/usr/bin/env bash
+printf 'called\n' >>"$(dirname "${BASH_SOURCE[0]}")/uv-calls.log"
+printf 'ERROR: uv should not be called on skipped repos\n' >&2
+exit 99
+EOF
+chmod +x "${fail_uv_bin}/uv"
+
+skip_out=''
+skip_rc=0
+skip_out="$(
+  env -u DESLOPPIFY_BIN \
+    CI_DESLOPPIFY_VENV_DIR="${work_tmp}/cold-venvs" \
+    PATH="${fail_uv_bin}:${PATH}" \
+    "$dev" "$bash_repo" 2>&1
+)" || skip_rc=$?
+assert_exit_0 'pure bash repo exits 0 without triggering install' "$skip_out" "$skip_rc"
+assert_contains 'pure bash repo prints SKIPPED notice' "$skip_out" 'SKIPPED:'
+if [[ ! -e "${fail_uv_bin}/uv-calls.log" ]]; then
+  pass_case 'pure bash repo never invokes the installer'
+else
+  fail_case 'pure bash repo invoked uv before skipping'
+fi
+
+printf '\n=== behavior: SKIPPED when ratchet diff touches only non-code files (deferred install) ===\n'
+py_repo="${work_tmp}/py-repo"
+init_test_git_repo "$py_repo"
+printf '[project]\nname = "demo"\n' >"${py_repo}/pyproject.toml"
+printf 'def ok():\n    return 1\n' >"${py_repo}/app.py"
+printf '# Demo\n' >"${py_repo}/README.md"
+git -C "$py_repo" add .
+git -C "$py_repo" commit -q -m 'init'
+base_sha="$(git -C "$py_repo" rev-parse HEAD)"
+
+git -C "$py_repo" checkout -q -b docs-only
+printf '# Demo updated\n' >"${py_repo}/README.md"
+git -C "$py_repo" add README.md
+git -C "$py_repo" commit -q -m 'docs only'
+
+docs_out=''
+docs_rc=0
+docs_out="$(
+  env -u DESLOPPIFY_BIN \
+    CI_DESLOPPIFY_VENV_DIR="${work_tmp}/cold-venvs" \
+    PATH="${fail_uv_bin}:${PATH}" \
+    DESLOPPIFY_BASE="$base_sha" \
+    "$dev" "$py_repo" 2>&1
+)" || docs_rc=$?
+assert_exit_0 'docs-only PR in Python repo exits 0 without triggering install' "$docs_out" "$docs_rc"
+assert_contains 'docs-only PR emits SKIPPED notice' "$docs_out" 'SKIPPED:'
+if [[ ! -e "${fail_uv_bin}/uv-calls.log" ]]; then
+  pass_case 'docs-only PR never invokes the installer'
+else
+  fail_case 'docs-only PR invoked uv before skipping'
+fi
+
+printf '\n=== behavior: ratchet passes on pre-existing issues and cleans worktree ===\n'
+git -C "$py_repo" checkout -q -b code-change "$base_sha"
+printf 'def ok():\n    return 2\n' >"${py_repo}/app.py"
+git -C "$py_repo" add app.py
+git -C "$py_repo" commit -q -m 'update app.py'
+
+base_json="${work_tmp}/base.json"
+head_same_json="${work_tmp}/head-same.json"
+cat >"$base_json" <<'JSON'
+{
+  "work_items": {
+    "item1": {
+      "status": "open",
+      "tier": 3,
+      "detector": "complexity",
+      "file": "app.py",
+      "summary": "Pre-existing T3 issue"
+    }
+  }
+}
+JSON
+cat >"$head_same_json" <<'JSON'
+{
+  "issues": [
+    {
+      "status": "open",
+      "tier": "T3",
+      "detector": "complexity",
+      "file": "./app.py",
+      "summary": "Pre-existing T3 issue"
+    },
+    {
+      "status": "open",
+      "tier": 2,
+      "detector": "style",
+      "file": "app.py",
+      "summary": "Low-tier T2 issue ignored by default"
+    },
+    {
+      "status": "open",
+      "tier": 4,
+      "detector": "orphaned",
+      "file": "app.py",
+      "summary": "Ignored detector"
+    }
+  ]
+}
+JSON
+
+stub_pass="${work_tmp}/stub-pass"
+make_desloppify_stub "$stub_pass" "$base_json" "$head_same_json"
+
+pass_out=''
+pass_rc=0
+pass_out="$(DESLOPPIFY_BIN="$stub_pass" DESLOPPIFY_BASE="$base_sha" "$dev" "$py_repo" 2>&1)" || pass_rc=$?
+assert_exit_0 'ratchet passes when no new T3/T4 issues on changed files' "$pass_out" "$pass_rc"
+assert_contains 'ratchet pass prints summary' "$pass_out" 'desloppify ratchet: ok'
+
+wt_count="$(git -C "$py_repo" worktree list --porcelain | grep -c '^worktree ')"
+if [[ "$wt_count" == '1' ]]; then
+  pass_case 'ratchet pass removes temporary base worktree cleanly'
+else
+  fail_case "expected 1 worktree after pass, got ${wt_count}"
+fi
+
+printf '\n=== behavior: ratchet fails on new T3/T4 issue and cleans worktree ===\n'
+head_new_json="${work_tmp}/head-new.json"
+cat >"$head_new_json" <<'JSON'
+{
+  "findings": [
+    {
+      "status": "open",
+      "tier": 3,
+      "detector": "complexity",
+      "file": "app.py",
+      "summary": "Pre-existing T3 issue"
+    },
+    {
+      "status": "open",
+      "tier": 4,
+      "detector": "security",
+      "file": "app.py",
+      "summary": "New T4 finding introduced on branch"
+    }
+  ]
+}
+JSON
+
+stub_fail="${work_tmp}/stub-fail"
+make_desloppify_stub "$stub_fail" "$base_json" "$head_new_json"
+
+fail_out=''
+fail_rc=0
+fail_out="$(DESLOPPIFY_BIN="$stub_fail" DESLOPPIFY_BASE="$base_sha" "$dev" "$py_repo" 2>&1)" || fail_rc=$?
+assert_exit_nonzero 'ratchet fails when HEAD introduces new T4 issue' "$fail_out" "$fail_rc"
+assert_contains 'ratchet failure prints DESLOPPIFY_GATE_FAILED' "$fail_out" 'DESLOPPIFY_GATE_FAILED'
+assert_contains 'ratchet failure names new finding' "$fail_out" 'New T4 finding introduced on branch'
+if ! grep -qF 'Pre-existing T3 issue' <<<"$fail_out"; then
+  pass_case 'ratchet failure omits pre-existing BASE finding'
+else
+  fail_case 'ratchet failure should not report pre-existing BASE finding'
+fi
+
+wt_count_fail="$(git -C "$py_repo" worktree list --porcelain | grep -c '^worktree ')"
+if [[ "$wt_count_fail" == '1' ]]; then
+  pass_case 'ratchet failure still removes temporary base worktree cleanly'
+else
+  fail_case "expected 1 worktree after failure, got ${wt_count_fail}"
+fi
+
+printf '\n=== behavior: allowlist in .github/ci/desloppify.json suppresses matching finding ===\n'
+mkdir -p "${py_repo}/.github/ci"
+cat >"${py_repo}/.github/ci/desloppify.json" <<'JSON'
+{
+  "allowlist": [
+    {
+      "file": "app.py",
+      "detector": "security",
+      "summary": "New T4 finding introduced on branch"
+    }
+  ]
+}
+JSON
+
+allow_out=''
+allow_rc=0
+allow_out="$(DESLOPPIFY_BIN="$stub_fail" DESLOPPIFY_BASE="$base_sha" "$dev" "$py_repo" 2>&1)" || allow_rc=$?
+assert_exit_0 'allowlisted finding passes ratchet' "$allow_out" "$allow_rc"
+
+printf '\n=== behavior: full mode flags pre-existing open T3/T4 issues ===\n'
+full_out=''
+full_rc=0
+full_out="$(DESLOPPIFY_BIN="$stub_pass" "$dev" --mode full "$py_repo" 2>&1)" || full_rc=$?
+assert_exit_nonzero 'full mode fails on pre-existing T3 issue' "$full_out" "$full_rc"
+assert_contains 'full mode reports pre-existing issue' "$full_out" 'Pre-existing T3 issue'
+
+printf '\n=== behavior: security hardening (offline npm & tracked .desloppify/config.json) ===\n'
+env_log="${work_tmp}/scan-env.log"
+env_stub="${work_tmp}/stub-env"
+cat >"$env_stub" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == '--version' || "\${1:-}" == 'version' ]]; then
+  printf 'desloppify 1.0\\n'
+  exit 0
+fi
+printf 'offline=%s|OFFLINE=%s|cache=%s\\n' "\${npm_config_offline:-}" "\${NPM_CONFIG_OFFLINE:-}" "\${npm_config_cache:-}" >>"${env_log}"
+state_file=''
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    --state) state_file="\$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '{"work_items":{}}\n' >"\$state_file"
+EOF
+chmod +x "$env_stub"
+
+env_out=''
+env_rc=0
+env_out="$(DESLOPPIFY_BIN="$env_stub" "$dev" --mode full "$py_repo" 2>&1)" || env_rc=$?
+assert_exit_0 'env-capturing stub succeeds in full mode' "$env_out" "$env_rc"
+env_captured="$(cat "$env_log")"
+assert_contains 'scan sets npm_config_offline=true' "$env_captured" 'offline=true|OFFLINE=true|'
+assert_contains 'scan sets isolated temp npm_config_cache' "$env_captured" '/npm-cache'
+
+sec_repo="${work_tmp}/sec-repo"
+init_test_git_repo "$sec_repo"
+printf '[project]\nname = "sec"\n' >"${sec_repo}/pyproject.toml"
+printf 'x = 1\n' >"${sec_repo}/app.py"
+git -C "$sec_repo" add .
+git -C "$sec_repo" commit -q -m 'init'
+
+mkdir -p "${sec_repo}/.desloppify"
+printf '{"hermes_enabled": true}\n' >"${sec_repo}/.desloppify/config.json"
+
+untracked_out=''
+untracked_rc=0
+untracked_out="$(DESLOPPIFY_BIN="$env_stub" "$dev" --mode full "$sec_repo" 2>&1)" || untracked_rc=$?
+assert_exit_nonzero 'untracked .desloppify/config.json is refused too' "$untracked_out" "$untracked_rc"
+assert_contains 'untracked config refusal names the scanned tree' "$untracked_out" 'exists in the scanned tree'
+
+git -C "$sec_repo" add .desloppify/config.json
+tracked_out=''
+tracked_rc=0
+tracked_out="$(DESLOPPIFY_BIN="$env_stub" "$dev" --mode full "$sec_repo" 2>&1)" || tracked_rc=$?
+assert_exit_nonzero 'tracked .desloppify/config.json is rejected' "$tracked_out" "$tracked_rc"
+assert_contains 'tracked config rejection explains reason' "$tracked_out" 'tracked .desloppify/config.json is forbidden'
+
+printf '\n=== behavior: invalid git refs fail instead of skipping ===\n'
+bad_base_out=''
+bad_base_rc=0
+bad_base_out="$(DESLOPPIFY_BIN="$stub_pass" DESLOPPIFY_BASE='nonexistent-base-ref' "$dev" "$py_repo" 2>&1)" || bad_base_rc=$?
+assert_exit_nonzero 'invalid DESLOPPIFY_BASE fails non-zero' "$bad_base_out" "$bad_base_rc"
+assert_contains 'invalid DESLOPPIFY_BASE prints error' "$bad_base_out" 'invalid or unavailable git base ref'
+
+bad_head_out=''
+bad_head_rc=0
+bad_head_out="$(DESLOPPIFY_BIN="$stub_pass" DESLOPPIFY_BASE="$base_sha" DESLOPPIFY_HEAD='nonexistent-head-ref' "$dev" "$py_repo" 2>&1)" || bad_head_rc=$?
+assert_exit_nonzero 'invalid DESLOPPIFY_HEAD fails non-zero' "$bad_head_out" "$bad_head_rc"
+assert_contains 'invalid DESLOPPIFY_HEAD prints error' "$bad_head_out" 'invalid or unavailable git head ref'
+
+printf '\n=== behavior: per-scan DESLOPPIFY_ROOT/cwd and non-HEAD worktree scanning ===\n'
+root_log="${work_tmp}/root-scan.log"
+root_stub="${work_tmp}/stub-root"
+cat >"$root_stub" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == '--version' || "\${1:-}" == 'version' ]]; then
+  printf 'desloppify 1.0\\n'
+  exit 0
+fi
+scan_path=''
+state_file=''
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    --path) scan_path="\$2"; shift 2 ;;
+    --state) state_file="\$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+content="\$(cat "\${DESLOPPIFY_ROOT}/app.py" 2>/dev/null | tr '\n' ';')"
+printf 'pwd=%s|root=%s|path=%s|content=%s\\n' "\$PWD" "\${DESLOPPIFY_ROOT:-}" "\$scan_path" "\$content" >>"${root_log}"
+printf '{"work_items":{}}\n' >"\$state_file"
+EOF
+chmod +x "$root_stub"
+
+# Switch py_repo back to main (where app.py returns 1), then scan --head code-change (returns 2).
+git -C "$py_repo" checkout -q main
+nonhead_out=''
+nonhead_rc=0
+nonhead_out="$(
+  DESLOPPIFY_BIN="$root_stub" "$dev" --base main --head code-change "$py_repo" 2>&1
+)" || nonhead_rc=$?
+assert_exit_0 'non-HEAD ratchet scan succeeds' "$nonhead_out" "$nonhead_rc"
+root_captured="$(cat "$root_log")"
+assert_contains 'head scan runs in detached head-worktree with code-change content' "$root_captured" 'head-worktree|content=def ok():;    return 2;'
+assert_contains 'base scan runs in detached base-worktree with main content' "$root_captured" 'base-worktree|content=def ok():;    return 1;'
+# Verify pwd == DESLOPPIFY_ROOT == --path on every scan line.
+if python3 - "$root_log" <<'PY'
+import sys
+lines = [l for l in open(sys.argv[1], encoding="utf-8").read().splitlines() if l.strip()]
+assert len(lines) == 2, f"expected 2 scans, got {len(lines)}"
+for line in lines:
+    fields = dict(part.split("=", 1) for part in line.split("|"))
+    assert fields["pwd"] == fields["root"] == fields["path"], f"mismatch: {fields}"
+PY
+then
+  pass_case 'each scan sets DESLOPPIFY_ROOT and cwd equal to its scan directory'
+else
+  fail_case "DESLOPPIFY_ROOT/cwd mismatch: ${root_captured}"
+fi
+
+wt_count_nonhead="$(git -C "$py_repo" worktree list --porcelain | grep -c '^worktree ')"
+if [[ "$wt_count_nonhead" == '1' ]]; then
+  pass_case 'non-HEAD ratchet cleans up both head and base worktrees'
+else
+  fail_case "expected 1 worktree after non-HEAD scan, got ${wt_count_nonhead}"
+fi
+git -C "$py_repo" checkout -q code-change
+
+printf '\n=== behavior: ratchet preserves finding multiplicity ===\n'
+dup_one_json="${work_tmp}/dup-one.json"
+dup_two_json="${work_tmp}/dup-two.json"
+cat >"$dup_one_json" <<'JSON'
+{
+  "issues": [
+    {
+      "status": "open",
+      "tier": 3,
+      "detector": "empty-catch",
+      "file": "app.py",
+      "summary": "Empty catch block"
+    }
+  ]
+}
+JSON
+cat >"$dup_two_json" <<'JSON'
+{
+  "issues": [
+    {
+      "status": "open",
+      "tier": 3,
+      "detector": "empty-catch",
+      "file": "app.py",
+      "summary": "Empty catch block"
+    },
+    {
+      "status": "open",
+      "tier": 3,
+      "detector": "empty-catch",
+      "file": "app.py",
+      "summary": "Empty catch block"
+    }
+  ]
+}
+JSON
+
+stub_dup_fail="${work_tmp}/stub-dup-fail"
+make_desloppify_stub "$stub_dup_fail" "$dup_one_json" "$dup_two_json"
+dup_fail_out=''
+dup_fail_rc=0
+dup_fail_out="$(DESLOPPIFY_BIN="$stub_dup_fail" DESLOPPIFY_BASE="$base_sha" "$dev" "$py_repo" 2>&1)" || dup_fail_rc=$?
+assert_exit_nonzero 'ratchet fails when HEAD adds a second identical-summary finding' "$dup_fail_out" "$dup_fail_rc"
+assert_contains 'multiplicity failure reports 1 actionable issue' "$dup_fail_out" '1 actionable issue(s)'
+assert_contains 'multiplicity failure names empty-catch finding' "$dup_fail_out" 'Empty catch block'
+
+stub_dup_pass="${work_tmp}/stub-dup-pass"
+make_desloppify_stub "$stub_dup_pass" "$dup_two_json" "$dup_two_json"
+dup_pass_out=''
+dup_pass_rc=0
+dup_pass_out="$(DESLOPPIFY_BIN="$stub_dup_pass" DESLOPPIFY_BASE="$base_sha" "$dev" "$py_repo" 2>&1)" || dup_pass_rc=$?
+assert_exit_0 'ratchet passes when duplicate finding multiplicity is unchanged' "$dup_pass_out" "$dup_pass_rc"
+
+printf '\n=== behavior: ci_desloppify_ensure installer paths and failure cases ===\n'
+inst_root="${work_tmp}/installer-tests"
+mkdir -p "${inst_root}/uv-bin" "${inst_root}/py-bin" "${inst_root}/fail-bin" "${inst_root}/mismatch-bin"
+
+# 1 & 2. Cold uv install + cached reuse
+run_ensure_check() {
+  local -r venv_dir="$1"
+  local -r path_val="$2"
+  local -r label="$3"
+  env -u DESLOPPIFY_BIN \
+    CI_DESLOPPIFY_VENV_DIR="$venv_dir" \
+    REPOSITORY_HELPERS_DIR="${inst_root}/no-helpers" \
+    PATH="$path_val" \
+    bash -s -- "$lib" "$label" <<'EOF'
+set -euo pipefail
+# shellcheck disable=SC1090
+source "$1"
+ci_desloppify_ensure
+printf '%s=%s\n' "$2" "$(command -v desloppify)"
+EOF
+}
+
+uv_log="${inst_root}/uv.log"
+cat >"${inst_root}/uv-bin/uv" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "\$*" >>"${uv_log}"
+if [[ "\${1:-}" == 'venv' ]]; then
+  mkdir -p "\$2/bin"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"\$2/bin/python"
+  chmod +x "\$2/bin/python"
+elif [[ "\${1:-}" == 'pip' && "\${2:-}" == 'install' ]]; then
+  py_path=''
+  while [[ \$# -gt 0 ]]; do
+    case "\$1" in
+      --python) py_path="\$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  bin_dir="\$(dirname "\$py_path")"
+  printf '#!/usr/bin/env bash\nprintf "desloppify 1.0\\n"\n' >"\${bin_dir}/desloppify"
+  chmod +x "\${bin_dir}/desloppify"
+fi
+EOF
+chmod +x "${inst_root}/uv-bin/uv"
+
+uv_out=''
+uv_rc=0
+uv_out="$(run_ensure_check "${inst_root}/uv-venvs" "${inst_root}/uv-bin:/usr/bin:/bin" 'first' 2>&1)" || uv_rc=$?
+assert_exit_0 'cold uv install succeeds' "$uv_out" "$uv_rc"
+uv_calls="$(cat "$uv_log")"
+assert_contains 'cold uv install creates venv' "$uv_calls" 'venv '
+assert_contains 'cold uv install requests desloppify[treesitter]==1.0' "$uv_calls" 'desloppify[treesitter]==1.0'
+
+uv_call_count_before="$(wc -l <"$uv_log" | tr -d ' ')"
+uv_reuse_out=''
+uv_reuse_rc=0
+uv_reuse_out="$(run_ensure_check "${inst_root}/uv-venvs" "${inst_root}/uv-bin:/usr/bin:/bin" 'reused' 2>&1)" || uv_reuse_rc=$?
+assert_exit_0 'cached venv reuse succeeds' "$uv_reuse_out" "$uv_reuse_rc"
+uv_call_count_after="$(wc -l <"$uv_log" | tr -d ' ')"
+if [[ "$uv_call_count_before" == "$uv_call_count_after" ]]; then
+  pass_case 'cached venv reuse does not invoke uv again'
+else
+  fail_case "expected uv call count ${uv_call_count_before}, got ${uv_call_count_after}"
+fi
+
+# 3. python3 -m venv fallback (no uv on PATH)
+py_log="${inst_root}/py.log"
+cat >"${inst_root}/py-bin/python3" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'python3 %s\n' "\$*" >>"${py_log}"
+if [[ "\${1:-}" == '-m' && "\${2:-}" == 'venv' ]]; then
+  vdir="\$3"
+  mkdir -p "\${vdir}/bin"
+  cat >"\${vdir}/bin/python" <<INNER
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'venv-python %s\n' "\\\$*" >>"${py_log}"
+printf '#!/usr/bin/env bash\nprintf "desloppify 1.0\\\\n"\n' >"\${vdir}/bin/desloppify"
+chmod +x "\${vdir}/bin/desloppify"
+INNER
+  chmod +x "\${vdir}/bin/python"
+fi
+EOF
+chmod +x "${inst_root}/py-bin/python3"
+
+if PATH="${inst_root}/py-bin:/usr/bin:/bin" command -v uv >/dev/null 2>&1; then
+  fail_case 'a host uv is on the fallback PATH, so the python3 fallback would not run'
+else
+  pass_case 'no uv resolves on the python3 fallback PATH'
+fi
+py_fb_out=''
+py_fb_rc=0
+py_fb_out="$(run_ensure_check "${inst_root}/py-venvs" "${inst_root}/py-bin:/usr/bin:/bin" 'fallback' 2>&1)" || py_fb_rc=$?
+assert_exit_0 'python3 -m venv fallback succeeds when uv is absent' "$py_fb_out" "$py_fb_rc"
+py_calls="$(cat "$py_log")"
+assert_contains 'python3 fallback runs -m venv' "$py_calls" 'python3 -m venv '
+assert_contains 'python3 fallback installs desloppify[treesitter]==1.0' "$py_calls" 'desloppify[treesitter]==1.0'
+
+# 4. Failed install
+cat >"${inst_root}/fail-bin/uv" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == 'venv' ]]; then
+  mkdir -p "$2/bin"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$2/bin/python"
+  chmod +x "$2/bin/python"
+  exit 0
+fi
+printf 'simulated pip failure\n' >&2
+exit 1
+EOF
+chmod +x "${inst_root}/fail-bin/uv"
+
+inst_fail_out=''
+inst_fail_rc=0
+inst_fail_out="$(run_ensure_check "${inst_root}/fail-venvs" "${inst_root}/fail-bin:/usr/bin:/bin" 'fail' 2>&1)" || inst_fail_rc=$?
+assert_exit_nonzero 'failed uv pip install propagates non-zero exit' "$inst_fail_out" "$inst_fail_rc"
+if [[ ! -e "${inst_root}/fail-venvs/desloppify-1.0/.ci-desloppify-extras" ]]; then
+  pass_case 'a failed install does not write the extras marker'
+else
+  fail_case 'a failed install still wrote the extras marker'
+fi
+assert_contains 'a failed install reports the installer failure itself' "$inst_fail_out" 'simulated pip failure'
+if grep -qF 'PATH resolves' <<<"$inst_fail_out"; then
+  fail_case "failed install fell through to the version check: ${inst_fail_out}"
+else
+  pass_case 'a failed install stops before the misleading version check'
+fi
+
+# 5. Version-mismatched install
+cat >"${inst_root}/mismatch-bin/uv" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == 'venv' ]]; then
+  mkdir -p "$2/bin"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$2/bin/python"
+  chmod +x "$2/bin/python"
+elif [[ "${1:-}" == 'pip' && "${2:-}" == 'install' ]]; then
+  py_path=''
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --python) py_path="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  bin_dir="$(dirname "$py_path")"
+  printf '#!/usr/bin/env bash\nprintf "desloppify 0.9.9\\n"\n' >"${bin_dir}/desloppify"
+  chmod +x "${bin_dir}/desloppify"
+fi
+EOF
+chmod +x "${inst_root}/mismatch-bin/uv"
+
+mismatch_out=''
+mismatch_rc=0
+mismatch_out="$(run_ensure_check "${inst_root}/mismatch-venvs" "${inst_root}/mismatch-bin:/usr/bin:/bin" 'mismatch' 2>&1)" || mismatch_rc=$?
+assert_exit_nonzero 'version-mismatched install fails non-zero' "$mismatch_out" "$mismatch_rc"
+assert_contains 'version mismatch reports expected and resolved versions' "$mismatch_out" 'installed desloppify 1.0 but PATH resolves 0.9.9'
+
+printf '\n=== behavior: renames, dot-directories, config validation and overrides ===\n'
+empty_json="${work_tmp}/empty.json"
+printf '{"issues": []}\n' >"$empty_json"
+
+# A finding that already existed in a renamed file is not new.
+ren_repo="${work_tmp}/ren-repo"
+init_test_git_repo "$ren_repo"
+printf '[project]\nname = "ren"\n' >"${ren_repo}/pyproject.toml"
+printf 'def f():\n    return 1\n    # padding line one\n    # padding line two\n' >"${ren_repo}/old.py"
+git -C "$ren_repo" add .
+git -C "$ren_repo" commit -q -m 'init'
+ren_base_sha="$(git -C "$ren_repo" rev-parse HEAD)"
+git -C "$ren_repo" checkout -q -b rename-change
+git -C "$ren_repo" mv old.py new.py
+git -C "$ren_repo" commit -q -m 'rename old.py'
+ren_base_json="${work_tmp}/ren-base.json"
+ren_head_json="${work_tmp}/ren-head.json"
+printf '{"issues":[{"status":"open","tier":3,"detector":"complexity","file":"old.py","summary":"Moved"}]}\n' >"$ren_base_json"
+printf '{"issues":[{"status":"open","tier":3,"detector":"complexity","file":"new.py","summary":"Moved"}]}\n' >"$ren_head_json"
+stub_ren="${work_tmp}/stub-ren"
+make_desloppify_stub "$stub_ren" "$ren_base_json" "$ren_head_json"
+ren_out=''
+ren_rc=0
+ren_out="$(DESLOPPIFY_BIN="$stub_ren" DESLOPPIFY_BASE="$ren_base_sha" "$dev" "$ren_repo" 2>&1)" || ren_rc=$?
+assert_exit_0 'ratchet passes when a pre-existing finding only moved with a renamed file' "$ren_out" "$ren_rc"
+assert_contains 'rename ratchet prints the ok summary' "$ren_out" 'desloppify ratchet: ok'
+
+# Findings in a dot-directory keep their leading dot.
+dot_repo="${work_tmp}/dot-repo"
+init_test_git_repo "$dot_repo"
+printf '[project]\nname = "dot"\n' >"${dot_repo}/pyproject.toml"
+printf 'x = 1\n' >"${dot_repo}/app.py"
+git -C "$dot_repo" add .
+git -C "$dot_repo" commit -q -m 'init'
+dot_base_sha="$(git -C "$dot_repo" rev-parse HEAD)"
+git -C "$dot_repo" checkout -q -b dot-change
+mkdir -p "${dot_repo}/.github"
+printf 'y = 2\n' >"${dot_repo}/.github/tool.py"
+git -C "$dot_repo" add .github/tool.py
+git -C "$dot_repo" commit -q -m 'add .github/tool.py'
+dot_head_json="${work_tmp}/dot-head.json"
+printf '{"issues":[{"status":"open","tier":3,"detector":"complexity","file":".github/tool.py","summary":"Dot dir"}]}\n' >"$dot_head_json"
+stub_dot="${work_tmp}/stub-dot"
+make_desloppify_stub "$stub_dot" "$empty_json" "$dot_head_json"
+dot_out=''
+dot_rc=0
+dot_out="$(DESLOPPIFY_BIN="$stub_dot" DESLOPPIFY_BASE="$dot_base_sha" "$dev" "$dot_repo" 2>&1)" || dot_rc=$?
+assert_exit_nonzero 'ratchet fails on a new finding under a dot-directory' "$dot_out" "$dot_rc"
+assert_contains 'dot-directory finding keeps its leading dot' "$dot_out" '] .github/tool.py:'
+
+# Config values the gate cannot act on are errors, not silent skips.
+bad_lang_cfg="${work_tmp}/bad-lang.json"
+printf '{"languages": ["Python"]}\n' >"$bad_lang_cfg"
+bad_lang_out=''
+bad_lang_rc=0
+bad_lang_out="$(DESLOPPIFY_BIN="$stub_pass" DESLOPPIFY_CONFIG="$bad_lang_cfg" "$dev" --mode full "$py_repo" 2>&1)" || bad_lang_rc=$?
+assert_exit_nonzero 'an unknown language in the config fails instead of skipping' "$bad_lang_out" "$bad_lang_rc"
+assert_contains 'unknown language error names the value' "$bad_lang_out" "unknown desloppify language: 'Python'"
+
+bad_tier_cfg="${work_tmp}/bad-tier.json"
+printf '{"min_tier": "high"}\n' >"$bad_tier_cfg"
+bad_tier_out=''
+bad_tier_rc=0
+bad_tier_out="$(DESLOPPIFY_BIN="$stub_pass" DESLOPPIFY_CONFIG="$bad_tier_cfg" "$dev" --mode full "$py_repo" 2>&1)" || bad_tier_rc=$?
+assert_exit_nonzero 'an unparseable min_tier fails instead of falling back to T3' "$bad_tier_out" "$bad_tier_rc"
+assert_contains 'min_tier error names the value' "$bad_tier_out" "invalid desloppify min_tier: 'high'"
+
+for bad_case in 'min_tier|"T5"|invalid desloppify min_tier' \
+  'min_tier|9|invalid desloppify min_tier' \
+  'excludes|"vendor"|config '"'"'excludes'"'"' must be a JSON array' \
+  'allowlist|{}|config '"'"'allowlist'"'"' must be a JSON array'; do
+  bad_key="${bad_case%%|*}"
+  bad_rest="${bad_case#*|}"
+  bad_val="${bad_rest%%|*}"
+  bad_msg="${bad_rest#*|}"
+  bad_cfg="${work_tmp}/bad-${bad_key}.json"
+  printf '{"%s": %s}\n' "$bad_key" "$bad_val" >"$bad_cfg"
+  bad_out=''
+  bad_rc=0
+  bad_out="$(DESLOPPIFY_BIN="$stub_pass" DESLOPPIFY_CONFIG="$bad_cfg" "$dev" --mode full "$py_repo" 2>&1)" || bad_rc=$?
+  assert_exit_nonzero "config ${bad_key}=${bad_val} is rejected" "$bad_out" "$bad_rc"
+  assert_contains "config ${bad_key}=${bad_val} error explains why" "$bad_out" "$bad_msg"
+done
+
+# A relative DESLOPPIFY_BIN keeps working when the base scan runs from a temporary worktree.
+mkdir -p "${work_tmp}/rel"
+cp "$stub_pass" "${work_tmp}/rel/stub-pass"
+rel_out=''
+rel_rc=0
+rel_out="$(cd "${work_tmp}/rel" && DESLOPPIFY_BIN=./stub-pass DESLOPPIFY_BASE="$base_sha" "$dev" "$py_repo" 2>&1)" || rel_rc=$?
+assert_exit_0 'a relative DESLOPPIFY_BIN resolves for the base worktree scan too' "$rel_out" "$rel_rc"
+
+# A desloppify already on PATH at the pinned version is not trusted: it may lack the extras.
+mkdir -p "${inst_root}/global-bin"
+printf '#!/usr/bin/env bash\nprintf "desloppify 1.0\\n"\n' >"${inst_root}/global-bin/desloppify"
+chmod +x "${inst_root}/global-bin/desloppify"
+bypass_out=''
+bypass_rc=0
+bypass_out="$(run_ensure_check "${inst_root}/bypass-venvs" \
+  "${inst_root}/uv-bin:${inst_root}/global-bin:/usr/bin:/bin" 'bypass' 2>&1)" || bypass_rc=$?
+assert_exit_0 'ensure installs the extras venv even when a global desloppify matches the pin' "$bypass_out" "$bypass_rc"
+assert_contains 'ensure resolves desloppify from the isolated venv, not the global one' \
+  "$bypass_out" 'bypass-venvs/desloppify-1.0/bin/desloppify'
+
+# A relative venv cache root is made absolute before it goes on PATH.
+rel_venv_out=''
+rel_venv_rc=0
+rel_venv_out="$(cd "$inst_root" && run_ensure_check 'rel-venvs' \
+  "${inst_root}/uv-bin:/usr/bin:/bin" 'relroot' 2>&1)" || rel_venv_rc=$?
+assert_exit_0 'a relative CI_DESLOPPIFY_VENV_DIR still installs' "$rel_venv_out" "$rel_venv_rc"
+assert_contains 'a relative venv root resolves to an absolute path on PATH' \
+  "$rel_venv_out" "relroot=${inst_root}/rel-venvs/desloppify-1.0/bin/desloppify"
+
+# A venv directory left behind by an interrupted creation is rebuilt, not reused.
+mkdir -p "${inst_root}/broken-venvs/desloppify-1.0"
+printf 'stale\n' >"${inst_root}/broken-venvs/desloppify-1.0/leftover"
+broken_out=''
+broken_rc=0
+broken_out="$(run_ensure_check "${inst_root}/broken-venvs" \
+  "${inst_root}/uv-bin:/usr/bin:/bin" 'broken' 2>&1)" || broken_rc=$?
+assert_exit_0 'ensure recovers from a venv directory with no python' "$broken_out" "$broken_rc"
+if [[ ! -e "${inst_root}/broken-venvs/desloppify-1.0/leftover" ]]; then
+  pass_case 'the broken venv directory was removed before it was recreated'
+else
+  fail_case 'the broken venv directory was reused with its leftover file'
+fi
+
+# With only DESLOPPIFY_HEAD exported, the base is the merge-base with that head.
+hd_repo="${work_tmp}/head-repo"
+init_test_git_repo "$hd_repo"
+printf 'a\n' >"${hd_repo}/a.txt"
+git -C "$hd_repo" add .
+git -C "$hd_repo" commit -q -m 'A'
+hd_fork_sha="$(git -C "$hd_repo" rev-parse HEAD)"
+git -C "$hd_repo" checkout -q -b feat1
+printf 'b\n' >"${hd_repo}/b.txt"
+git -C "$hd_repo" add .
+git -C "$hd_repo" commit -q -m 'B'
+git -C "$hd_repo" checkout -q main
+printf 'm\n' >"${hd_repo}/m.txt"
+git -C "$hd_repo" add .
+git -C "$hd_repo" commit -q -m 'M'
+hd_out=''
+hd_rc=0
+hd_out="$(
+  bash -c '
+    set -euo pipefail
+    # shellcheck disable=SC1091
+    source "$1/scripts/lib/pre-pr-ecosystem"
+    export DESLOPPIFY_HEAD=feat1
+    unset DESLOPPIFY_BASE
+    prec_desloppify_set_range_env "$2"
+    printf "base=%s head=%s\n" "$DESLOPPIFY_BASE" "$DESLOPPIFY_HEAD"
+  ' -- "$rh_root" "$hd_repo" 2>&1
+)" || hd_rc=$?
+assert_exit_0 'range inference with only DESLOPPIFY_HEAD runs cleanly' "$hd_out" "$hd_rc"
+assert_contains 'the base is the merge-base with the exported head, not with HEAD' \
+  "$hd_out" "base=${hd_fork_sha} head=feat1"
+
+# pre-pr-checks keeps a range the operator exported.
+range_out=''
+range_rc=0
+range_out="$(
+  bash -c '
+    set -euo pipefail
+    # shellcheck disable=SC1091
+    source "$1/scripts/lib/pre-pr-ecosystem"
+    export DESLOPPIFY_BASE=origin/master
+    unset DESLOPPIFY_HEAD
+    prec_desloppify_set_range_env "$2"
+    printf "base=%s head=%s\n" "$DESLOPPIFY_BASE" "$DESLOPPIFY_HEAD"
+    export DESLOPPIFY_HEAD=feature-x
+    prec_desloppify_set_range_env "$2"
+    printf "base=%s head=%s\n" "$DESLOPPIFY_BASE" "$DESLOPPIFY_HEAD"
+  ' -- "$rh_root" "$py_repo" 2>&1
+)" || range_rc=$?
+assert_exit_0 'range override handling runs cleanly' "$range_out" "$range_rc"
+assert_contains 'an exported DESLOPPIFY_BASE survives with HEAD defaulted' "$range_out" 'base=origin/master head=HEAD'
+assert_contains 'an exported DESLOPPIFY_HEAD survives too' "$range_out" 'base=origin/master head=feature-x'
+
+printf '\n=== behavior: moved base, finding identity, head snapshot, working-tree renames ===\n'
+# A base that main has moved past the fork point is compared at the fork point.
+mv_repo="${work_tmp}/moved-repo"
+init_test_git_repo "$mv_repo"
+printf '[project]\nname = "mv"\n' >"${mv_repo}/pyproject.toml"
+printf 'def f():\n    return 1\n' >"${mv_repo}/app.py"
+git -C "$mv_repo" add .
+git -C "$mv_repo" commit -q -m 'fork point'
+git -C "$mv_repo" checkout -q -b pr-branch
+printf 'def f():\n    return 2\n' >"${mv_repo}/app.py"
+git -C "$mv_repo" commit -q -am 'pr change'
+git -C "$mv_repo" checkout -q main
+printf 'def f():\n    return 3\n' >"${mv_repo}/app.py"
+git -C "$mv_repo" commit -q -am 'main fixes the finding'
+git -C "$mv_repo" checkout -q pr-branch
+mv_fork_json="${work_tmp}/mv-fork.json"
+mv_tip_json="${work_tmp}/mv-tip.json"
+printf '{"issues":[{"status":"open","tier":3,"detector":"complexity","file":"app.py","summary":"Old finding"}]}\n' >"$mv_fork_json"
+printf '{"issues":[]}\n' >"$mv_tip_json"
+mv_stub="${work_tmp}/stub-moved"
+cat >"$mv_stub" <<STUB
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == '--version' ]]; then printf 'desloppify 1.0\\n'; exit 0; fi
+scan_path='' state_file=''
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in --path) scan_path="\$2"; shift 2 ;; --state) state_file="\$2"; shift 2 ;; *) shift ;; esac
+done
+if [[ "\$(basename "\$scan_path")" == base-worktree ]]; then
+  if grep -q 'return 1' "\${scan_path}/app.py"; then cp "${mv_fork_json}" "\$state_file"; else cp "${mv_tip_json}" "\$state_file"; fi
+else
+  cp "${mv_fork_json}" "\$state_file"
+fi
+STUB
+chmod +x "$mv_stub"
+mv_out=''
+mv_rc=0
+mv_out="$(DESLOPPIFY_BIN="$mv_stub" DESLOPPIFY_BASE=main "$dev" "$mv_repo" 2>&1)" || mv_rc=$?
+assert_exit_0 'a base branch that moved past the fork point does not report old findings as new' "$mv_out" "$mv_rc"
+assert_contains 'moved-base ratchet prints the ok summary' "$mv_out" 'desloppify ratchet: ok'
+
+# Findings are matched by their id, not by their summary wording.
+id_base_json="${work_tmp}/id-base.json"
+id_head_json="${work_tmp}/id-head.json"
+printf '{"work_items":{"complexity::app.py::f":{"id":"complexity::app.py::f","status":"open","tier":3,"detector":"complexity","file":"app.py","summary":"f is too complex (12)"}}}\n' >"$id_base_json"
+printf '{"work_items":{"complexity::app.py::f":{"id":"complexity::app.py::f","status":"open","tier":3,"detector":"complexity","file":"app.py","summary":"f is too complex (13)"}}}\n' >"$id_head_json"
+stub_id="${work_tmp}/stub-id"
+make_desloppify_stub "$stub_id" "$id_base_json" "$id_head_json"
+id_out=''
+id_rc=0
+id_out="$(DESLOPPIFY_BIN="$stub_id" DESLOPPIFY_BASE="$base_sha" "$dev" "$py_repo" 2>&1)" || id_rc=$?
+assert_exit_0 'a finding whose summary text changed but whose id did not is not new' "$id_out" "$id_rc"
+printf '{"work_items":{"complexity::app.py::g":{"id":"complexity::app.py::g","status":"open","tier":3,"detector":"complexity","file":"app.py","summary":"g is too complex"}}}\n' >"$id_head_json"
+id_new_out=''
+id_new_rc=0
+id_new_out="$(DESLOPPIFY_BIN="$stub_id" DESLOPPIFY_BASE="$base_sha" "$dev" "$py_repo" 2>&1)" || id_new_rc=$?
+assert_exit_nonzero 'a finding with a different id is new' "$id_new_out" "$id_new_rc"
+
+# An explicit head is judged by its own snapshot's language markers.
+hs_repo="${work_tmp}/headsnap-repo"
+init_test_git_repo "$hs_repo"
+printf '#!/usr/bin/env bash\necho hi\n' >"${hs_repo}/hello.sh"
+git -C "$hs_repo" add .
+git -C "$hs_repo" commit -q -m 'shell only'
+hs_base_sha="$(git -C "$hs_repo" rev-parse HEAD)"
+git -C "$hs_repo" checkout -q -b adds-python
+printf '[project]\nname = "hs"\n' >"${hs_repo}/pyproject.toml"
+printf 'x = 1\n' >"${hs_repo}/app.py"
+git -C "$hs_repo" add .
+git -C "$hs_repo" commit -q -m 'adds python'
+hs_head_sha="$(git -C "$hs_repo" rev-parse HEAD)"
+git -C "$hs_repo" checkout -q main
+hs_out=''
+hs_rc=0
+hs_out="$(DESLOPPIFY_BIN="$stub_pass" DESLOPPIFY_BASE="$hs_base_sha" DESLOPPIFY_HEAD="$hs_head_sha" "$dev" "$hs_repo" 2>&1)" || hs_rc=$?
+assert_exit_0 'an explicit head that adds python runs the scan from a shell-only checkout' "$hs_out" "$hs_rc"
+if grep -qF 'SKIPPED:' <<<"$hs_out"; then
+  fail_case "explicit head was skipped by the current checkout's markers: ${hs_out}"
+else
+  pass_case 'an explicit head is not skipped by the current checkout markers'
+fi
+
+# A rename made in the working tree (not yet committed) moves its findings too.
+wt_repo="${work_tmp}/wt-rename-repo"
+init_test_git_repo "$wt_repo"
+printf '[project]\nname = "wt"\n' >"${wt_repo}/pyproject.toml"
+printf 'def f():\n    return 1\n    # padding one\n    # padding two\n' >"${wt_repo}/old.py"
+git -C "$wt_repo" add .
+git -C "$wt_repo" commit -q -m 'init'
+wt_base_sha="$(git -C "$wt_repo" rev-parse HEAD)"
+git -C "$wt_repo" mv old.py new.py
+wt_out=''
+wt_rc=0
+wt_out="$(DESLOPPIFY_BIN="$stub_ren" DESLOPPIFY_BASE="$wt_base_sha" "$dev" "$wt_repo" 2>&1)" || wt_rc=$?
+assert_exit_0 'a staged working-tree rename keeps its existing findings' "$wt_out" "$wt_rc"
+
+# A file renamed in a commit and again in the working tree keeps its findings.
+ch_repo="${work_tmp}/chain-rename-repo"
+init_test_git_repo "$ch_repo"
+printf '[project]\nname = "ch"\n' >"${ch_repo}/pyproject.toml"
+printf 'def f():\n    return 1\n    # padding one\n    # padding two\n' >"${ch_repo}/a.py"
+git -C "$ch_repo" add .
+git -C "$ch_repo" commit -q -m 'init'
+ch_base_sha="$(git -C "$ch_repo" rev-parse HEAD)"
+git -C "$ch_repo" mv a.py b.py
+git -C "$ch_repo" commit -q -m 'rename a to b'
+git -C "$ch_repo" mv b.py c.py
+ch_base_json="${work_tmp}/ch-base.json"
+ch_head_json="${work_tmp}/ch-head.json"
+printf '{"issues":[{"status":"open","tier":3,"detector":"complexity","file":"a.py","summary":"Moved twice"}]}\n' >"$ch_base_json"
+printf '{"issues":[{"status":"open","tier":3,"detector":"complexity","file":"c.py","summary":"Moved twice"}]}\n' >"$ch_head_json"
+stub_ch="${work_tmp}/stub-chain"
+make_desloppify_stub "$stub_ch" "$ch_base_json" "$ch_head_json"
+ch_out=''
+ch_rc=0
+ch_out="$(DESLOPPIFY_BIN="$stub_ch" DESLOPPIFY_BASE="$ch_base_sha" "$dev" "$ch_repo" 2>&1)" || ch_rc=$?
+assert_exit_0 'a file renamed in a commit and again in the working tree keeps its findings' "$ch_out" "$ch_rc"
+
+# A path renamed away in a commit and reused by a staged rename keeps both findings: the
+# renames apply in snapshot order, so x.py (staged to a.py) never chains on to b.py.
+so_repo="${work_tmp}/order-rename-repo"
+init_test_git_repo "$so_repo"
+printf '[project]\nname = "so"\n' >"${so_repo}/pyproject.toml"
+printf 'def alpha():\n    return 1\n    # alpha padding one\n    # alpha padding two\n    # alpha three\n' >"${so_repo}/a.py"
+printf 'def xray():\n    return 2\n    # xray padding one\n    # xray padding two\n    # xray three\n' >"${so_repo}/x.py"
+git -C "$so_repo" add .
+git -C "$so_repo" commit -q -m 'init'
+so_base_sha="$(git -C "$so_repo" rev-parse HEAD)"
+git -C "$so_repo" mv a.py b.py
+git -C "$so_repo" commit -q -m 'rename a to b'
+git -C "$so_repo" mv x.py a.py
+so_base_json="${work_tmp}/so-base.json"
+so_head_json="${work_tmp}/so-head.json"
+printf '{"issues":[{"status":"open","tier":3,"detector":"complexity","file":"a.py","summary":"Alpha"},{"status":"open","tier":3,"detector":"complexity","file":"x.py","summary":"Xray"}]}\n' >"$so_base_json"
+printf '{"issues":[{"status":"open","tier":3,"detector":"complexity","file":"b.py","summary":"Alpha"},{"status":"open","tier":3,"detector":"complexity","file":"a.py","summary":"Xray"}]}\n' >"$so_head_json"
+stub_so="${work_tmp}/stub-order"
+make_desloppify_stub "$stub_so" "$so_base_json" "$so_head_json"
+so_out=''
+so_rc=0
+so_out="$(DESLOPPIFY_BIN="$stub_so" DESLOPPIFY_BASE="$so_base_sha" "$dev" "$so_repo" 2>&1)" || so_rc=$?
+assert_exit_0 'a path renamed away and reused by a staged rename keeps both findings' "$so_out" "$so_rc"
+
+# A default branch that shares no history with the head (a shallow checkout) is an error, not a skip.
+nb_repo="${work_tmp}/no-merge-base-repo"
+init_test_git_repo "$nb_repo"
+printf '[project]\nname = "nb"\n' >"${nb_repo}/pyproject.toml"
+printf 'def f():\n    return 1\n' >"${nb_repo}/a.py"
+git -C "$nb_repo" add .
+git -C "$nb_repo" commit -q -m 'init'
+git -C "$nb_repo" branch -M main
+git -C "$nb_repo" checkout -q --orphan unrelated
+printf 'def g():\n    return 2\n' >"${nb_repo}/a.py"
+git -C "$nb_repo" add .
+git -C "$nb_repo" commit -q -m 'unrelated root'
+stub_nb="${work_tmp}/stub-nobase"
+make_desloppify_stub "$stub_nb" "$so_base_json" "$so_head_json"
+nb_out=''
+nb_rc=0
+nb_out="$(env -u DESLOPPIFY_BASE DESLOPPIFY_BIN="$stub_nb" "$dev" "$nb_repo" 2>&1)" || nb_rc=$?
+assert_contains 'a default branch with no merge base prints DESLOPPIFY_NO_MERGE_BASE' "$nb_out" 'DESLOPPIFY_NO_MERGE_BASE'
+if [[ "$nb_rc" -ne 0 ]]; then
+  pass_case 'a default branch with no merge base fails the ratchet'
+else
+  fail_case 'a default branch with no merge base passed the ratchet'
+fi
+
+# The venv install is serialised by a flock; without flock it installs unguarded with a NOTE.
+lock_root="${inst_root}/lock-venvs"
+mkdir -p "$lock_root"
+if command -v flock >/dev/null 2>&1; then
+  flock_dir="$(dirname "$(command -v flock)")"
+  exec 8>"${lock_root}/.lock-desloppify-1.0"
+  flock --nonblock 8
+  lock_out=''
+  lock_rc=0
+  lock_out="$(CI_DESLOPPIFY_LOCK_WAIT_S=0 run_ensure_check "$lock_root" "${inst_root}/uv-bin:/usr/bin:/bin:${flock_dir}" 'locked' 2>&1)" || lock_rc=$?
+  exec 8>&-
+  assert_exit_nonzero 'a held install lock fails once the wait budget is spent' "$lock_out" "$lock_rc"
+  assert_contains 'a held install lock reports WAIT_TIMEOUT' "$lock_out" 'WAIT_TIMEOUT what=desloppify-install-lock'
+  free_out=''
+  free_rc=0
+  free_out="$(CI_DESLOPPIFY_LOCK_WAIT_S=0 run_ensure_check "$lock_root" "${inst_root}/uv-bin:/usr/bin:/bin:${flock_dir}" 'free' 2>&1)" || free_rc=$?
+  assert_exit_0 'the install proceeds once the lock is released' "$free_out" "$free_rc"
+else
+  noflock_out=''
+  noflock_rc=0
+  noflock_out="$(run_ensure_check "$lock_root" "${inst_root}/uv-bin:/usr/bin:/bin" 'noflock' 2>&1)" || noflock_rc=$?
+  assert_exit_0 'a host without flock still installs' "$noflock_out" "$noflock_rc"
+  assert_contains 'a host without flock says it installs without a lock' "$noflock_out" 'without a lock'
+fi
+oct_out=''
+oct_rc=0
+oct_out="$(CI_DESLOPPIFY_LOCK_WAIT_S=08 run_ensure_check "${inst_root}/octal-venvs" "${inst_root}/uv-bin:/usr/bin:/bin:${flock_dir:-/nonexistent}" 'octal' 2>&1)" || oct_rc=$?
+assert_exit_0 'a zero-padded lock wait such as 08 is read as decimal' "$oct_out" "$oct_rc"
+bad_wait_out=''
+bad_wait_rc=0
+bad_wait_out="$(CI_DESLOPPIFY_LOCK_WAIT_S=soon run_ensure_check "${inst_root}/badwait-venvs" "${inst_root}/uv-bin:/usr/bin:/bin" 'badwait' 2>&1)" || bad_wait_rc=$?
+assert_exit_nonzero 'a non-numeric lock wait is rejected' "$bad_wait_out" "$bad_wait_rc"
+
+# The copied consumer wrapper runs on its own, with no repository-helpers files beside it.
+cons_repo="${work_tmp}/consumer-repo"
+init_test_git_repo "$cons_repo"
+mkdir -p "${cons_repo}/.github/ci"
+cp "$lib" "${cons_repo}/.github/ci/desloppify"
+printf '#!/usr/bin/env bash\necho hi\n' >"${cons_repo}/hello.sh"
+git -C "$cons_repo" add .
+git -C "$cons_repo" commit -q -m 'adopt desloppify'
+cons_out=''
+cons_rc=0
+cons_out="$(cd "$cons_repo" && env -u DESLOPPIFY_BIN -u REPOSITORY_HELPERS_DIR \
+  HOME="${work_tmp}/no-home" CI_DESLOPPIFY_VENV_DIR="${work_tmp}/cons-venvs" \
+  bash .github/ci/desloppify 2>&1)" || cons_rc=$?
+assert_exit_0 'the copied wrapper runs standalone in a consumer checkout' "$cons_out" "$cons_rc"
+assert_contains 'the standalone wrapper reaches its SKIPPED notice' "$cons_out" 'SKIPPED:'
+
+printf '\n=== behavior: ci-desloppify-policy pin reading and PyPI release-age gate ===\n'
+policy_out=''
+policy_rc=0
+policy_out="$(
+  bash -c '
+    set -euo pipefail
+    rh_root="$1"
+    work_tmp="$2"
+    # shellcheck disable=SC1091
+    source "${rh_root}/scripts/lib/release-age-defaults"
+    # shellcheck disable=SC1091
+    source "${rh_root}/scripts/lib/ci-desloppify-policy"
+
+    pinned="$(ci_desloppify_policy_read_pinned_version)"
+    printf "pinned=%s\n" "$pinned"
+
+    # Build a synthetic PyPI payload: 1.0 (old), 1.1 (old, yanked), 1.2 (2 days old), 1.3a1 (old prerelease)
+    pypi_file="${work_tmp}/pypi.json"
+    python3 - "$pypi_file" <<PY
+import datetime, json, sys
+now = datetime.datetime.now(datetime.timezone.utc)
+old_ts = (now - datetime.timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+young_ts = (now - datetime.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+payload = {
+    "releases": {
+        "0.9.15": [{"upload_time_iso_8601": old_ts, "yanked": False}],
+        "1.0": [{"upload_time_iso_8601": old_ts, "yanked": False}],
+        "1.1": [{"upload_time_iso_8601": old_ts, "yanked": True}],
+        "1.2": [{"upload_time_iso_8601": young_ts, "yanked": False}],
+        "1.3a1": [{"upload_time_iso_8601": old_ts, "yanked": False}],
+    }
+}
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    json.dump(payload, fh)
+PY
+    export CI_DESLOPPIFY_PYPI_URL="file://${pypi_file}"
+    picked="$(ci_desloppify_policy_pick_eligible_version)"
+    printf "picked=%s\n" "$picked"
+
+    if ci_desloppify_policy_version_is_older_than "0.9.15" "1.0" \
+      && ! ci_desloppify_policy_version_is_older_than "1.0" "1.0" \
+      && ! ci_desloppify_policy_version_is_older_than "1.1" "1.0"; then
+      printf "cmp=ok\n"
+    fi
+  ' -- "$rh_root" "$work_tmp" 2>&1
+)" || policy_rc=$?
+assert_exit_0 'ci-desloppify-policy checks succeed' "$policy_out" "$policy_rc"
+assert_contains 'policy reads pinned version 1.0' "$policy_out" 'pinned=1.0'
+assert_contains 'policy picks newest eligible non-yanked stable release' "$policy_out" 'picked=1.0'
+assert_contains 'policy version comparison works' "$policy_out" 'cmp=ok'
+
+printf '\n=== behavior: pre-pr-ecosystem planning and PRE_PR_CHECKS_SKIP ===\n'
+eco_repo="${work_tmp}/eco-repo"
+init_test_git_repo "$eco_repo"
+eco_out=''
+eco_rc=0
+eco_out="$(
+  bash -c '
+    set -euo pipefail
+    rh_root="$1"
+    eco_repo="$2"
+    # shellcheck disable=SC1091
+    source "${rh_root}/scripts/lib/pre-pr-ecosystem"
+
+    prec_detect_profile "$eco_repo"
+    printf "without=%s\n" "${prec_planned_jobs[*]:-}"
+
+    mkdir -p "${eco_repo}/.github/ci"
+    cp "${rh_root}/scripts/lib/ci-desloppify" "${eco_repo}/.github/ci/desloppify"
+    prec_detect_profile "$eco_repo"
+    printf "with=%s\n" "${prec_planned_jobs[*]:-}"
+
+    export PRE_PR_CHECKS_SKIP="desloppify"
+    prec_detect_profile "$eco_repo"
+    printf "skipped=%s\n" "${prec_planned_jobs[*]:-}"
+  ' -- "$rh_root" "$eco_repo" 2>&1
+)" || eco_rc=$?
+assert_exit_0 'pre-pr-ecosystem detection runs cleanly' "$eco_out" "$eco_rc"
+eco_without=" $(sed -n 's/^without=//p' <<<"$eco_out") "
+eco_with=" $(sed -n 's/^with=//p' <<<"$eco_out") "
+eco_skipped=" $(sed -n 's/^skipped=//p' <<<"$eco_out") "
+if [[ "$eco_with" == *' desloppify '* \
+  && "$eco_without" != *' desloppify '* \
+  && "$eco_skipped" != *' desloppify '* ]]; then
+  pass_case 'pre-pr-ecosystem plans desloppify only when .github/ci/desloppify exists and honors PRE_PR_CHECKS_SKIP'
+else
+  fail_case "unexpected pre-pr-ecosystem planning output: ${eco_out}"
+fi
+
+test_summary "desloppify"

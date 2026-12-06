@@ -20,6 +20,30 @@ Skills live under `.agents/skills/<name>/SKILL.md` (Cursor and other harnesses t
 
 ---
 
+## Signed commits and clean attribution (check this first, on every PR)
+
+**Every commit on every PR in this repository must be signed (GitHub shows it as Verified) and must carry no agent attribution.** This holds for your own commits and for a contributor's, fork PRs included. It is enforced in several places, so a violation is never something to leave for later:
+
+- **Server side:** the `protect-main` ruleset has `required_signatures`, so GitHub rejects an unverified commit at merge.
+- **CI:** `scripts/dev/check-signed-commits` runs on every PR (forks included) and every merge-queue group, and is part of the required `shellcheck + tests` rollup. A first-time contributor's CI waits for a maintainer's approval (`action_required`), so a PR can sit with no CI result at all: do not read a missing result as a clean one.
+- **At landing:** `scripts/dev/merge-stack` re-checks every commit that would land and refuses an unverified or unreadable one.
+- **Locally:** the `verified-commits` job of `scripts/dev/pre-pr-checks` runs `git verify-commit` and compares GitHub's `verified` flag, and also rejects the attribution below.
+
+Attribution that is never allowed in a commit message or author identity: a `Co-authored-by:` trailer (a coding agent such as Copilot included), `Made-with:`, a `Signed-off-by:` from anyone but the committer, a `Generated with [...](...)` footer, and an agent author address. Only `scripts/dev/pre-pr-checks` checks this today, not CI, so it is on you to catch it.
+
+**Agents must flag it, not wait for CI.** When you open, review, triage or resume a PR (your own or someone else's), look at its commits before anything else:
+
+```bash
+scripts/dev/check-signed-commits --repo OWNER/NAME --pr <n> --head <head-sha>
+scripts/gh-api api --paginate "repos/OWNER/NAME/pulls/<n>/commits" --jq '.[] | "\(.sha[0:7]) \(.commit.author.email)\n\(.commit.message)"' | rg --ignore-case '^(co-authored-by|made-with|signed-off-by):|generated with|noreply'
+```
+
+These read the PR's own commits from GitHub, so they work for a fork PR and do not depend on what is checked out locally. A match on `noreply` is only a lead: a contributor's own private noreply address is fine, an agent's is not.
+
+If any commit is unsigned or carries attribution, say so to the user in the first message you write about that PR, name the commits, and (for a contributor's PR) post one comment asking for them to be re-signed or reworded and force-pushed. Do not describe a PR as clean, ready or addressed while this is open, and do not push to a contributor's branch to fix it without the user's explicit go-ahead, because rewriting their commits replaces their signatures.
+
+---
+
 ## Utilities overview
 
 Top-level scripts (see [README.md](./README.md) for operator-oriented summaries):
@@ -42,6 +66,7 @@ Top-level scripts (see [README.md](./README.md) for operator-oriented summaries)
 | Agent review | `scripts/wait-for-agent-review`, `scripts/trigger-agent-review` | PR review loop, triage, operator email (no self-approve); `hold` / `release` pause and resume CodeRabbit around a series of fix pushes (loop exit 14 while held). The loop prints a heartbeat line on every pass that reaches the review wait (what it waits for, until when, what comes next; the CI, hold and transient-retry waits print their own line), prints the exact `reply-thread` / `reply-comment` and `resolve-*` command for each pending item when it exits 3 (repository-helpers#936), writes its own log under `~/scratch/repository-helpers/agent-review-loop-logs` (path printed at start; `AGENT_REVIEW_LOOP_LOG=0` turns it off), and a watchdog posts the gated full-review ask once CodeRabbit's cooldown plus grace has passed with no review or ask on the head (`AGENT_REVIEW_CODERABBIT_WATCHDOG=0` turns it off; an ask that stays unposted `AGENT_REVIEW_STALL_NOTIFY_S` seconds, default 600, past due emails the operator once per head; repository-helpers#886). |
 | Dev workflow | `scripts/dev/start-development` | Worktree + session sync entry point. |
 | Dev workflow | `scripts/dev/pre-pr-checks` | Detect-first local CI gates (bash + Python/TS/Rust when present; secret-scan and `e2e-smoke` when the repo ships the wrapper). |
+| Dev workflow | `scripts/dev/desloppify` | Run the canonical desloppify quality gate (`scripts/lib/ci-desloppify`, ratchet or full mode) locally; consumers adopt it as `.github/ci/desloppify`, which plans the `desloppify` job of `pre-pr-checks`. |
 | Dev workflow | `scripts/dev/run-tests` | Run `tests/*.test` by file, optionally one CI shard (`--shard I/N`) and in parallel (`--jobs`); shared by CI and `pre-pr-checks`. |
 | Dev workflow | `scripts/dev/secret-scan` | Local gitleaks via canonical `ci-secret-scan` (same as CI / pre-pr secret-scan job). |
 | Dev workflow | `scripts/dev/coderabbit-cli-review` | Optional pre-push review with the CodeRabbit CLI (own allowance, never `--use-credits`, each head once, at most 2 per branch; a connection error is retried once and then skipped, and findings can be answered with a logged `--decline`); runs as the `coderabbit-cli` job of `pre-pr-checks` when `cr` is installed. The CLI's agent skills are installed at user level with `coderabbit skills` under `.agents/rules/coderabbit-skills.md`; `start-development` prints one `NOTE: CODERABBIT_SKILLS_MISSING` when it opens or resumes a worktree (not with `--refresh`) and the CLI is present and no skill is (`CODERABBIT_SKILLS_NOTICE=0` silences it). |
@@ -554,6 +579,7 @@ Service repositories install via `scripts/setup-service` and optionally implemen
   - **TypeScript**: `web/package.json` → pnpm install + typecheck/build; else root pnpm (only when no `web/`) → `pnpm run check` (or typecheck/lint). Both layouts: web wins; root is not also planned.
   - **Rust** (`Cargo.toml`): `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings`
   - **Secret scan**: when `.github/ci/secret-scan` or `scripts/dev/secret-scan` is present — runs canonical gitleaks (`scripts/lib/ci-secret-scan`) before submit (branch-vs-`main` range when possible). CI `secret-scan` remains post-push triage; this is the submit-path gate (see also deep/org scan #509 — TruffleHog via `scripts/secret-audit` / [docs/secret-audit-trufflehog.md](./docs/secret-audit-trufflehog.md)). Skip with `PRE_PR_CHECKS_SKIP=secret-scan`. Manual: `scripts/dev/secret-scan`.
+  - **Desloppify** (`desloppify`): when `.github/ci/desloppify` is present — runs the canonical diff-scoped quality gate (`scripts/lib/ci-desloppify`) against the merge-base with `main`; an explicit `DESLOPPIFY_BASE` / `DESLOPPIFY_HEAD` is honored. Skip with `PRE_PR_CHECKS_SKIP=desloppify`. Manual: `scripts/dev/desloppify`.
   - **Verified commits**: when the branch has commits ahead of `main`/`origin/main` — `git verify-commit` locally, plus GitHub `verification.verified` when an upstream exists (bot authors skipped). Skip with `PRE_PR_CHECKS_SKIP=verified-commits`.
   - **Markdown wrap**: when the branch changes `*.md` files — flags hard line breaks inside paragraphs, list items and blockquotes (`scripts/lint-github-markdown --repo-files`; see `.agents/rules/github-content-formatting.md`). `--fix` unwraps them. Skip with `PRE_PR_CHECKS_SKIP=markdown-wrap`.
   - **CodeRabbit CLI** (`coderabbit-cli`): when the CodeRabbit CLI (`coderabbit` / `cr`) is installed on the host — reviews the committed branch diff before the push through `scripts/dev/coderabbit-cli-review`, on the CLI's own allowance (not the PR-review allowance). Findings fail the job: address them, commit, and re-run, or record a logged decline with `scripts/dev/coderabbit-cli-review --decline "<reason>"` (`NOTE: CODERABBIT_CLI_DECLINED`; it spends no allowance and is replayed on the head). A missing CLI, sign-in, allowance or run cap is a `SKIPPED:` notice, never a failure, and so is a service that cannot be reached (a connection error such as `WebSocket closed` is retried once, `CODERABBIT_CLI_RETRY_DELAY` seconds apart, and then skipped with nothing recorded, so the next run reviews the head); each head is reviewed once, at most 2 heads per branch, and `--use-credits` is never passed. It complements the PR review and `pre-pr-checks`, it does not replace them (#730). Skip with `PRE_PR_CHECKS_SKIP=coderabbit-cli`.
