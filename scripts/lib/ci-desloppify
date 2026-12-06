@@ -72,7 +72,41 @@ ci_desloppify_venv_bin_dir() {
   fi
 }
 
+# Runs the install while holding a per-version lock directory in the venv root, so two runs on one
+# host never remove or rebuild the same venv at once. A lock whose owner pid is gone is taken over.
+# CI_DESLOPPIFY_LOCK_WAIT_S bounds the wait (default 600; 0 fails at once when the lock is held).
 ci_desloppify_install() {
+  local cd_want cd_venv_root cd_lock cd_waited=0 cd_limit cd_owner cd_rc=0
+  cd_want="${DESLOPPIFY_VERSION:-$ci_desloppify_version}"
+  cd_venv_root="$(ci_desloppify_venv_root)"
+  cd_lock="${cd_venv_root}/.lock-desloppify-${cd_want}"
+  cd_limit="${CI_DESLOPPIFY_LOCK_WAIT_S:-600}"
+  if [[ ! "$cd_limit" =~ ^[0-9]+$ ]]; then
+    printf 'ERROR: CI_DESLOPPIFY_LOCK_WAIT_S must be a non-negative integer: %s\n' "$cd_limit" >&2
+    return 1
+  fi
+  mkdir -p "$cd_venv_root"
+  until mkdir "$cd_lock" 2>/dev/null; do
+    cd_owner="$(cat "${cd_lock}/pid" 2>/dev/null || true)"
+    if [[ -n "$cd_owner" ]] && ! kill -0 "$cd_owner" 2>/dev/null; then
+      rm -rf -- "$cd_lock"
+      continue
+    fi
+    if (( cd_waited >= cd_limit )); then
+      printf 'ERROR: WAIT_TIMEOUT what=desloppify-install-lock lock=%s waited=%ss\n' \
+        "$cd_lock" "$cd_waited" >&2
+      return 1
+    fi
+    sleep 1
+    cd_waited=$((cd_waited + 1))
+  done
+  printf '%s\n' "$$" >"${cd_lock}/pid"
+  ci_desloppify_install_locked || cd_rc=$?
+  rm -rf -- "$cd_lock"
+  return "$cd_rc"
+}
+
+ci_desloppify_install_locked() {
   local cd_want cd_spec cd_venv_root cd_venv_path cd_bin_dir cd_python cd_helpers
   local -a cd_layout=()
   cd_want="${DESLOPPIFY_VERSION:-$ci_desloppify_version}"
@@ -162,22 +196,40 @@ ci_desloppify_ensure() {
   return 0
 }
 
+# ci_desloppify_has_marker <repo_dir> <ref|''> <path> — true when the marker file exists in the
+# working tree (no ref) or in the given commit.
+ci_desloppify_has_marker() {
+  local -r cd_repo_dir="$1"
+  local -r cd_ref="$2"
+  local -r cd_path="$3"
+  if [[ -z "$cd_ref" ]]; then
+    [[ -f "${cd_repo_dir}/${cd_path}" ]]
+  else
+    git -C "$cd_repo_dir" cat-file -e "${cd_ref}:${cd_path}" 2>/dev/null
+  fi
+}
+
+# Detects languages from marker files in the working tree, or (with a ref) in that commit, so an
+# explicit --head is judged by its own snapshot and not by the current checkout.
 ci_desloppify_detect_languages() {
   local -r cd_repo_dir="$1"
+  local -r cd_ref="${2:-}"
   local -a cd_langs=()
 
-  if [[ -f "${cd_repo_dir}/pyproject.toml" ]]; then
+  if ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" pyproject.toml; then
     cd_langs+=('python')
   fi
-  if [[ -f "${cd_repo_dir}/tsconfig.json" || -f "${cd_repo_dir}/web/tsconfig.json" ]]; then
+  if ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" tsconfig.json \
+    || ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" web/tsconfig.json; then
     cd_langs+=('typescript')
-  elif [[ -f "${cd_repo_dir}/package.json" || -f "${cd_repo_dir}/web/package.json" ]]; then
+  elif ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" package.json \
+    || ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" web/package.json; then
     cd_langs+=('javascript')
   fi
-  if [[ -f "${cd_repo_dir}/Cargo.toml" ]]; then
+  if ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" Cargo.toml; then
     cd_langs+=('rust')
   fi
-  if [[ -f "${cd_repo_dir}/Package.swift" ]]; then
+  if ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" Package.swift; then
     cd_langs+=('swift')
   fi
 
@@ -258,6 +310,11 @@ ci_desloppify_collect_renames() {
 
   git -C "$cd_repo_dir" -c core.quotePath=false diff --name-status --find-renames \
     "${cd_base}...${cd_head}" | awk -F'\t' '$1 ~ /^R/ { print $2 "\t" $3 }'
+  if [[ "$cd_head" == 'HEAD' ]]; then
+    # Renames made in the working tree since HEAD (staged or not) move findings too.
+    git -C "$cd_repo_dir" -c core.quotePath=false diff --name-status --find-renames HEAD \
+      | awk -F'\t' '$1 ~ /^R/ { print $2 "\t" $3 }'
+  fi
 }
 
 ci_desloppify_file_matches_lang() {
@@ -366,7 +423,7 @@ ci_desloppify_run_scan() {
 ci_desloppify_run() {
   local -r cd_repo_dir="$1"
   local cd_config_path cd_cfg_json cd_mode cd_profile cd_min_tier
-  local cd_head cd_base cd_lang cd_file cd_matched
+  local cd_head cd_base cd_fork cd_lang cd_file cd_matched
   local -a cd_langs=() cd_excludes=() cd_changed=() cd_active_langs=()
   local -a cd_head_specs=() cd_base_specs=()
 
@@ -459,7 +516,12 @@ if langs is not None:
         print(x)' "$cd_cfg_json"
   )
   if (( ${#cd_langs[@]} == 0 )); then
-    mapfile -t cd_langs < <(ci_desloppify_detect_languages "$cd_repo_dir")
+    if [[ "$cd_head" == 'HEAD' ]]; then
+      mapfile -t cd_langs < <(ci_desloppify_detect_languages "$cd_repo_dir")
+    else
+      ci_desloppify_verify_commit "$cd_repo_dir" 'head' "$cd_head"
+      mapfile -t cd_langs < <(ci_desloppify_detect_languages "$cd_repo_dir" "$cd_head")
+    fi
   fi
 
   if (( ${#cd_langs[@]} == 0 )); then
@@ -477,6 +539,15 @@ if langs is not None:
       return 0
     fi
     ci_desloppify_verify_commit "$cd_repo_dir" 'base' "$cd_base"
+    # A moving base (a branch tip, or a PR base sha that main has since passed) is compared at the
+    # fork point: the changed files already come from a three-dot diff, so the base scan must too.
+    cd_fork="$(git -C "$cd_repo_dir" merge-base "$cd_base" "$cd_head" 2>/dev/null || true)"
+    if [[ -z "$cd_fork" ]]; then
+      printf 'ERROR: no merge base between %s and %s; fetch more history (a shallow checkout?)\n' \
+        "$cd_base" "$cd_head" >&2
+      return 1
+    fi
+    cd_base="$cd_fork"
     ci_desloppify_reject_tracked_config "$cd_repo_dir" "$cd_base"
     cd_changed_raw="$(ci_desloppify_collect_changed_files "$cd_repo_dir" "$cd_base" "$cd_head")" || return 1
     cd_renames_raw="$(ci_desloppify_collect_renames "$cd_repo_dir" "$cd_base" "$cd_head")" || return 1
@@ -625,6 +696,18 @@ def parse_specs(raw: str) -> list[tuple[str, str]]:
             out.append((lang.strip(), path.strip()))
     return out
 
+def finding_name(item: dict, dict_key, detector: str, raw_file: str, summary: str) -> str:
+    """Stable identity of a finding inside its file.
+
+    desloppify builds ids as "<detector>::<file>::<name>", so the name segment survives a change
+    of summary wording and a rename of the file. Without an id the summary is all there is.
+    """
+    ident = str(item.get("id") or dict_key or "")
+    prefix = f"{detector}::{raw_file}"
+    if ident.startswith(prefix):
+        return "id:" + ident[len(prefix):].lstrip(":")
+    return "summary:" + summary
+
 def load_findings(
     lang: str, state_path: str, restrict_changed: bool, rename_map: dict | None = None
 ) -> dict[tuple[str, str, str, str], list[dict]]:
@@ -633,9 +716,12 @@ def load_findings(
         return {}
     data = json.loads(p.read_text(encoding="utf-8"))
     raw = data.get("work_items") or data.get("issues") or data.get("findings") or {}
-    items = raw.values() if isinstance(raw, dict) else raw
+    if isinstance(raw, dict):
+        pairs = list(raw.items())
+    else:
+        pairs = [(None, item) for item in raw]
     out: dict[tuple[str, str, str, str], list[dict]] = collections.defaultdict(list)
-    for item in items:
+    for dict_key, item in pairs:
         if not isinstance(item, dict):
             continue
         if item.get("status", "open") != "open":
@@ -646,15 +732,14 @@ def load_findings(
         detector = str(item.get("detector", ""))
         if detector in ignored_detectors:
             continue
-        file_path = norm_path(str(item.get("file", "")))
-        if rename_map:
-            file_path = rename_map.get(file_path, file_path)
+        raw_file = norm_path(str(item.get("file", "")))
+        file_path = rename_map.get(raw_file, raw_file) if rename_map else raw_file
         if restrict_changed and file_path not in changed:
             continue
         summary = str(item.get("summary", "")).strip()
         if (file_path, detector, summary) in allowlist:
             continue
-        key = (lang, file_path, detector, summary)
+        key = (lang, file_path, detector, finding_name(item, dict_key, detector, raw_file, summary))
         out[key].append({"lang": lang, "tier": tier, "detector": detector, "file": file_path, "summary": summary})
     return out
 
