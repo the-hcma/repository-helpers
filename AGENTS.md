@@ -112,6 +112,7 @@ Shared libraries live under `scripts/lib/` (runner, repo-practices, agent-review
 - Tests are grouped into sections (`=== section name ===`). Each test prints `[PASS]` or `[FAIL]` and the suite exits non-zero if anything fails.
 - **Every new behaviour or bug fix must be accompanied by a test**, even if that test is a dry-run smoke test or a static-analysis assertion (`awk`/`grep` over the source).
 - Tests must be **deterministic**: no `sleep` for timing, no real network calls, no real git operations on remote state.
+- Tests never wait on or write to the host-wide GitHub API pace state (#942): `scripts/dev/run-tests` sets `GITHUB_API_PACING=0` and a per-test `GITHUB_API_STATE_DIR`, and `tests/lib/no-host-pacing` (sourced by `tests/lib/test-assert`) does the same default for a file run directly; a test file that sources neither must set `GITHUB_API_PACING` itself, enforced by `tests/test-pace-isolation.test`. A test that exercises the gate opts in with its own `GITHUB_API_PACING=1` and state directory.
 - Static analysis tests (e.g. "no `local -r` inside loops") live in a dedicated `=== static: ... ===` section.
 - Shared libs must not hardcode sibling org repo names; discover via `rp_DEFAULT_ORG` (`the-hcma`) helpers (`rp_discover_org_repos`, etc.). Enforce with `rp_assert_no_hardcoded_consumer_repo_names` in `tests/lib/test-assert` (see `.cursor/rules/no-hardcoded-org-repos.mdc`).
 - Test names must read as sentences: `output contains "[worktree] Creating worktree at:"`.
