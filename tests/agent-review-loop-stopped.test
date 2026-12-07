@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Tests for the comment and email the review loop posts when it stops (repository-helpers#934): the comment carries a
+# hidden marker so it is never read back as operator feedback, and a stop on an unchanged head is reported once.
+# shellcheck disable=SC2016  # snippets run in a child bash and must expand there, not here
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+wait_script="${script_dir}/../scripts/wait-for-agent-review"
+readonly wait_script
+
+work_dir="$(mktemp -d)"
+readonly work_dir
+trap 'rm -rf "${work_dir}"' EXIT
+fake_bin="${work_dir}/bin"
+mkdir -p "${fake_bin}" "${work_dir}/home"
+export HOME="${work_dir}/home"
+export AGENT_REVIEW_ENV_FILE=/dev/null
+
+# Fake gh: answers `pr view --json X` from files, and records `pr comment` bodies and every call.
+cat >"${fake_bin}/gh" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${FAKE_DIR}/calls"
+case "$*" in
+  *'pr comment'*)
+    while (( $# > 0 )); do
+      if [[ "$1" == '--body' ]]; then printf '%s\n' "$2" >>"${FAKE_DIR}/posted"; fi
+      shift
+    done ;;
+  *headRefOid*) printf '{"headRefOid":"abc1234def5678"}\n' ;;
+  *'--json comments'*) cat "${FAKE_DIR}/comments.json" ;;
+  *'title,url'*) printf '{"title":"T","url":"https://github.com/o/r/pull/9"}\n' ;;
+esac
+FAKE
+chmod +x "${fake_bin}/gh"
+export FAKE_DIR="${work_dir}"
+
+run() {
+  PATH="${fake_bin}:${PATH}" bash -c 'set -uo pipefail; source "$1"; shift; eval "$1"' bash "${wait_script}" "$1" 2>&1
+}
+marker='<!-- wait-for-agent-review:loop-stopped head=abc1234def5678 code=TIMEOUT -->'
+
+printf '\n=== the loop-stopped comment is never feedback ===\n'
+: >"${work_dir}/posted"
+printf '{"comments":[]}' >"${work_dir}/comments.json"
+run 'agent_review_post_loop_stopped_comment o/r 9 6 TIMEOUT "the reason"' >/dev/null
+posted="$(cat "${work_dir}/posted")"
+assert_contains 'the posted comment carries the hidden marker with head and reason' "$posted" "$marker"
+body_json="$(jq -n --arg b "$posted" '[{id:"1",login:"thehcma",body:$b,created_at:"2026-11-18T09:00:00Z",html_url:"u/1"}]')"
+pending="$(PATH="${fake_bin}:${PATH}" bash -c '
+  set -uo pipefail; source "$1"
+  agent_review_feedback_issue_comments_pending_from_array_json thehcma o/r 9 "$2" | jq -c "length"' bash "${wait_script}" "${body_json}")"
+assert_contains 'the posted comment is not pending operator feedback' "pending=${pending}" 'pending=0'
+rc="$(run 'agent_review_feedback_issue_comment_is_probe "$(printf "%s" "'"${marker}"'")"; echo "rc=$?"')"
+assert_contains 'the marker makes the comment a probe' "$rc" 'rc=0'
+
+printf '\n=== a stop on an unchanged head is posted once ===\n'
+: >"${work_dir}/posted"
+jq -n --arg b "stopped
+${marker}" '{comments:[{body:$b}]}' >"${work_dir}/comments.json"
+out="$(run 'agent_review_post_loop_stopped_comment o/r 9 6 TIMEOUT "the reason"')"
+assert_contains 'the repeat says it is not posting again' "$out" 'already on PR #9'
+assert_contains 'the repeat posts nothing' "posted=$(wc -c <"${work_dir}/posted" | tr -d ' ')" 'posted=0'
+: >"${work_dir}/posted"
+jq -n --arg b "stopped
+<!-- wait-for-agent-review:loop-stopped head=0000000 code=TIMEOUT -->" '{comments:[{body:$b}]}' >"${work_dir}/comments.json"
+run 'agent_review_post_loop_stopped_comment o/r 9 6 TIMEOUT "the reason"' >/dev/null
+assert_contains 'a new head is reported again' "$(cat "${work_dir}/posted")" "$marker"
+: >"${work_dir}/posted"
+jq -n --arg b "stopped
+${marker}" '{comments:[{body:$b}]}' >"${work_dir}/comments.json"
+run 'agent_review_post_loop_stopped_comment o/r 9 7 QUOTA_EXHAUSTED "the reason"' >/dev/null
+assert_contains 'a different reason on the same head is reported' "$(cat "${work_dir}/posted")" 'code=QUOTA_EXHAUSTED'
+
+printf '\n=== give-up sends no second email for a stop already reported ===\n'
+cmd_src="$(awk '/^cmd_give_up\(\) \{/,/^}/' "${wait_script}")"
+assert_contains 'give-up checks for an earlier report before emailing' "$cmd_src" 'agent_review_loop_stopped_already_posted'
+assert_contains 'give-up skips the email when already reported' "$cmd_src" 'already_reported == 1'
+
+test_summary
