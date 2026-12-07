@@ -100,7 +100,7 @@ Shared libraries live under `scripts/lib/` (runner, repo-practices, agent-review
  - `~/.cargo/bin` is not on a systemd/cron `PATH` by default, so a timer-run batch can still report the tool missing after a successful interactive install (see `tooling_path_ensure_gnu_userland` / the cron bootstraps).
 
  A host missing one of these no longer fails the whole run: `--batch --all` skips those repos and reports them under **Skipped (missing tooling)** in the email (see the batch-all invariant below).
-- No Node.js helpers, no Python scripting. Keep the implementation pure Bash.
+- No Node.js helpers, and no Python as a general scripting language: scripts under `scripts/` stay pure Bash. Python is allowed only for embedded evaluators and CI helpers, where parsing or evaluating structured data is poor in Bash (today `scripts/lib/ci-desloppify` and `scripts/lib/ci-desloppify-policy`, which embed Python evaluators run through `python3`, and the `assert-uv-lock-version` workflow snippet, which runs its Python with `uv run --no-project`). Such a helper still follows the Bash conventions below (`set -euo pipefail`, quoting, `shellcheck`), keeps to standard-library imports, and has its behaviour tested from a `tests/*.test` Bash harness.
 - Test harnesses are plain Bash — no test framework installs required.
 
 ---

@@ -22,8 +22,14 @@ set -euo pipefail
 
 ci_desloppify_version='1.0'
 readonly ci_desloppify_version
-ci_desloppify_extras='treesitter'
+# treesitter feeds the detector phases upstream drops without it; python-security adds Bandit for the
+# Python security checks (the 1.0 wheel declares both extras, verified against PyPI metadata, #951).
+# The extras string is also the cache marker, so a venv built without Bandit is rebuilt.
+ci_desloppify_extras='treesitter,python-security'
 readonly ci_desloppify_extras
+# desloppify 1.0 needs Python 3.11 or newer (#951). Re-check when ci_desloppify_version is bumped.
+ci_desloppify_min_python='3.11'
+readonly ci_desloppify_min_python
 
 ci_desloppify_repo_dir() {
   local cd_script_dir
@@ -111,6 +117,29 @@ ci_desloppify_install() {
   return "$cd_rc"
 }
 
+# True when <python> is at least ci_desloppify_min_python (major.minor).
+ci_desloppify_python_ok() {
+  local -r cd_python="$1"
+  local cd_major cd_minor
+  cd_major="${ci_desloppify_min_python%%.*}"
+  cd_minor="${ci_desloppify_min_python#*.}"
+  "$cd_python" -c "import sys; sys.exit(0 if sys.version_info >= (${cd_major}, ${cd_minor}) else 1)" 2>/dev/null
+}
+
+# ci_desloppify_venv_python <venv_root> <version> — the interpreter of a cached venv, in either layout
+# (bin/python, bin/python3 or Scripts/python.exe). Prints bin/python when none exists.
+ci_desloppify_venv_python() {
+  local cd_bin_dir cd_name
+  cd_bin_dir="$(ci_desloppify_venv_bin_dir "$1" "$2")"
+  for cd_name in python python3 python.exe; do
+    if [[ -x "${cd_bin_dir}/${cd_name}" ]]; then
+      printf '%s\n' "${cd_bin_dir}/${cd_name}"
+      return 0
+    fi
+  done
+  printf '%s\n' "${cd_bin_dir}/python"
+}
+
 ci_desloppify_install_locked() {
   local cd_want cd_spec cd_venv_root cd_venv_path cd_bin_dir cd_python cd_helpers
   local -a cd_layout=()
@@ -128,23 +157,36 @@ ci_desloppify_install_locked() {
   if [[ -d "$cd_venv_path" ]] && ! ci_desloppify_venv_usable "$cd_venv_path"; then
     rm -rf -- "$cd_venv_path"  # short flags: BSD rm on macOS has no long options
   fi
+  # A cached venv built with an interpreter older than desloppify needs is not reusable: rebuild it (#951).
+  if [[ -d "$cd_venv_path" ]]; then
+    cd_python="$(ci_desloppify_venv_python "$cd_venv_root" "$cd_want")"
+    if ! ci_desloppify_python_ok "$cd_python"; then
+      rm -rf -- "$cd_venv_path"  # short flags: BSD rm on macOS has no long options
+    fi
+  fi
   if command -v uv >/dev/null 2>&1; then
     if [[ ! -d "$cd_venv_path" ]]; then
-      "${cd_layout[@]+"${cd_layout[@]}"}" uv venv "$cd_venv_path" >/dev/null || return 1
+      # Ask uv for a compatible interpreter (it downloads one when the host has none) instead of the host default.
+      "${cd_layout[@]+"${cd_layout[@]}"}" uv venv --python ">=${ci_desloppify_min_python}" "$cd_venv_path" >/dev/null \
+        || return 1
     fi
     cd_bin_dir="$(ci_desloppify_venv_bin_dir "$cd_venv_root" "$cd_want")"
-    cd_python="${cd_bin_dir}/python"
-    if [[ ! -x "$cd_python" ]]; then
-      cd_python="${cd_bin_dir}/python3"
-    fi
+    cd_python="$(ci_desloppify_venv_python "$cd_venv_root" "$cd_want")"
     "${cd_layout[@]+"${cd_layout[@]}"}" uv pip install --quiet --python "$cd_python" "$cd_spec" \
       || return 1
   elif command -v python3 >/dev/null 2>&1; then
     if [[ ! -d "$cd_venv_path" ]]; then
+      if ! ci_desloppify_python_ok python3; then
+        printf 'ERROR: desloppify needs Python %s or newer and the host python3 is older;' \
+          "$ci_desloppify_min_python" >&2
+        printf ' install uv or a newer python3\n' >&2
+        return 1
+      fi
       python3 -m venv "$cd_venv_path" || return 1
     fi
     cd_bin_dir="$(ci_desloppify_venv_bin_dir "$cd_venv_root" "$cd_want")"
-    "${cd_bin_dir}/python" -m pip install --quiet "$cd_spec" || return 1
+    cd_python="$(ci_desloppify_venv_python "$cd_venv_root" "$cd_want")"
+    "$cd_python" -m pip install --quiet "$cd_spec" || return 1
   else
     printf 'ERROR: neither uv nor python3 found; cannot install %s\n' "$cd_spec" >&2
     return 1
@@ -215,6 +257,25 @@ ci_desloppify_has_marker() {
   fi
 }
 
+# ci_desloppify_has_js_sources <repo_dir> <ref|''> — true when the files of the working tree (tracked
+# and untracked, not ignored) or of the given commit include a JavaScript source.
+ci_desloppify_has_js_sources() {
+  local -r cd_repo_dir="$1"
+  local -r cd_ref="$2"
+  local cd_count
+  # NUL-delimited, so git does not quote a name with a non-ASCII byte, a double quote or a backslash
+  # (a quoted name would end in a quote and miss the extension match). The working tree includes
+  # untracked files that are not ignored, because a changed file is collected the same way.
+  if [[ -z "$cd_ref" ]]; then
+    cd_count="$(git -C "$cd_repo_dir" ls-files -z --cached --others --exclude-standard 2>/dev/null \
+      | grep -zEc '\.(js|jsx|mjs|cjs)$' || true)"
+  else
+    cd_count="$(git -C "$cd_repo_dir" ls-tree -r -z --name-only "$cd_ref" 2>/dev/null \
+      | grep -zEc '\.(js|jsx|mjs|cjs)$' || true)"
+  fi
+  [[ "${cd_count:-0}" -gt 0 ]]
+}
+
 # Detects languages from marker files in the working tree, or (with a ref) in that commit, so an
 # explicit --head is judged by its own snapshot and not by the current checkout.
 ci_desloppify_detect_languages() {
@@ -228,6 +289,14 @@ ci_desloppify_detect_languages() {
   if ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" tsconfig.json \
     || ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" web/tsconfig.json; then
     cd_langs+=('typescript')
+    # The TypeScript plugin discovers only .ts and .tsx, so a mixed repo's .js and .jsx files are
+    # scanned only when JavaScript is detected on its own (#951). With a package.json the files
+    # decide, so a TypeScript-only repo does not start a JavaScript scan that has nothing to read.
+    if { ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" package.json \
+      || ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" web/package.json; } \
+      && ci_desloppify_has_js_sources "$cd_repo_dir" "$cd_ref"; then
+      cd_langs+=('javascript')
+    fi
   elif ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" package.json \
     || ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" web/package.json; then
     cd_langs+=('javascript')
@@ -343,7 +412,7 @@ ci_desloppify_file_matches_lang() {
       [[ "$cd_file" == *.py ]]
       ;;
     typescript)
-      [[ "$cd_file" == *.ts || "$cd_file" == *.tsx || "$cd_file" == *.mts || "$cd_file" == *.cts || "$cd_file" == *.js || "$cd_file" == *.jsx || "$cd_file" == *.mjs || "$cd_file" == *.cjs ]]
+      [[ "$cd_file" == *.ts || "$cd_file" == *.tsx || "$cd_file" == *.mts || "$cd_file" == *.cts ]]
       ;;
     javascript)
       [[ "$cd_file" == *.js || "$cd_file" == *.jsx || "$cd_file" == *.mjs || "$cd_file" == *.cjs ]]
@@ -360,14 +429,45 @@ ci_desloppify_file_matches_lang() {
   esac
 }
 
+# Puts the scanned tree's .desloppify directory back as it was before the scan: removed when the scan
+# created it, restored from the copy taken before the scan when it was already there. The scanner writes
+# query.json and progression files into it. Called after each scan and from the EXIT trap, so an INT or
+# TERM during a scan restores it too (#951).
+ci_desloppify_restore_dotdir() {
+  local -r cd_dir="${_cd_dsl_target:-}/.desloppify"
+  if [[ -z "${_cd_dsl_target:-}" ]]; then
+    return 0
+  fi
+  # Every step is checked: on a failure the target and the backup stay recorded (so a later call retries)
+  # and the caller keeps the directory that holds the backup instead of deleting the only copy.
+  if ! rm -rf "$cd_dir"; then
+    printf 'ERROR: could not clear %s after the scan; the original is kept at %s\n' \
+      "$cd_dir" "${_cd_dsl_backup:-<none>}" >&2
+    return 1
+  fi
+  if [[ -n "${_cd_dsl_backup:-}" && -d "$_cd_dsl_backup" ]]; then
+    if ! mkdir -p "$cd_dir" || ! cp -Rp "${_cd_dsl_backup}/." "$cd_dir/"; then
+      printf 'ERROR: could not restore %s after the scan; the original is kept at %s\n' \
+        "$cd_dir" "$_cd_dsl_backup" >&2
+      return 1
+    fi
+  fi
+  _cd_dsl_target=''
+  _cd_dsl_backup=''
+}
+
 ci_desloppify_cleanup() {
+  local cd_keep_tmp=0
+  if ! ci_desloppify_restore_dotdir; then
+    cd_keep_tmp=1
+  fi
   if [[ -n "${_cd_base_worktree:-}" && -n "${_cd_repo_dir:-}" && -d "$_cd_base_worktree" ]]; then
     git -C "$_cd_repo_dir" worktree remove --force "$_cd_base_worktree" >/dev/null 2>&1 || true
   fi
   if [[ -n "${_cd_head_worktree:-}" && -n "${_cd_repo_dir:-}" && -d "$_cd_head_worktree" ]]; then
     git -C "$_cd_repo_dir" worktree remove --force "$_cd_head_worktree" >/dev/null 2>&1 || true
   fi
-  if [[ -n "${_cd_tmp_dir:-}" && -d "$_cd_tmp_dir" ]]; then
+  if (( cd_keep_tmp == 0 )) && [[ -n "${_cd_tmp_dir:-}" && -d "$_cd_tmp_dir" ]]; then
     rm -rf "$_cd_tmp_dir"
   fi
 }
@@ -412,6 +512,27 @@ ci_desloppify_run_scan() {
       "$cd_target_abs" >&2
     return 1
   fi
+  # A .desloppify that is a symlink would let the scanner write through it into another directory, which
+  # a restore here could not put back, so it is refused like a config.json (#951).
+  if [[ -L "${cd_target_abs}/.desloppify" ]]; then
+    printf 'ERROR: .desloppify is a symlink in the scanned tree %s; replace it with a real directory\n' \
+      "$cd_target_abs" >&2
+    return 1
+  fi
+  # A regular file there would be deleted by the restore, so only a directory (or nothing) is accepted.
+  if [[ -e "${cd_target_abs}/.desloppify" && ! -d "${cd_target_abs}/.desloppify" ]]; then
+    printf 'ERROR: .desloppify is not a directory in the scanned tree %s; move it out of the way\n' \
+      "$cd_target_abs" >&2
+    return 1
+  fi
+  # The scanner writes .desloppify/query.json and progression files into the tree it scans. Copy what is
+  # there first so the scan leaves a checkout (the working tree on a HEAD scan) as it found it (#951).
+  _cd_dsl_backup=''
+  if [[ -d "${cd_target_abs}/.desloppify" ]]; then
+    _cd_dsl_backup="$(mktemp -d "${_cd_tmp_dir}/dotdir.XXXXXX")"
+    cp -Rp "${cd_target_abs}/.desloppify/." "${_cd_dsl_backup}/"
+  fi
+  _cd_dsl_target="$cd_target_abs"
   cd_cmd=("${DESLOPPIFY_BIN:-desloppify}" --lang "$cd_lang")
   for cd_ex in "$@"; do
     [[ -n "$cd_ex" ]] || continue
@@ -429,16 +550,41 @@ ci_desloppify_run_scan() {
       npm_config_offline=true NPM_CONFIG_OFFLINE=true npm_config_cache="$cd_npm_cache" \
       "${cd_cmd[@]}"
   ) >/dev/null || cd_rc=$?
-  # desloppify may exit non-zero when findings exist while still writing valid state JSON.
+  ci_desloppify_restore_dotdir || return 1
+  # desloppify 1.0 `scan` exits 0 on a completed scan whether or not it found issues (findings live in the state
+  # file). It exits non-zero only on a failure: a command error (1, or 2 for a bad --path or no language), an
+  # interrupt or a crash, which can happen after the state file was written (#951). So a non-zero exit is a failed
+  # scan, never "found issues". Re-check this contract when ci_desloppify_version is bumped.
+  if (( cd_rc != 0 )); then
+    printf 'ERROR: desloppify scan failed for %s in %s (exit %s)\n' "$cd_lang" "$cd_target_abs" "$cd_rc" >&2
+    return 1
+  fi
   if [[ ! -s "$cd_state_file" ]]; then
-    printf 'ERROR: desloppify scan failed for %s in %s (exit %s, no state written)\n' \
-      "$cd_lang" "$cd_target_abs" "$cd_rc" >&2
+    printf 'ERROR: desloppify scan failed for %s in %s (exit 0, no state written)\n' \
+      "$cd_lang" "$cd_target_abs" >&2
     return 1
   fi
   return 0
 }
 
+# ci_desloppify_run <dir>
+# Runs the gate for the git worktree that contains <dir>. A nested directory (web/) would otherwise leave git paths
+# (web/src/app.ts) and scan paths (src/app.ts) relative to different roots, so the evaluator dropped the changed file's
+# findings and could report a clean ratchet (#951). An inherited GIT_DIR or GIT_WORK_TREE could redirect the scan to
+# another repository, so the variables that redirect git are cleared first.
 ci_desloppify_run() {
+  local -r cd_start_dir="$1"
+  local cd_top
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE GIT_OBJECT_DIRECTORY \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CEILING_DIRECTORIES
+  if ! cd_top="$(git -C "$cd_start_dir" rev-parse --show-toplevel 2>/dev/null)" || [[ -z "$cd_top" ]]; then
+    printf 'ERROR: %s is not inside a git worktree\n' "$cd_start_dir" >&2
+    return 1
+  fi
+  ci_desloppify_run_at_root "$cd_top"
+}
+
+ci_desloppify_run_at_root() {
   local -r cd_repo_dir="$1"
   local cd_config_path cd_cfg_json cd_mode cd_profile cd_min_tier
   local cd_head cd_base cd_fork cd_lang cd_file cd_matched
@@ -652,7 +798,7 @@ if langs is not None:
     DESLOPPIFY_EVAL_BASE_SPECS="$(printf '%s\n' "${cd_base_specs[@]+"${cd_base_specs[@]}"}")" \
     python3 - <<'PY' || cd_eval_rc=$?
 from __future__ import annotations  # keeps `dict | None` annotations valid on Python 3.9
-import collections, json, os, pathlib, sys
+import collections, json, os, pathlib, re, sys
 
 DEFAULT_IGNORED_DETECTORS = {"orphaned", "test_coverage", "untested", "stale_exclude"}
 
@@ -733,7 +879,14 @@ def finding_name(item: dict, dict_key, detector: str, raw_file: str, summary: st
     ident = str(item.get("id") or dict_key or "")
     prefix = f"{detector}::{raw_file}"
     if ident.startswith(prefix):
-        return "id:" + ident[len(prefix):].lstrip(":")
+        name = ident[len(prefix):].lstrip(":")
+        # Some detectors name a finding by its line (empty_catch::<line>), so adding lines above it
+        # would change the key and read as a new finding. A trailing line number is dropped from the
+        # key; the evaluator keeps the occurrence count per key, so a second finding of the same
+        # kind in the file is still new (#951). Only up to six digits count as a line, so a longer number
+        # (an id or a hash of the content) keeps the findings it names apart.
+        name = re.sub(r"(?:^|:)\d{1,6}$", "", name)
+        return "id:" + name
     return "summary:" + summary
 
 def load_findings(
@@ -807,6 +960,8 @@ PY
   _cd_base_worktree=''
   _cd_head_worktree=''
   _cd_tmp_dir=''
+  _cd_dsl_target=''
+  _cd_dsl_backup=''
   return "$cd_eval_rc"
 }
 
