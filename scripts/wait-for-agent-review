@@ -36,6 +36,9 @@ agent_review_loop_last_error=''
 agent_review_loop_last_merge_state=''
 # Epoch of the loop's last attempt to approve a waiting environment (0 = never).
 agent_review_loop_last_env_approval_epoch=0
+# Epoch since which CI has been pending without a break (0 = not pending) and of the last stuck-job look (#934).
+agent_review_loop_ci_pending_since_epoch=0
+agent_review_loop_ci_stuck_checked_epoch=0
 agent_review_loop_attempt_count=0
 agent_review_loop_attempt_max=0
 # Per-head agents we requested and are still waiting on (space-separated).
@@ -128,6 +131,10 @@ Environment:
   AGENT_REVIEW_REPORT_FROM      Email sender (required for complete/email-failure)
   AGENT_REVIEW_CYCLE_TIMEOUT    Legacy idle dwell (default: 15m); loop completes early when nothing is outstanding
   AGENT_REVIEW_PR_TIMEOUT       Non-convergence cap while review cycles keep iterating (default: 12h)
+  AGENT_REVIEW_CI_STUCK_AFTER_S Seconds of pending CI before the loop looks for a job that finished but still shows as
+                                pending (default 1800; 0 off); one is reported as ERROR: CI_STUCK and ends the loop (exit 15)
+  AGENT_REVIEW_CI_PENDING_TIMEOUT_S  Seconds of pending CI after which the loop ends with ERROR: CI_PENDING_TIMEOUT
+                                (exit 15, default 7200; 0 off)
   AGENT_REVIEW_MAX_ROUNDS       Review rounds before the loop accepts a PR with CI green and nothing unanswered
                                 (default: the agent-review-max-rounds repo property, else 3; 0 means no cap)
   AGENT_REVIEW_PROBE_REQUESTED_TTL  Expire outstanding Copilot/Bugbot probe waits (default: 15m)
@@ -156,6 +163,8 @@ Exit codes:
  13  no review agent has shown itself on the PR within AGENT_REVIEW_NO_AGENT_GRACE_S (default 900s; ERROR: NO_REVIEW_AGENT_CONFIGURED) — set one up, or skip the loop
  14  the PR is on hold (`hold` posted `@coderabbitai pause`): pushes are not reviewed and nothing is waited for or
      asked until `release`; complete_ready stays false while held (check, wait, loop; no operator email)
+ 15  CI is not progressing (loop): a check is shown as pending although its job is done (ERROR: CI_STUCK, with the job
+     id and the rerun command), or CI stayed pending past AGENT_REVIEW_CI_PENDING_TIMEOUT_S (ERROR: CI_PENDING_TIMEOUT)
 
 Non-success loop exits email AGENT_REVIEW_REPORT_TO and post a PR comment when the loop
 command exits, except exit 3 (pending feedback) and exit 10 (CI failed): those are
@@ -204,6 +213,86 @@ cmd_loop_approve_pending_environments() {
   run_command "loop approve pending deployments" \
     "${script_dir}/dev/approve-pending-deployments" --pr "${pr}" --repo "${repo}" || approve_rc=$?
   return "${approve_rc}"
+}
+
+# cmd_loop_setting_seconds <name> <default>: the value of an environment setting when it is a non-negative integer,
+# else the default (a setting is never evaluated as shell arithmetic).
+cmd_loop_setting_seconds() {
+  local -r name="$1"
+  local -r fallback="$2"
+  local value="${!name:-}"
+
+  if ! [[ "${value}" =~ ^[0-9]{1,9}$ ]]; then
+    value="${fallback}"
+  fi
+  printf '%s' "$(( 10#${value} ))"
+}
+
+# cmd_loop_ci_pending_names <repo> <pr>: the names of the pending required checks, comma separated.
+cmd_loop_ci_pending_names() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local rollup names
+
+  agent_review_load_ci_rollup_lib
+  rollup="$(ci_rollup_json_for_pr "${pr}" "${repo}")"
+  rollup="$(ci_rollup_normalize_json "${rollup}")"
+  rollup="$(agent_review_ci_rollup_for_gating "${rollup}")"
+  names="$(ci_rollup_jq_file "loop pending check names" "${rollup}" -r '
+    [.[]? | select((.conclusion // "") == "" or .conclusion == "IN_PROGRESS" or .conclusion == "QUEUED"
+                   or .conclusion == "PENDING") | (.name // .context // "unknown")] | unique | join(", ")')" || names=''
+  printf '%s' "${names:-unknown}"
+}
+
+# cmd_loop_ci_stall_check <repo> <pr>
+# Called on every pass that finds CI pending. Returns 15 (after printing one ERROR line and setting the stop reason)
+# when a check is shown as pending although its job is done (CI_STUCK, looked for once CI has been pending
+# AGENT_REVIEW_CI_STUCK_AFTER_S) or when CI has stayed pending AGENT_REVIEW_CI_PENDING_TIMEOUT_S (CI_PENDING_TIMEOUT);
+# else 0 (#934). A stuck job is not re-run here: that takes the operator's go-ahead, so the line carries the command.
+cmd_loop_ci_stall_check() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local now stuck_after recheck_after pending_cap pending_default elapsed rollup lines name run job names
+
+  printf -v now '%(%s)T' -1
+  if (( agent_review_loop_ci_pending_since_epoch == 0 )); then
+    agent_review_loop_ci_pending_since_epoch="${now}"
+    return 0
+  fi
+  elapsed=$(( now - agent_review_loop_ci_pending_since_epoch ))
+  # shellcheck disable=SC2154  # agent_review_default_* constants are assigned in scripts/lib/agent-review
+  stuck_after="$(cmd_loop_setting_seconds AGENT_REVIEW_CI_STUCK_AFTER_S "${agent_review_default_ci_stuck_after_s}")"
+  # shellcheck disable=SC2154  # agent_review_default_* constants are assigned in scripts/lib/agent-review
+  recheck_after="${agent_review_default_ci_stuck_recheck_s}"
+  if (( stuck_after > 0 && elapsed >= stuck_after )) \
+    && (( now - agent_review_loop_ci_stuck_checked_epoch >= recheck_after )); then
+    agent_review_loop_ci_stuck_checked_epoch="${now}"
+    agent_review_load_ci_rollup_lib
+    rollup="$(ci_rollup_json_for_pr "${pr}" "${repo}")"
+    rollup="$(ci_rollup_normalize_json "${rollup}")"
+    rollup="$(agent_review_ci_rollup_for_gating "${rollup}")"
+    lines="$(ci_rollup_stuck_check_lines "${repo}" "${rollup}")"
+    if [[ -n "${lines}" ]]; then
+      IFS=$'\t' read -r name run job <<<"${lines%%$'\n'*}"
+      printf 'ERROR: CI_STUCK pr=#%s repo=%s check=%s run=%s job=%s pending_s=%s rerun="gh run rerun %s --job %s --repo %s"\n' \
+        "${pr}" "${repo}" "${name}" "${run}" "${job}" "${elapsed}" "${run}" "${job}" "${repo}" >&2
+      agent_review_loop_set_stop 'CI_STUCK' \
+        "Check ${name} has been pending ${elapsed}s although its job finished (run ${run}, job ${job}); re-run it with: gh run rerun ${run} --job ${job} --repo ${repo}"
+      return 15
+    fi
+  fi
+  # shellcheck disable=SC2154  # agent_review_default_* constants are assigned in scripts/lib/agent-review
+  pending_default="${agent_review_default_ci_pending_timeout_s}"
+  pending_cap="$(cmd_loop_setting_seconds AGENT_REVIEW_CI_PENDING_TIMEOUT_S "${pending_default}")"
+  if (( pending_cap > 0 && elapsed >= pending_cap )); then
+    names="$(cmd_loop_ci_pending_names "${repo}" "${pr}")"
+    printf 'ERROR: CI_PENDING_TIMEOUT pr=#%s repo=%s pending_s=%s cap_s=%s checks="%s"\n' \
+      "${pr}" "${repo}" "${elapsed}" "${pending_cap}" "${names}" >&2
+    agent_review_loop_set_stop 'CI_PENDING_TIMEOUT' \
+      "CI stayed pending ${elapsed}s (cap ${pending_cap}s) on: ${names}"
+    return 15
+  fi
+  return 0
 }
 
 cmd_loop_abort_if_ci_failed() {
@@ -311,6 +400,9 @@ agent_review_loop_default_stop_for_exit() {
     14)
       agent_review_loop_set_stop 'ON_HOLD' \
         'The PR is on hold (CodeRabbit paused): release it to ask for the review of the pushes made meanwhile.'
+      ;;
+    15)
+      agent_review_loop_set_stop 'CI_STUCK' 'CI is not progressing (a check is stuck pending, or CI stayed pending past its cap).'
       ;;
     *)
       agent_review_loop_set_stop 'LOOP_STOPPED' \
@@ -2981,7 +3073,7 @@ cmd_loop_stop_if_held() {
 
 cmd_loop() {
   local repo pr pr_started last_head head now
-  local pr_cap cycle_cap check_exit ci_exit pending_exit rate_exit status
+  local pr_cap cycle_cap check_exit ci_exit stall_exit pending_exit rate_exit status
   local owner name snapshot complete_exit status_pending check_stdout check_stdout_file
   local transient_retries transient_max transient_sleep restack_exit
   local coderabbit_active cap_exit hold_state
@@ -3075,6 +3167,9 @@ cmd_loop() {
     fi
     ci_exit=0
     cmd_loop_abort_if_ci_failed "${repo}" "${pr}" || ci_exit=$?
+    if (( ci_exit != 2 )); then
+      agent_review_loop_ci_pending_since_epoch=0
+    fi
     if (( ci_exit == 10 )); then
       agent_review_loop_set_stop 'CI_FAILED' 'Required CI checks failed.'
       return 10
@@ -3085,6 +3180,11 @@ cmd_loop() {
       return 12
     fi
     if (( ci_exit == 2 )); then
+      stall_exit=0
+      cmd_loop_ci_stall_check "${repo}" "${pr}" || stall_exit=$?
+      if (( stall_exit == 15 )); then
+        return 15
+      fi
       printf 'wait-for-agent-review loop: waiting for CI on PR #%s…\n' "${pr}" >&2
       pending_exit=0
       cmd_loop_sleep_abort_if_pending "${repo}" "${pr}" \
