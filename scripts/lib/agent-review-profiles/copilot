@@ -184,12 +184,153 @@ agent_review_profile_review_is_quota_exhausted() {
   agent_review_profile_text_is_quota_exhausted "${body}"
 }
 
+# Copilot's structured review (marker ccr-overview-v2, repository-helpers#956) states its verdict on a heading
+# line, "### 🟢 Approval recommended", "### 🟡 Changes recommended" or "### 🔵 Needs a closer look". The verdict
+# line decides, never the free text under it: "Needs a closer look" also says "No open issues" and is not a pass.
+# The profile is sourced again whenever the loop switches agent, so the constants are set once.
+if [[ -z "${agent_review_copilot_overview_marker:-}" ]]; then
+  agent_review_copilot_overview_marker='ccr-overview-v2'
+  agent_review_copilot_overview_marker_line='<!-- ccr-overview-v2 -->'
+  agent_review_copilot_verdict_approval='### 🟢 Approval recommended'
+  agent_review_copilot_verdict_changes='### 🟡 Changes recommended'
+  agent_review_copilot_verdict_closer_look='### 🔵 Needs a closer look'
+  readonly agent_review_copilot_overview_marker agent_review_copilot_overview_marker_line \
+    agent_review_copilot_verdict_approval \
+    agent_review_copilot_verdict_changes agent_review_copilot_verdict_closer_look
+fi
+
+# agent_review_copilot_body_has_verdict_line <body> <line>
+# True when the body has the line (a verdict heading or the overview marker) on a line of its own, trailing white
+# space and a CR allowed.
+agent_review_copilot_body_has_verdict_line() {
+  local -r body="${1:-}"
+  local -r heading="${2:-}"
+  local line
+
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    while [[ "${line}" == *[[:space:]] ]]; do
+      line="${line%[[:space:]]}"
+    done
+    if [[ "${line}" == "${heading}" ]]; then
+      return 0
+    fi
+  done <<<"${body}"
+  return 1
+}
+
+# agent_review_copilot_overview_verdict <body>
+# Prints approval, changes, closer-look or unknown for a ccr-overview-v2 body; prints nothing and fails for any
+# other body. An overview body with no verdict line this profile knows is "unknown" and is never a pass.
+agent_review_copilot_overview_verdict() {
+  local -r body="${1:-}"
+
+  # The marker is the HTML comment on a line of its own: a prose review that only mentions the name is not an overview.
+  agent_review_copilot_body_has_verdict_line "${body}" "${agent_review_copilot_overview_marker_line}" || return 1
+  if agent_review_copilot_body_has_verdict_line "${body}" "${agent_review_copilot_verdict_changes}"; then
+    printf 'changes'
+  elif agent_review_copilot_body_has_verdict_line "${body}" "${agent_review_copilot_verdict_closer_look}"; then
+    printf 'closer-look'
+  elif agent_review_copilot_body_has_verdict_line "${body}" "${agent_review_copilot_verdict_approval}"; then
+    printf 'approval'
+  else
+    printf 'unknown'
+  fi
+}
+
+# agent_review_copilot_note_unknown_format <body>
+# One NOTE per loop process and review body: the status pass calls the pass check several times a poll and the
+# callers run in subshells, so the last announced body is kept in a state file under the operator's own scratch
+# directory (like the CodeRabbit profile's cooldown warning). The file is named for the loop's process id ($$ is
+# the loop's even inside a subshell), so loops running side by side for several PRs never overwrite each other's
+# record, and a restarted loop (a new process id) announces a still-unknown format again instead of going quiet
+# for good. Records older than a day are removed whenever a note is announced, so the directory stays small. Known
+# limit: a new loop that is given the process id of a dead loop and sees the same unknown body finds that loop's
+# record and stays quiet, until some loop announces a format and the prune removes the record once it is a day old.
+# The cost is one missing NOTE for a format that an earlier loop already announced.
+agent_review_copilot_note_unknown_format() {
+  local -r body="${1:-}"
+  local -r state_dir="${AGENT_REVIEW_COPILOT_STATE_DIR:-${HOME}/scratch/repository-helpers/copilot-review-format}"
+  local -r state_file="${state_dir}/unknown-format-announced.${$}"
+
+  if [[ -f "${state_file}" && ! -L "${state_file}" && "$(<"${state_file}")" == "${body}" ]]; then
+    return 0
+  fi
+  printf 'wait-for-agent-review: NOTE: COPILOT_REVIEW_FORMAT_UNKNOWN a Copilot %s review has no verdict line this profile knows (%s, %s or %s), so it is not treated as a pass\n' \
+    "${agent_review_copilot_overview_marker}" "${agent_review_copilot_verdict_approval#\#\#\# }" \
+    "${agent_review_copilot_verdict_changes#\#\#\# }" "${agent_review_copilot_verdict_closer_look#\#\#\# }" >&2
+  if [[ -L "${state_file}" ]]; then
+    return 0
+  fi
+  if runner_exec "copilot unknown format state dir" -- mkdir --parents --mode=700 "${state_dir}" >/dev/null 2>&1; then
+    runner_exec "copilot unknown format prune" -- find "${state_dir}" -maxdepth 1 -type f \
+      -name 'unknown-format-announced.*' -mmin +1440 -delete >/dev/null 2>&1 || true
+    printf '%s' "${body}" >"${state_file}" 2>/dev/null || true
+  fi
+}
+
+# agent_review_copilot_summary_has_no_open_issues <body>
+# True when a line of its own is exactly "No open issues" (bold, trailing punctuation or an emoji allowed, no other
+# words) and no line is an issue count such as "**1 open issue**" or "**3 open issues**".
+agent_review_copilot_summary_has_no_open_issues() {
+  local -r body="${1:-}"
+  local line lower found=1 fence='' run
+  local -r fence_re='^ {0,3}(`{3,}|~{3,})(.*)$'
+
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    # Lines inside a fenced code block are examples, not the summary. A block closes only on a fence of the same
+    # character, at least as long as the opening one, with nothing but white space after it.
+    if [[ "${line}" =~ ${fence_re} ]]; then
+      run="${BASH_REMATCH[1]}"
+      if [[ -z "${fence}" ]]; then
+        fence="${run}"
+        continue
+      fi
+      if [[ "${run:0:1}" == "${fence:0:1}" && ${#run} -ge ${#fence} && "${BASH_REMATCH[2]}" =~ ^[[:space:]]*$ ]]; then
+        fence=''
+      fi
+      continue
+    fi
+    if [[ -n "${fence}" ]]; then
+      continue
+    fi
+    lower="${line,,}"
+    lower="${lower//\*/}"
+    while [[ "${lower}" == [[:space:]]* ]]; do
+      lower="${lower#[[:space:]]}"
+    done
+    if [[ "${lower}" =~ ^[0-9]+[[:space:]]+open[[:space:]]+issues?([^[:alnum:]]|$) ]]; then
+      return 1
+    fi
+    if [[ "${lower}" =~ ^no[[:space:]]+open[[:space:]]+issues[[:space:]]*[^[:alnum:][:space:]]*[[:space:]]*$ ]]; then
+      found=0
+    fi
+  done <<<"${body}"
+  return "${found}"
+}
+
 # agent_review_profile_review_is_empty <review_body>
 # True when Copilot posted a pass with no new inline comments.
 agent_review_profile_review_is_empty() {
   local -r body="${1:-}"
-  local lower
+  local lower verdict
 
+  if verdict="$(agent_review_copilot_overview_verdict "${body}")"; then
+    case "${verdict}" in
+      approval)
+        # The verdict alone is not enough: the issue-count summary line must say "No open issues", and no summary
+        # line may count one or more open issues. Free text elsewhere in the body decides nothing.
+        agent_review_copilot_summary_has_no_open_issues "${body}"
+        return $?
+        ;;
+      unknown)
+        agent_review_copilot_note_unknown_format "${body}"
+        return 1
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  fi
   if [[ "${body}" =~ [Gg]enerated[[:space:]]+no[[:space:]]+new[[:space:]]+comments ]]; then
     return 0
   fi
