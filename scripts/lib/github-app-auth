@@ -1,0 +1,492 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# github-app-auth — run a job under a GitHub App installation token (repository-helpers#958).
+#
+# The nightly timers (dep-updater, github-repo-lint --enforcer, secret-audit) used to run as whatever
+# `gh` login the service user had. With GITHUB_APP_SECRET_SOURCE set they mint a short-lived
+# installation token instead and export it as GH_TOKEN for the run:
+#
+#   App private key (PEM) --RS256--> JWT (9 min) --POST /app/installations/<id>/access_tokens--> token (1 h)
+#
+# Where the PEM comes from is the only thing that differs between hosts:
+#
+#   GITHUB_APP_SECRET_SOURCE=local           PEM file on the host (GITHUB_APP_PRIVATE_KEY_FILE, mode 600)
+#   GITHUB_APP_SECRET_SOURCE=azure-keyvault  PEM (or base64 of it) in an Azure Key Vault secret, read with
+#                                            the container's managed identity
+#
+# Configuration (identifiers and coordinates only; no key bytes ever live in an env file):
+#
+#   GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID     numeric, required when a source is set
+#   GITHUB_APP_PRIVATE_KEY_FILE                   local: path to the PEM
+#   AZURE_KEYVAULT_URI, AZURE_KEYVAULT_SECRET_NAME  azure-keyvault: https://<vault>.vault.azure.net/ + name
+#   AZURE_KEYVAULT_SECRET_VERSION                 optional, pin one version (default: current)
+#   AZURE_CLIENT_ID                               optional, picks a user-assigned managed identity
+#   AZURE_KEYVAULT_RESOURCE                       optional token audience (default https://vault.azure.net)
+#   GITHUB_APP_PERMISSIONS_<JOB> / GITHUB_APP_PERMISSIONS
+#                                                 optional JSON object, e.g. {"contents":"read"}, narrows the
+#                                                 token below the installation's permissions (per job first)
+#   GITHUB_APP_TOKEN_MIN_TTL_S                    github_app_auth_refresh re-mints below this (default 1200)
+#   GITHUB_APP_AUTH_RETRY_SLEEP_S                 base back-off between Key Vault attempts (default 2)
+#
+# Behaviour:
+#   - Source unset: nothing happens (one NOTE), the caller keeps its ambient credentials.
+#   - Source set: ambient GH_TOKEN / GITHUB_TOKEN are dropped first and a failure of any step is fatal
+#     (`ERROR: GITHUB_APP_AUTH_FAILED job=... source=... reason=...`, return 1). A failed activation leaves
+#     GH_TOKEN set to a non-working placeholder, so `gh` answers 401 instead of falling back to the
+#     operator's keyring login.
+#   - Nothing secret is printed: the PEM, the JWT, the Key Vault bearer token and the installation token
+#     only ever travel through variables, pipes, `curl --config -` and the child's environment, never argv.
+#   - GITHUB_APP_TOKEN_BROKER (a token broker such as Conveyor) is reserved: it fails closed until a broker
+#     endpoint exists, rather than being ignored.
+#
+# Usage:
+#   source "$script_dir/lib/github-app-auth"
+#   github_app_auth_activate dep-updater   # after the env file is loaded; dies via `|| exit` in the caller
+#   github_app_auth_refresh                # long runs: re-mint when the token is close to its 1 h expiry
+set -euo pipefail
+
+if declare -F github_app_auth_activate >/dev/null 2>&1; then
+  return 0
+fi
+
+github_app_auth_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly github_app_auth_lib_dir
+
+if ! declare -F github_api_exec_with_rate_limit_retry >/dev/null 2>&1; then
+  # shellcheck disable=SC1091  # sibling lib, not a package
+  source "${github_app_auth_lib_dir}/github-api-rate-limit"
+fi
+
+readonly github_app_auth_azure_api_version='7.4'
+readonly github_app_auth_failed_placeholder='github-app-auth-failed-no-token'
+readonly github_app_auth_http_connect_timeout_s=5
+readonly github_app_auth_http_max_attempts=3
+readonly github_app_auth_http_timeout_s=15
+readonly github_app_auth_jwt_backdate_s=60
+readonly github_app_auth_jwt_ttl_s=540
+readonly github_app_auth_min_ttl_default_s=1200
+
+# github_app_auth_activate <job>
+# Mints an installation token for <job> (dep-updater | github-repo-lint | secret-audit) and exports it
+# as GH_TOKEN. Returns 0 when the source is unset (disabled) or the token is in place, 1 otherwise.
+github_app_auth_activate() {
+  local -r job="${1:?github_app_auth_activate: job required}"
+  local source_kind app_id installation_id perms pem jwt token expires_at expires_epoch
+  local was_active=0
+
+  source_kind="${GITHUB_APP_SECRET_SOURCE:-}"
+  if [[ -z "$source_kind" ]]; then
+    printf 'NOTE: GITHUB_APP_AUTH_DISABLED job=%s reason=GITHUB_APP_SECRET_SOURCE unset (ambient gh credentials)\n' \
+      "$job" >&2
+    return 0
+  fi
+  if [[ "${GITHUB_APP_AUTH_ACTIVE:-0}" == '1' ]]; then
+    was_active=1
+  else
+    unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+  fi
+
+  app_id="${GITHUB_APP_ID:-}"
+  installation_id="${GITHUB_APP_INSTALLATION_ID:-}"
+  if ! _github_app_auth_preflight "$job" "$source_kind" "$app_id" "$installation_id"; then
+    _github_app_auth_poison "$was_active"
+    return 1
+  fi
+
+  if ! perms="$(_github_app_auth_permissions_for "$job")"; then
+    _github_app_auth_fail "$job" "$source_kind" "GITHUB_APP_PERMISSIONS for ${job} is not a JSON object of read|write|admin values"
+    _github_app_auth_poison "$was_active"
+    return 1
+  fi
+
+  case "$source_kind" in
+    local) pem="$(_github_app_auth_pem_local "$job")" || { _github_app_auth_poison "$was_active"; return 1; } ;;
+    azure-keyvault) pem="$(_github_app_auth_pem_azure "$job")" || { _github_app_auth_poison "$was_active"; return 1; } ;;
+  esac
+
+  if ! pem="$(_github_app_auth_normalize_pem "$pem")"; then
+    pem=''
+    _github_app_auth_fail "$job" "$source_kind" 'secret is neither a PEM private key nor base64 of one'
+    _github_app_auth_poison "$was_active"
+    return 1
+  fi
+  if ! jwt="$(_github_app_auth_jwt "$app_id" "$pem")"; then
+    pem=''
+    _github_app_auth_fail "$job" "$source_kind" 'could not sign the App JWT (is the secret an RSA private key?)'
+    _github_app_auth_poison "$was_active"
+    return 1
+  fi
+  pem=''
+
+  if ! token="$(_github_app_auth_mint "$job" "$source_kind" "$installation_id" "$jwt" "$perms")"; then
+    jwt=''
+    _github_app_auth_poison "$was_active"
+    return 1
+  fi
+  jwt=''
+
+  expires_at="${token#*$'\n'}"
+  token="${token%%$'\n'*}"
+  if ! expires_epoch="$(date --date="$expires_at" +%s 2>/dev/null)"; then
+    token=''
+    _github_app_auth_fail "$job" "$source_kind" 'installation token response has an unreadable expires_at'
+    _github_app_auth_poison "$was_active"
+    return 1
+  fi
+
+  export GH_TOKEN="$token"
+  token=''
+  export GITHUB_APP_AUTH_ACTIVE=1
+  export GITHUB_APP_AUTH_JOB="$job"
+  export GITHUB_APP_TOKEN_EXPIRES_AT="$expires_epoch"
+  printf 'NOTE: GITHUB_APP_AUTH_ACTIVE job=%s source=%s app_id=%s installation_id=%s expires=%s\n' \
+    "$job" "$source_kind" "$app_id" "$installation_id" "$expires_at" >&2
+  return 0
+}
+
+# github_app_auth_deactivate
+# Drops the installation token and the activation state from this process's environment.
+github_app_auth_deactivate() {
+  unset GH_TOKEN GITHUB_APP_AUTH_ACTIVE GITHUB_APP_AUTH_JOB GITHUB_APP_TOKEN_EXPIRES_AT
+}
+
+# github_app_auth_refresh
+# No-op unless activate succeeded in this process tree. Re-mints (same job, secret source read again)
+# once the token has less than GITHUB_APP_TOKEN_MIN_TTL_S left. Installation tokens last one hour while a
+# dep-updater batch can run for hours, so every unit of work that can start late calls this first.
+github_app_auth_refresh() {
+  local min_ttl now expires
+
+  if [[ "${GITHUB_APP_AUTH_ACTIVE:-0}" != '1' ]]; then
+    return 0
+  fi
+  min_ttl="${GITHUB_APP_TOKEN_MIN_TTL_S:-$github_app_auth_min_ttl_default_s}"
+  if [[ ! "$min_ttl" =~ ^[0-9]+$ ]]; then
+    _github_app_auth_fail "${GITHUB_APP_AUTH_JOB:-unknown}" "${GITHUB_APP_SECRET_SOURCE:-unknown}" \
+      'GITHUB_APP_TOKEN_MIN_TTL_S must be a non-negative integer'
+    return 1
+  fi
+  now="$(date +%s)"
+  expires="${GITHUB_APP_TOKEN_EXPIRES_AT:-0}"
+  if (( expires - now > min_ttl )); then
+    return 0
+  fi
+  github_app_auth_activate "${GITHUB_APP_AUTH_JOB:-unknown}"
+}
+
+# _github_app_auth_azure_token <job> -> stdout: managed-identity access token for Key Vault
+_github_app_auth_azure_token() {
+  local -r job="$1"
+  local resource resource_enc client_id url header_line
+
+  resource="${AZURE_KEYVAULT_RESOURCE:-https://vault.azure.net}"
+  if [[ ! "$resource" =~ ^https://[A-Za-z0-9.-]+/?$ ]]; then
+    _github_app_auth_fail "$job" azure-keyvault 'AZURE_KEYVAULT_RESOURCE is not an https host URL'
+    return 1
+  fi
+  resource_enc="$(jq -rn --arg v "$resource" '$v | @uri')"
+  client_id="${AZURE_CLIENT_ID:-}"
+  if [[ -n "$client_id" && ! "$client_id" =~ ^[A-Za-z0-9-]+$ ]]; then
+    _github_app_auth_fail "$job" azure-keyvault 'AZURE_CLIENT_ID has unexpected characters'
+    return 1
+  fi
+
+  if [[ -n "${IDENTITY_ENDPOINT:-}" && -n "${IDENTITY_HEADER:-}" ]]; then
+    # App Service / Container Apps / Functions style managed identity endpoint.
+    if [[ ! "$IDENTITY_ENDPOINT" =~ ^https?://[A-Za-z0-9.:/_-]+$ || "$IDENTITY_HEADER" =~ [\"\\] ]]; then
+      _github_app_auth_fail "$job" azure-keyvault 'IDENTITY_ENDPOINT / IDENTITY_HEADER have unexpected characters'
+      return 1
+    fi
+    url="${IDENTITY_ENDPOINT}?api-version=2019-08-01&resource=${resource_enc}"
+    header_line="header = \"X-IDENTITY-HEADER: ${IDENTITY_HEADER}\""
+  else
+    # Instance metadata service (VMs, Container Instances, AKS pod identity).
+    url="${AZURE_IMDS_ENDPOINT:-http://169.254.169.254/metadata/identity/oauth2/token}"
+    if [[ ! "$url" =~ ^https?://[A-Za-z0-9.:/_-]+$ ]]; then
+      _github_app_auth_fail "$job" azure-keyvault 'AZURE_IMDS_ENDPOINT has unexpected characters'
+      return 1
+    fi
+    url="${url}?api-version=2018-02-01&resource=${resource_enc}"
+    header_line='header = "Metadata: true"'
+  fi
+  if [[ -n "$client_id" ]]; then
+    url="${url}&client_id=${client_id}"
+  fi
+
+  if ! _github_app_auth_http_get "$(printf 'url = "%s"\n%s' "$url" "$header_line")"; then
+    _github_app_auth_fail "$job" azure-keyvault \
+      "managed identity token request failed (HTTP ${github_app_auth_http_code:-none}); is a managed identity assigned?"
+    return 1
+  fi
+  if ! jq -er '.access_token' <<<"$github_app_auth_http_body" 2>/dev/null; then
+    github_app_auth_http_body=''
+    _github_app_auth_fail "$job" azure-keyvault 'managed identity response carried no access_token'
+    return 1
+  fi
+  github_app_auth_http_body=''
+}
+
+# _github_app_auth_b64url -> stdin to stdout, base64url without padding
+_github_app_auth_b64url() {
+  openssl base64 -A | tr '+/' '-_' | tr -d '='
+}
+
+# _github_app_auth_fail <job> <source> <reason>   (reason is fixed text, never a secret)
+_github_app_auth_fail() {
+  printf 'ERROR: GITHUB_APP_AUTH_FAILED job=%s source=%s reason=%s\n' "$1" "$2" "$3" >&2
+  return 1
+}
+
+# _github_app_auth_http_get <curl --config text>
+# Sets github_app_auth_http_code and github_app_auth_http_body. The request (URL and headers, which may
+# carry a bearer token) goes in on stdin so it never shows in a process listing. Transient failures
+# (transport error, 429, 5xx) are retried a bounded number of times; 4xx answers are final.
+_github_app_auth_http_get() {
+  local -r curl_config="$1"
+  local attempt=1 out rc code sleep_base
+
+  github_app_auth_http_code=''
+  github_app_auth_http_body=''
+  sleep_base="${GITHUB_APP_AUTH_RETRY_SLEEP_S:-2}"
+  if [[ ! "$sleep_base" =~ ^[0-9]+$ ]]; then
+    sleep_base=2
+  fi
+  while (( attempt <= github_app_auth_http_max_attempts )); do
+    rc=0
+    out="$(printf '%s\n' "$curl_config" | curl --silent --show-error --config - \
+      --connect-timeout "$github_app_auth_http_connect_timeout_s" \
+      --max-time "$github_app_auth_http_timeout_s" \
+      --write-out $'\n%{http_code}' 2>/dev/null)" || rc=$?
+    if (( rc == 0 )); then
+      code="${out##*$'\n'}"
+      github_app_auth_http_code="$code"
+      github_app_auth_http_body="${out%$'\n'*}"
+      if [[ "$code" =~ ^2[0-9][0-9]$ ]]; then
+        return 0
+      fi
+      if [[ "$code" != 429 && ! "$code" =~ ^5[0-9][0-9]$ ]]; then
+        github_app_auth_http_body=''
+        return 1
+      fi
+    fi
+    github_app_auth_http_body=''
+    if (( attempt < github_app_auth_http_max_attempts && sleep_base > 0 )); then
+      sleep $(( sleep_base * attempt ))
+    fi
+    attempt=$(( attempt + 1 ))
+  done
+  return 1
+}
+
+# _github_app_auth_jwt <app_id> <pem> -> stdout: RS256 App JWT
+_github_app_auth_jwt() {
+  local -r app_id="$1"
+  local -r pem="$2"
+  local now header payload signing_input signature
+
+  now="$(date +%s)"
+  header="$(printf '%s' '{"alg":"RS256","typ":"JWT"}' | _github_app_auth_b64url)"
+  payload="$(jq -cn \
+    --argjson iat "$(( now - github_app_auth_jwt_backdate_s ))" \
+    --argjson exp "$(( now + github_app_auth_jwt_ttl_s ))" \
+    --arg iss "$app_id" '{iat: $iat, exp: $exp, iss: $iss}' | _github_app_auth_b64url)"
+  signing_input="${header}.${payload}"
+  # The key reaches openssl through a pipe (process substitution), never a file on disk.
+  signature="$(printf '%s' "$signing_input" \
+    | openssl dgst -sha256 -sign <(printf '%s\n' "$pem") 2>/dev/null \
+    | _github_app_auth_b64url)"
+  if [[ -z "$signature" ]]; then
+    return 1
+  fi
+  printf '%s.%s' "$signing_input" "$signature"
+}
+
+# _github_app_auth_mint <job> <source> <installation_id> <jwt> <permissions json or empty>
+# stdout: "<installation token>\n<expires_at>". The mint call goes through the shared GitHub API executor
+# (rate-limit / transient back-off); the App JWT reaches gh only through GH_TOKEN in its environment.
+_github_app_auth_mint() {
+  local -r job="$1"
+  local -r source_kind="$2"
+  local -r installation_id="$3"
+  local -r jwt="$4"
+  local -r perms="$5"
+  local response token expires_at uuid run_dir perm_field
+  local -a perm_args=()
+
+  if [[ -n "$perms" ]]; then
+    while IFS= read -r perm_field; do
+      perm_args+=(-f "$perm_field")
+    done < <(jq -r 'to_entries[] | "permissions[\(.key)]=\(.value)"' <<<"$perms")
+  fi
+
+  if ! response="$(GH_TOKEN="$jwt" github_api_exec_with_rate_limit_retry github-app-installation-token -- \
+    gh api --method POST "/app/installations/${installation_id}/access_tokens" "${perm_args[@]}" 2>/dev/null)"; then
+    _github_app_auth_fail "$job" "$source_kind" \
+      'installation token request was refused (wrong App ID / installation ID / key, or the App lacks a requested permission)'
+    return 1
+  fi
+  # The runner keeps each command's stdout under its session directory until the process exits; the
+  # response carries the token, so drop that copy now instead of leaving it on disk for the whole batch.
+  uuid="$(runner_last_id 2>/dev/null || true)"
+  run_dir="${RUNNER_SESSION_DIR:-}/${uuid}"
+  if [[ -n "$uuid" && -n "${RUNNER_SESSION_DIR:-}" && -d "$run_dir" ]] \
+    && [[ "$(cat "${run_dir}/label" 2>/dev/null || true)" == github-app-installation-token ]]; then
+    rm -rf -- "$run_dir"
+  fi
+  if ! token="$(jq -er '.token' <<<"$response" 2>/dev/null)" \
+    || ! expires_at="$(jq -er '.expires_at' <<<"$response" 2>/dev/null)"; then
+    response=''
+    _github_app_auth_fail "$job" "$source_kind" 'installation token response had no token / expires_at'
+    return 1
+  fi
+  response=''
+  printf '%s\n%s' "$token" "$expires_at"
+}
+
+# _github_app_auth_normalize_pem <secret text> -> stdout: PEM text. Accepts PEM or base64 of a PEM.
+_github_app_auth_normalize_pem() {
+  local -r raw="$1"
+  local decoded
+
+  if [[ "$raw" == *'-----BEGIN '* ]]; then
+    printf '%s' "$raw"
+    return 0
+  fi
+  if ! decoded="$(printf '%s' "$raw" | base64 --decode 2>/dev/null)"; then
+    return 1
+  fi
+  if [[ "$decoded" != *'-----BEGIN '* ]]; then
+    return 1
+  fi
+  printf '%s' "$decoded"
+}
+
+# _github_app_auth_pem_azure <job> -> stdout: secret value from Azure Key Vault (managed identity)
+_github_app_auth_pem_azure() {
+  local -r job="$1"
+  local vault_uri secret_name secret_version access_token url value
+
+  vault_uri="${AZURE_KEYVAULT_URI:-}"
+  secret_name="${AZURE_KEYVAULT_SECRET_NAME:-}"
+  secret_version="${AZURE_KEYVAULT_SECRET_VERSION:-}"
+  if [[ ! "$vault_uri" =~ ^https://[A-Za-z0-9.-]+/?$ ]]; then
+    _github_app_auth_fail "$job" azure-keyvault 'AZURE_KEYVAULT_URI must be https://<vault>.vault.azure.net/'
+    return 1
+  fi
+  if [[ ! "$secret_name" =~ ^[A-Za-z0-9-]+$ ]]; then
+    _github_app_auth_fail "$job" azure-keyvault 'AZURE_KEYVAULT_SECRET_NAME is missing or has unexpected characters'
+    return 1
+  fi
+  if [[ -n "$secret_version" && ! "$secret_version" =~ ^[A-Za-z0-9]+$ ]]; then
+    _github_app_auth_fail "$job" azure-keyvault 'AZURE_KEYVAULT_SECRET_VERSION has unexpected characters'
+    return 1
+  fi
+
+  access_token="$(_github_app_auth_azure_token "$job")" || return 1
+  url="${vault_uri%/}/secrets/${secret_name}"
+  if [[ -n "$secret_version" ]]; then
+    url="${url}/${secret_version}"
+  fi
+  url="${url}?api-version=${github_app_auth_azure_api_version}"
+  if ! _github_app_auth_http_get "$(printf 'url = "%s"\nheader = "Authorization: Bearer %s"' "$url" "$access_token")"; then
+    access_token=''
+    case "${github_app_auth_http_code:-}" in
+      401 | 403)
+        _github_app_auth_fail "$job" azure-keyvault \
+          "Key Vault refused the managed identity (HTTP ${github_app_auth_http_code}); grant it get on secrets" ;;
+      404)
+        _github_app_auth_fail "$job" azure-keyvault 'Key Vault secret not found (HTTP 404); check name, version and vault' ;;
+      *)
+        _github_app_auth_fail "$job" azure-keyvault \
+          "Key Vault read failed (HTTP ${github_app_auth_http_code:-none}) after ${github_app_auth_http_max_attempts} attempts" ;;
+    esac
+    return 1
+  fi
+  access_token=''
+  if ! value="$(jq -er '.value' <<<"$github_app_auth_http_body" 2>/dev/null)"; then
+    github_app_auth_http_body=''
+    _github_app_auth_fail "$job" azure-keyvault 'Key Vault response carried no secret value'
+    return 1
+  fi
+  github_app_auth_http_body=''
+  printf '%s' "$value"
+}
+
+# _github_app_auth_pem_local <job> -> stdout: PEM read from GITHUB_APP_PRIVATE_KEY_FILE
+_github_app_auth_pem_local() {
+  local -r job="$1"
+  local key_file resolved mode
+
+  key_file="${GITHUB_APP_PRIVATE_KEY_FILE:-}"
+  if [[ -z "$key_file" ]]; then
+    _github_app_auth_fail "$job" local 'GITHUB_APP_PRIVATE_KEY_FILE is not set'
+    return 1
+  fi
+  if ! resolved="$(realpath -- "$key_file" 2>/dev/null)" || [[ ! -f "$resolved" || ! -r "$resolved" ]]; then
+    _github_app_auth_fail "$job" local 'GITHUB_APP_PRIVATE_KEY_FILE does not name a readable file'
+    return 1
+  fi
+  mode="$(stat --format='%a' -- "$resolved" 2>/dev/null || true)"
+  if [[ ! "$mode" =~ ^[0-7]{3,4}$ ]] || (( (8#$mode & 8#077) != 0 )); then
+    _github_app_auth_fail "$job" local 'private key file must be mode 600 (no group or other access)'
+    return 1
+  fi
+  cat -- "$resolved"
+}
+
+# _github_app_auth_permissions_for <job> -> stdout: validated permissions JSON, or empty for "all"
+_github_app_auth_permissions_for() {
+  local -r job="$1"
+  local var_name raw
+
+  var_name="GITHUB_APP_PERMISSIONS_${job^^}"
+  var_name="${var_name//-/_}"
+  raw="${!var_name:-${GITHUB_APP_PERMISSIONS:-}}"
+  if [[ -z "$raw" ]]; then
+    return 0
+  fi
+  if ! jq -e 'type == "object" and length > 0 and (to_entries | all(.value | IN("read", "write", "admin")))' \
+    >/dev/null 2>&1 <<<"$raw"; then
+    return 1
+  fi
+  jq -c . <<<"$raw"
+}
+
+# _github_app_auth_poison <was_active>
+# After a failed first activation, point GH_TOKEN at a placeholder so gh answers 401 rather than
+# quietly using the keyring login. A failed re-mint keeps the previous token (still valid for a while).
+_github_app_auth_poison() {
+  if [[ "$1" == '1' ]]; then
+    return 0
+  fi
+  export GH_TOKEN="$github_app_auth_failed_placeholder"
+}
+
+# _github_app_auth_preflight <job> <source> <app_id> <installation_id>
+_github_app_auth_preflight() {
+  local -r job="$1"
+  local -r source_kind="$2"
+  local -r app_id="$3"
+  local -r installation_id="$4"
+
+  case "$source_kind" in
+    local | azure-keyvault) ;;
+    *)
+      _github_app_auth_fail "$job" "$source_kind" 'GITHUB_APP_SECRET_SOURCE must be local or azure-keyvault'
+      return 1
+      ;;
+  esac
+  if [[ -n "${GITHUB_APP_TOKEN_BROKER:-}" ]]; then
+    _github_app_auth_fail "$job" "$source_kind" \
+      'GITHUB_APP_TOKEN_BROKER is not supported yet (no broker token endpoint exists); unset it and use a key source'
+    return 1
+  fi
+  if [[ ! "$app_id" =~ ^[0-9]+$ ]]; then
+    _github_app_auth_fail "$job" "$source_kind" 'GITHUB_APP_ID must be the numeric App ID'
+    return 1
+  fi
+  if [[ ! "$installation_id" =~ ^[0-9]+$ ]]; then
+    _github_app_auth_fail "$job" "$source_kind" 'GITHUB_APP_INSTALLATION_ID must be the numeric installation ID'
+    return 1
+  fi
+}

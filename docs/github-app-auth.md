@@ -1,0 +1,161 @@
+# GitHub App authentication for the timer fleet (#958)
+
+The three daily jobs (`dep-updater`, the `github-repo-lint` enforcer and `secret-audit`) can run under an org GitHub App installation instead of the operator's `gh` login or PAT. The same configuration works for the systemd user timers on the service host (tron) and for repository-helpers packaged in a container in Azure. Only one thing differs between the two: where the App private key comes from.
+
+## How it works
+
+`scripts/lib/github-app-auth` runs at the start of each job, right after its env file is loaded:
+
+1. It reads `GITHUB_APP_SECRET_SOURCE` and decides where the App private key (a PEM) comes from.
+2. It signs a short-lived (9 minute) RS256 JWT for the App and exchanges it for an installation access token with `POST /app/installations/<id>/access_tokens`, through the shared GitHub API executor.
+3. It exports that token as `GH_TOKEN` for the rest of the run. `gh`, `git` over HTTPS and `secret-audit` already honor `GH_TOKEN`, so nothing else changes.
+
+Installation tokens last one hour and a `dep-updater` batch can run for hours, so `dep-updater` calls `github_app_auth_refresh` before each repository and gets a fresh token when less than `GITHUB_APP_TOKEN_MIN_TTL_S` (default 1200) seconds are left.
+
+Guarantees:
+
+- **Opt-in.** With `GITHUB_APP_SECRET_SOURCE` unset nothing changes: the job keeps its ambient `gh` credentials and prints one `NOTE: GITHUB_APP_AUTH_DISABLED` line.
+- **Fail closed.** With a source set, any failure (bad config, unreadable key, Key Vault refusal, GitHub refusing the mint) stops the job with one `ERROR: GITHUB_APP_AUTH_FAILED job=... source=... reason=...` line. The ambient `GH_TOKEN` / `GITHUB_TOKEN` are dropped first, and a failed activation leaves `GH_TOKEN` at a placeholder, so `gh` answers 401 instead of quietly using the operator's keyring login.
+- **No secrets in output.** The PEM, the JWT, the Key Vault bearer token and the installation token travel only through shell variables, pipes, `curl --config -` (stdin) and the child's environment, never argv and never a log line. The key reaches `openssl` through a pipe, not a file on disk, and the runner's captured copy of the mint response is deleted right after it is read.
+- **Bounded remote calls.** Every Key Vault and identity request has a 5 second connect and 15 second total timeout and is retried at most 3 times, only for transport errors, 429 and 5xx (`GITHUB_APP_AUTH_RETRY_SLEEP_S` sets the back-off base, default 2). A 401, 403 or 404 is final.
+
+## Configuration
+
+Identifiers and coordinates only. The key bytes never go in an env file.
+
+| Variable | Used by | Meaning |
+| --- | --- | --- |
+| `GITHUB_APP_SECRET_SOURCE` | all | `local` or `azure-keyvault`. Unset disables App auth. |
+| `GITHUB_APP_ID` | all | Numeric App ID. |
+| `GITHUB_APP_INSTALLATION_ID` | all | Numeric installation ID of the org installation. |
+| `GITHUB_APP_PRIVATE_KEY_FILE` | `local` | Path to the PEM. It must be mode 600 (no group or other access). |
+| `AZURE_KEYVAULT_URI` | `azure-keyvault` | `https://<vault>.vault.azure.net/`. |
+| `AZURE_KEYVAULT_SECRET_NAME` | `azure-keyvault` | Secret name (letters, digits, hyphens). |
+| `AZURE_KEYVAULT_SECRET_VERSION` | `azure-keyvault` | Optional. Pin one version. Default: the current version. |
+| `AZURE_CLIENT_ID` | `azure-keyvault` | Optional. Selects a user-assigned managed identity. |
+| `AZURE_KEYVAULT_RESOURCE` | `azure-keyvault` | Optional token audience for sovereign clouds. Default `https://vault.azure.net`. |
+| `GITHUB_APP_PERMISSIONS_<JOB>` / `GITHUB_APP_PERMISSIONS` | all | Optional JSON such as `{"contents":"read"}` that narrows the token below the installation's permissions. `<JOB>` is `DEP_UPDATER`, `GITHUB_REPO_LINT` or `SECRET_AUDIT`; the per-job variable wins. |
+| `GITHUB_APP_TOKEN_MIN_TTL_S` | `dep-updater` | Re-mint when less than this is left. Default 1200. |
+
+`GITHUB_APP_TOKEN_BROKER` is reserved for a token broker (Conveyor minting the token so the PEM stays on its own host). No broker endpoint exists yet, so setting it is an error rather than being ignored; it will be implemented when the broker API is defined.
+
+## Where the key lives
+
+| Environment | Source | Notes |
+| --- | --- | --- |
+| tron (systemd user timers) | `local` | The PEM goes on a **local disk path of tron, not under the NFS-shared home**, for example `/var/lib/repository-helpers/app-key.pem`, owned by the service user, mode 600. The units read it through `GITHUB_APP_PRIVATE_KEY_FILE`. Meerkat is a standby and never fires the timers. |
+| Azure container | `azure-keyvault` | The PEM (or its base64) is a Key Vault secret. The image and its environment carry only the vault coordinates. The container's managed identity reads the secret. |
+| Interactive laptop | none | Day-to-day `gh` keeps the operator login. Do not put the PEM under a home directory that is shared over NFS. |
+
+The key never goes into git, an org or repo secret, an Actions log or an email.
+
+### Local setup (tron)
+
+```bash
+sudo install -d -m 700 -o "$USER" /var/lib/repository-helpers
+install -m 600 /path/to/downloaded-app-key.pem /var/lib/repository-helpers/app-key.pem
+```
+
+`~/.config/dep-updater.env` (mode 600, shared by the three jobs):
+
+```bash
+GITHUB_APP_SECRET_SOURCE=local
+GITHUB_APP_ID=<numeric App ID>
+GITHUB_APP_INSTALLATION_ID=<numeric installation ID>
+GITHUB_APP_PRIVATE_KEY_FILE=/var/lib/repository-helpers/app-key.pem
+```
+
+### Azure setup (container)
+
+Key Vault secret shape: the PEM text as is, or the base64 of the PEM file (both are accepted; a single-line base64 value is the easiest to set from a pipeline).
+
+```bash
+az keyvault secret set --vault-name <vault> --name <secret-name> --file app-key.pem
+# or base64: az keyvault secret set --vault-name <vault> --name <secret-name> --value "$(base64 < app-key.pem | tr -d '\n')"
+```
+
+Grant the container's managed identity read access to that one secret (the `Key Vault Secrets User` role, or a `get` access policy on secrets), then give the container this environment (no key material):
+
+```bash
+GITHUB_APP_SECRET_SOURCE=azure-keyvault
+GITHUB_APP_ID=<numeric App ID>
+GITHUB_APP_INSTALLATION_ID=<numeric installation ID>
+AZURE_KEYVAULT_URI=https://<vault>.vault.azure.net/
+AZURE_KEYVAULT_SECRET_NAME=<secret-name>
+# AZURE_CLIENT_ID=<client id of a user-assigned identity>   # only when the container has more than one identity
+```
+
+The library uses the identity endpoint the platform provides (`IDENTITY_ENDPOINT` / `IDENTITY_HEADER` on Container Apps and App Service, the instance metadata service on Container Instances, VMs and AKS), so no `az` CLI and no client secret is needed in the image.
+
+### Rotation
+
+GitHub Apps can hold two private keys at once, so rotation has no gap:
+
+1. Generate a new key in the App settings.
+2. Put it where the job reads it: for `local`, replace the file atomically (`install -m 600 new.pem /var/lib/repository-helpers/app-key.pem`); for `azure-keyvault`, set a new secret version (`az keyvault secret set` with the same name). A job started later reads the new key; no rebuild or restart of the image is needed.
+3. After the next successful run, delete the old key in the App settings.
+
+If `AZURE_KEYVAULT_SECRET_VERSION` pins a version, move the pin to the new version in step 2.
+
+## Permissions per job
+
+Start from the least that each job needs, and widen only for a 403 that names a missing permission. These are starting points; the manual oneshot below is what confirms them for the installation.
+
+| Job | Needs | Notes |
+| --- | --- | --- |
+| `secret-audit` | Repository `contents: read`, `metadata: read` | Read-only clone and scan of every repo in scope. Private repos need the installation to cover them. |
+| `github-repo-lint` enforcer | Read-heavy: `metadata`, `contents`, `administration` (rulesets, branch protection and merge settings), `actions`, `pull_requests` and `issues` read, plus read of the org's custom properties | It only reports drift; it does not apply fixes. |
+| `dep-updater` | `contents: write`, `pull_requests: write`, `workflows: write` (bumps of workflow `uses:` pins), `actions: write` (re-running failed jobs), `checks: read`, `statuses: read` | Opens, updates and enqueues PRs. |
+
+Use `GITHUB_APP_PERMISSIONS_<JOB>` to hold a job below what the installation grants, for example `{"contents":"read","metadata":"read"}` for `secret-audit`.
+
+### Known limits to confirm on the first oneshot
+
+These depend on GitHub's rules for App identities and are not something this library can change:
+
+- **Environment approvals.** `scripts/dev/approve-pending-deployments` approves waiting environment jobs, which needs a required reviewer; an App cannot be one. `dep-updater` runs that during its CI wait, so a path-filtered workflow that waits on a protected environment still needs the operator identity (or a reviewer team) for that step.
+- **Code owner review.** `protect-main` bypasses `require_code_owner_review` for the `OrganizationAdmin` role, not for an App, so an App-authored PR still waits for the owner's review before the merge queue lands it.
+- **Commit signing is separate.** The commits `dep-updater` makes are signed by the host's git signing key, as before; the App token only authenticates the API and push.
+
+## Moving the timers to tron
+
+The units are pinned to one host with `ConditionHost=` lines that `setup-service` injects from `~/.config/user-services-host`, `user-services-host-fqdn` and `user-services-machine-id` (see [SYSTEMD.md](./SYSTEMD.md#service-host-single-machine-guard)). `~` is NFS-shared, so meerkat and tron see the same files and the guard is what decides which one fires.
+
+1. **Tron prerequisites.** Install the toolchain the jobs call (`gh`, `jq`, `openssl`, `curl`, GNU coreutils, `rg`, `uv`, `pnpm`, `cargo` as listed in AGENTS.md) and clone the scan root (`DEP_UPDATER_BATCH_SCAN_ROOT`, default the parent of this checkout) on tron's local disk.
+2. **Key.** Put the PEM on tron's local disk (above) and set the variables in `~/.config/dep-updater.env`.
+3. **Host-local state to copy** (it is not in git and not under the NFS home): `~/scratch/repository-helpers/`, in particular `secret-audit-intake.json` (the intake ledger) and, if you want the history, the batch logs and `dep-updater-batch-timings.jsonl`. Copy it before the first tron run, or the intake ledger check starts from an empty ledger.
+4. **Re-pin the host.** On tron, keep the old values as a backup, set the new host and let tron capture its own identity:
+
+   ```bash
+   cd ~/.config
+   mkdir -p user-services-backup && cp -p user-services-host user-services-host-fqdn user-services-machine-id user-services-backup/
+   printf '%s\n' tron >user-services-host
+   rm user-services-host-fqdn user-services-machine-id
+   ```
+
+5. **Install on tron** from this repository: `./scripts/setup-service`, `./scripts/setup-github-repo-lint` and `./scripts/setup-secret-audit`. Each captures tron's FQDN and `/etc/machine-id`, injects the `ConditionHost=` lines and arms the timers on tron only.
+6. **Check that only tron fires.** On tron, `systemctl --user list-timers` lists the three timers with a next run. On meerkat the injected `ConditionHost=` lines name tron, so the units cannot start there even though the files are shared: check that no meerkat-side run appears in `journalctl --user` after the cutover. Never disable timers from the standby (that removes the shared links).
+
+## Validation
+
+Run each unit once on tron and check the evidence:
+
+```bash
+systemctl --user start dep-updater.service            # then github-repo-lint.service and secret-audit.service
+journalctl --user -u dep-updater.service -n 50        # expect: NOTE: GITHUB_APP_AUTH_ACTIVE job=dep-updater source=local ...
+```
+
+To look at the installation's rate-limit bucket, mint a token the way the job does and ask GitHub (from this repository, with the job's env file):
+
+```bash
+bash -c 'set -a; source ~/.config/dep-updater.env; set +a; source scripts/lib/github-app-auth; github_app_auth_activate dep-updater && scripts/gh-api api rate_limit --jq .resources.core'
+```
+
+- **Attribution.** PRs and comments the job creates show the App's bot as author (`<app-slug>[bot]`), not the operator.
+- **Rate limit.** The command above reports the installation's own bucket, separate from the PAT's.
+- **Azure path.** `tests/github-app-auth.test` exercises the Key Vault path against stubbed identity and vault endpoints (success, base64 secret, wrong vault URI, 403, 404, 5xx). In an Azure container, set the `azure-keyvault` variables and run one real job, then look for `source=azure-keyvault` in its output (`--print` modes skip authentication, so they prove nothing here).
+- **Mis-configuration fails clearly.** A wrong `GITHUB_APP_SECRET_SOURCE`, a missing key file, a key file readable by others, a vault the identity cannot read, or an unreachable identity endpoint each ends the job with an `ERROR: GITHUB_APP_AUTH_FAILED ... reason=...` line before any GitHub call is made as the operator.
+
+## Out of scope
+
+The Conveyor webhook and event layer for interactive review loops, the house apps' backend migration, the trusted signed-commit gate App (#932) and the full production Azure hosting topology are separate work; this change is the nightly timer fleet and the shared App-auth helper only.

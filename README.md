@@ -188,6 +188,7 @@ Never implement on the primary clone — always `cd` into the stack worktree fir
 | `scripts/check-lockfile-drift` | Compare lockfiles to registry constraints (safe throwaway worktree) |
 | `scripts/check-merge-settings` | Thin wrapper: merge + GitHub MQ checks only |
 | `scripts/check-token-expiry` | Preflight a CI environment PAT's expiry; warn before CI starts failing |
+| `scripts/lib/github-app-auth` | Run the timer jobs under an org GitHub App installation token, key from a local file or Azure Key Vault ([docs/github-app-auth.md](docs/github-app-auth.md)) |
 | `scripts/gh-api` | Throttled `gh` passthrough for agent flows (primary/secondary rate-limit backoff) |
 | `scripts/grandfather-pnpm-release-age` | One-time pnpm `minimumReleaseAge` / exclude cutover for existing lockfiles |
 | `scripts/on-deploy` | Example deploy hook; consumer repos implement their own |
