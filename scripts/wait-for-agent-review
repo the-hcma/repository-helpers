@@ -39,6 +39,10 @@ agent_review_loop_last_env_approval_epoch=0
 # Epoch since which CI has been pending without a break (0 = not pending) and of the last stuck-job look (#934).
 agent_review_loop_ci_pending_since_epoch=0
 agent_review_loop_ci_stuck_checked_epoch=0
+# The head the pending clock belongs to, and the job the last stuck look found (a job must look stuck on two looks in a
+# row, because one finishing normally looks the same for a few seconds).
+agent_review_loop_ci_pending_head=''
+agent_review_loop_ci_stuck_candidate=''
 agent_review_loop_attempt_count=0
 agent_review_loop_attempt_max=0
 # Per-head agents we requested and are still waiting on (space-separated).
@@ -131,8 +135,8 @@ Environment:
   AGENT_REVIEW_REPORT_FROM      Email sender (required for complete/email-failure)
   AGENT_REVIEW_CYCLE_TIMEOUT    Legacy idle dwell (default: 15m); loop completes early when nothing is outstanding
   AGENT_REVIEW_PR_TIMEOUT       Non-convergence cap while review cycles keep iterating (default: 12h)
-  AGENT_REVIEW_CI_STUCK_AFTER_S Seconds of pending CI before the loop looks for a job that finished but still shows as
-                                pending (default 1800; 0 off); one is reported as ERROR: CI_STUCK and ends the loop (exit 15)
+  AGENT_REVIEW_CI_STUCK_AFTER_S Seconds the loop has seen CI pending on the current head before it looks for a job that finished but
+                                still shows as pending (default 1800; 0 off); one is reported as ERROR: CI_STUCK and ends the loop (exit 15)
   AGENT_REVIEW_CI_PENDING_TIMEOUT_S  Seconds of pending CI after which the loop ends with ERROR: CI_PENDING_TIMEOUT
                                 (exit 15, default 7200; 0 off)
   AGENT_REVIEW_MAX_ROUNDS       Review rounds before the loop accepts a PR with CI green and nothing unanswered
@@ -228,7 +232,7 @@ cmd_loop_setting_seconds() {
   printf '%s' "$(( 10#${value} ))"
 }
 
-# cmd_loop_ci_pending_names <repo> <pr>: the names of the pending required checks, comma separated.
+# cmd_loop_ci_pending_names <repo> <pr>: the names of the checks the CI gate holds pending, comma separated.
 cmd_loop_ci_pending_names() {
   local -r repo="$1"
   local -r pr="$2"
@@ -238,10 +242,16 @@ cmd_loop_ci_pending_names() {
   rollup="$(ci_rollup_json_for_pr "${pr}" "${repo}")"
   rollup="$(ci_rollup_normalize_json "${rollup}")"
   rollup="$(agent_review_ci_rollup_for_gating "${rollup}")"
-  names="$(ci_rollup_jq_file "loop pending check names" "${rollup}" -r '
-    [.[]? | select((.conclusion // "") == "" or .conclusion == "IN_PROGRESS" or .conclusion == "QUEUED"
-                   or .conclusion == "PENDING") | (.name // .context // "unknown")] | unique | join(", ")')" || names=''
+  names="$(ci_rollup_pending_names "${rollup}")" || names=''
   printf '%s' "${names:-unknown}"
+}
+
+# cmd_loop_ci_pending_reset: CI is no longer pending (or its head moved): the next pending pass starts the clock again.
+cmd_loop_ci_pending_reset() {
+  agent_review_loop_ci_pending_since_epoch=0
+  agent_review_loop_ci_stuck_checked_epoch=0
+  agent_review_loop_ci_pending_head=''
+  agent_review_loop_ci_stuck_candidate=''
 }
 
 # cmd_loop_ci_stall_check <repo> <pr>
@@ -252,9 +262,17 @@ cmd_loop_ci_pending_names() {
 cmd_loop_ci_stall_check() {
   local -r repo="$1"
   local -r pr="$2"
-  local now stuck_after recheck_after pending_cap pending_default elapsed rollup lines name run job names
+  local now stuck_after recheck_after pending_cap pending_default elapsed rollup lines name run job names head
 
   printf -v now '%(%s)T' -1
+  # A new head restarts the clock: its CI has not been pending as long as the previous head's was.
+  head="$(agent_review_loop_stopped_head "${repo}" "${pr}")"
+  if [[ -n "${head}" && "${head}" != "${agent_review_loop_ci_pending_head}" ]]; then
+    if [[ -n "${agent_review_loop_ci_pending_head}" ]]; then
+      cmd_loop_ci_pending_reset
+    fi
+    agent_review_loop_ci_pending_head="${head}"
+  fi
   if (( agent_review_loop_ci_pending_since_epoch == 0 )); then
     agent_review_loop_ci_pending_since_epoch="${now}"
     return 0
@@ -272,8 +290,15 @@ cmd_loop_ci_stall_check() {
     rollup="$(ci_rollup_normalize_json "${rollup}")"
     rollup="$(agent_review_ci_rollup_for_gating "${rollup}")"
     lines="$(ci_rollup_stuck_check_lines "${repo}" "${rollup}")"
-    if [[ -n "${lines}" ]]; then
+    if [[ -z "${lines}" ]]; then
+      agent_review_loop_ci_stuck_candidate=''
+    else
       IFS=$'\t' read -r name run job <<<"${lines%%$'\n'*}"
+    fi
+    if [[ -n "${lines}" && "${agent_review_loop_ci_stuck_candidate}" != "${job}" ]]; then
+      # First look: a job that has only just finished looks the same, so it is reported only if the next look agrees.
+      agent_review_loop_ci_stuck_candidate="${job}"
+    elif [[ -n "${lines}" ]]; then
       printf 'ERROR: CI_STUCK pr=#%s repo=%s check=%s run=%s job=%s pending_s=%s rerun="gh run rerun %s --job %s --repo %s"\n' \
         "${pr}" "${repo}" "${name}" "${run}" "${job}" "${elapsed}" "${run}" "${job}" "${repo}" >&2
       agent_review_loop_set_stop 'CI_STUCK' \
@@ -3168,7 +3193,7 @@ cmd_loop() {
     ci_exit=0
     cmd_loop_abort_if_ci_failed "${repo}" "${pr}" || ci_exit=$?
     if (( ci_exit != 2 )); then
-      agent_review_loop_ci_pending_since_epoch=0
+      cmd_loop_ci_pending_reset
     fi
     if (( ci_exit == 10 )); then
       agent_review_loop_set_stop 'CI_FAILED' 'Required CI checks failed.'
