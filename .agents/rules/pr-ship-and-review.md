@@ -101,5 +101,6 @@ A test that fails and then passes on the same code is a **bug to fix**. Never re
 | 10 | Required CI failed — agent fixes and resumes (no email; escalate only if unfixable) |
 | 11 | Permanent merge block — human intervention |
 | 14 | PR on hold (`hold` paused CodeRabbit) — nothing is waited for or asked until `release`; no email |
+| 15 | CI is not progressing: `ERROR: CI_STUCK` (a check shows pending although its job is done; the line carries the `gh run rerun <run> --job <job>` command) or `ERROR: CI_PENDING_TIMEOUT` (CI pending past its cap) — operator email; re-run the job, then resume |
 
 See the Skill for triage of issue comments and pull-request review bodies, CodeRabbit on_push (`@coderabbitai review` is forbidden), cooldown/full-review gate, quota fallback chain, and give-up/complete paths.
