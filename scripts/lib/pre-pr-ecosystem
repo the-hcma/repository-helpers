@@ -25,6 +25,7 @@ source "${_prec_lib_dir}/pre-pr-verified-commits"
 # Populated by prec_detect_profile / prec_load_skip_env (lowercase; not exported).
 prec_detected=()
 prec_planned_jobs=()
+prec_docs_only_count=0
 prec_skip_jobs=()
 
 prec_die() {
@@ -47,6 +48,20 @@ prec_job_is_skipped() {
   local s
   for s in "${prec_skip_jobs[@]+"${prec_skip_jobs[@]}"}"; do
     [[ "$s" == "$name" ]] && return 0
+  done
+  return 1
+}
+
+# prec_job_is_forced <job_name>: PRE_PR_CHECKS_FORCE is a comma-separated list of jobs to run even when a diff-based
+# skip would drop them.
+prec_job_is_forced() {
+  local f
+  local -a forced=()
+  local raw="${PRE_PR_CHECKS_FORCE:-}"
+  raw="${raw//[[:space:]]/}"
+  IFS=',' read -r -a forced <<<"$raw"
+  for f in "${forced[@]+"${forced[@]}"}"; do
+    [[ "$f" == "$1" ]] && return 0
   done
   return 1
 }
@@ -1281,14 +1296,57 @@ prec_run_pytest_hermetic() {
   )
 }
 
-# prec_path_is_docs_only <repo-relative path>
-# True for a path that cannot change what the product does: Markdown, reStructuredText, plain licence text (LICENSE, LICENSE.txt), and images
-# under docs/. MDX is not listed: it can compile into application routes. Anything else (code, config, workflows, lock files, Dockerfiles) counts as a change to test.
-prec_path_is_docs_only() {
+# prec_e2e_never_skip_globs: globs read from .github/ci/e2e-smoke-paths (one per line; blank lines and # comments ignored)
+# by prec_load_e2e_never_skip_globs. A changed path matching one never counts as documentation (#960).
+prec_e2e_never_skip_globs=()
+
+# prec_load_e2e_never_skip_globs <repo_root>
+prec_load_e2e_never_skip_globs() {
+  local -r file="$1/.github/ci/e2e-smoke-paths"
+  local line=''
+
+  prec_e2e_never_skip_globs=()
+  # Only a genuinely absent path is optional. Anything else that is not a readable regular file (a dangling symlink, a
+  # directory, an unreadable file) is an unreadable policy: fail closed.
+  [[ -e "$file" || -L "$file" ]] || return 0
+  [[ -f "$file" && -r "$file" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -n "$line" && "$line" != '#'* ]] || continue
+    prec_e2e_never_skip_globs+=("$line")
+  done <"$file"
+}
+
+# prec_path_touches_e2e_smoke <repo-relative path>
+# True for the smoke test's own inputs, which are never documentation whatever their directory or extension: the wrapper,
+# a compose file, anything with e2e or smoke in its path (its tests), and a glob listed in .github/ci/e2e-smoke-paths.
+prec_path_touches_e2e_smoke() {
+  local glob
   case "$1" in
-    *.mdx) return 1 ;;
+    .github/ci/e2e-smoke* | *compose*.yml | *compose*.yaml | *e2e* | *smoke*) return 0 ;;
+  esac
+  for glob in "${prec_e2e_never_skip_globs[@]+"${prec_e2e_never_skip_globs[@]}"}"; do
+    # shellcheck disable=SC2254  # the listed glob is a pattern on purpose
+    case "$1" in $glob) return 0 ;; esac
+  done
+  return 1
+}
+
+# prec_path_is_docs_only <repo-relative path>
+# An allow-list: true only for a known documentation shape, so anything unrecognised runs the smoke test. Documentation is
+# Markdown and reStructuredText anywhere (MDX is not: it can compile into application routes), licence files, the
+# top-level README / CHANGELOG / NOTICE / AUTHORS text files, PDF and image files under docs/, and
+# the issue and pull request templates. Code, config, dependency and build files, and every other .txt (robots.txt,
+# requirements.txt, fixtures), are never documentation, wherever they sit, and neither is a path the smoke test itself
+# reads (prec_path_touches_e2e_smoke).
+prec_path_is_docs_only() {
+  prec_path_touches_e2e_smoke "$1" && return 1
+  case "$1" in
+    *.mdx | *requirements*.txt | *constraints*.txt) return 1 ;;
     *.md | *.rst | LICENSE | LICENSE.txt | */LICENSE | */LICENSE.txt) return 0 ;;
-    docs/*.png | docs/*.jpg | docs/*.jpeg | docs/*.gif | docs/*.svg | docs/*.webp) return 0 ;;
+    README.txt | CHANGELOG.txt | NOTICE.txt | AUTHORS.txt) return 0 ;;
+    docs/*.pdf | docs/*.png | docs/*.jpg | docs/*.jpeg | docs/*.gif | docs/*.svg | docs/*.webp) return 0 ;;
+    .github/ISSUE_TEMPLATE/*) return 0 ;;
   esac
   return 1
 }
@@ -1328,7 +1386,11 @@ prec_branch_changed_paths_complete() {
 prec_branch_diff_is_docs_only() {
   local -r root="$1"
   local list diff_path n_paths=0 rc=0 all_docs=1
+  local -A seen_paths=()
 
+  prec_docs_only_count=0
+  # An unreadable product-path policy fails closed: the smoke test runs.
+  prec_load_e2e_never_skip_globs "$root" || return 1
   list="$(mktemp "${TMPDIR:-/tmp}/pre-pr-checks-e2e-paths.XXXXXX")" || return 1
   prec_branch_changed_paths_complete "$root" >"$list" || rc=$?
   if (( rc != 0 )); then
@@ -1337,10 +1399,14 @@ prec_branch_diff_is_docs_only() {
   fi
   while IFS= read -r -d '' diff_path; do
     [[ -n "$diff_path" ]] || continue
+    # The same path can come from several listings (committed, staged, edited again): count it once.
+    [[ -z "${seen_paths[$diff_path]+x}" ]] || continue
+    seen_paths["$diff_path"]=1
     n_paths=$(( n_paths + 1 ))
     prec_path_is_docs_only "$diff_path" || all_docs=0
   done <"$list"
   rm -f "$list"
+  prec_docs_only_count="$n_paths"
   (( all_docs == 1 && n_paths > 0 ))
 }
 
@@ -1351,8 +1417,10 @@ prec_should_plan_e2e_smoke() {
 
   prec_has_e2e_smoke "$root" || return 1
   prec_job_is_skipped 'e2e-smoke' && return 0
+  # PRE_PR_CHECKS_FORCE=e2e-smoke runs the job whatever the diff holds (#960).
+  prec_job_is_forced 'e2e-smoke' && return 0
   if prec_branch_diff_is_docs_only "$root"; then
-    printf '==> skip job (docs-only diff): e2e-smoke\n' >&2
+    printf 'SKIPPED: e2e-smoke (docs-only change: %s files, none touch the product)\n' "$prec_docs_only_count" >&2
     return 1
   fi
   return 0
