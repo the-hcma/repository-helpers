@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Tests for the review loop's silent-reviewer sign-off (#934): a head that a reviewer reviewed, with CI green, nothing
+# unanswered and the PR merge ready, is accepted as signed off once the reviewer has stayed silent for
+# AGENT_REVIEW_SILENT_SIGNOFF_S, and the loop says what it waits for until then.
+# shellcheck disable=SC2016  # the single-quoted bash -c programs are literals, not expansions
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime
+source "${script_dir}/lib/test-assert"
+test_init
+
+wait_script="${script_dir}/../scripts/wait-for-agent-review"
+email_lib="${script_dir}/../scripts/lib/agent-review-email"
+readonly wait_script email_lib
+
+work="$(mktemp -d)"
+readonly work
+trap 'rm -rf "${work}"' EXIT
+export HOME="${work}/home"
+mkdir -p "${HOME}"
+export AGENT_REVIEW_ENV_FILE=/dev/null
+unset AGENT_REVIEW_AGENT AGENT_REVIEW_QUOTA_FALLBACK_CHAIN AGENT_REVIEW_GITHUB_REPO AGENT_REVIEW_SILENT_SIGNOFF_S
+
+ready_status='{"head_sha":"h1","ci_ready":true,"merge_ready":true,"pending_threads":0,"head_reviewed":true,"on_hold":false}'
+
+# silent_case <waited seconds> <status json> [ENV=value…] — one pass of the check, printing rc, stdout, stderr and
+# whether the operator email was sent. waited < 0 means the clock has not started.
+silent_case() {
+  local -r waited="$1" status="$2"
+  shift 2
+  env "$@" WORK="${work}" WAITED="${waited}" STATUS="${status}" bash -c '
+    set -uo pipefail
+    source "$1"
+    now=$(printf "%(%s)T" -1)
+    if (( WAITED >= 0 )); then
+      agent_review_loop_silent_head="${CLOCK_HEAD:-h1}"
+      agent_review_loop_silent_since_epoch=$(( now - WAITED ))
+    fi
+    cmd_status() { printf "%s" "$STATUS"; }
+    pr_cc_ensure_pr_title() { return 0; }
+    agent_review_email_silent_signoff_complete() { echo "email head=$3 waited_ok=$(( $4 >= 0 ))"; return "${EMAIL_RC:-0}"; }
+    rc=0
+    cmd_loop_complete_on_silent_reviewer o/r 5 h1 || rc=$?
+    echo "rc=${rc} since_reset=$(( agent_review_loop_silent_since_epoch == 0 ))"' _ "${wait_script}" 2>&1
+}
+
+printf '\n=== a reviewed, green, merge-ready head is accepted after the wait ===\n'
+out="$(silent_case 1000 "${ready_status}")"
+assert_contains 'a head silent past the limit completes with exit 0' "$out" 'rc=0'
+assert_contains 'one machine-parseable NOTE names the reason' "$out" 'NOTE: AGENT_REVIEW_SILENT_SIGNOFF pr=#5 repo=o/r head=h1'
+assert_contains 'the NOTE ends with the reason silent-signoff' "$out" 'reason=silent-signoff'
+assert_contains 'the operator is emailed with the head' "$out" 'email head=h1'
+assert_contains 'the loop says it is complete and not approved' "$out" 'emailed operator, no self-approve'
+
+printf '\n=== before the limit the loop waits and says for how long ===\n'
+out="$(silent_case 100 "${ready_status}")"
+assert_contains 'a head silent for less than the limit carries on' "$out" 'rc=1'
+assert_contains 'the line says what the loop waits for' "$out" 'waiting for the sign-off'
+[[ "$out" =~ \ (100|101|102)s\ of\ 900s ]] && ok=1 || ok=0
+assert_contains 'the line gives the elapsed time and the limit' "ok=${ok}" 'ok=1'
+assert_not_contains 'no NOTE is printed' "$out" 'AGENT_REVIEW_SILENT_SIGNOFF pr='
+assert_not_contains 'no email is sent' "$out" 'email head='
+out="$(silent_case -1 "${ready_status}")"
+assert_contains 'the first pass starts the clock and carries on' "$out" 'rc=1'
+[[ "$out" =~ \ [01]s\ of\ 900s ]] && ok=1 || ok=0
+assert_contains 'with 0 seconds elapsed' "ok=${ok}" 'ok=1'
+
+printf '\n=== any gate that fails resets the clock and carries on ===\n'
+for case in \
+  'CI not ready|{"head_sha":"h1","ci_ready":false,"merge_ready":true,"pending_threads":0,"head_reviewed":true}' \
+  'not merge ready|{"head_sha":"h1","ci_ready":true,"merge_ready":false,"pending_threads":0,"head_reviewed":true}' \
+  'feedback pending|{"head_sha":"h1","ci_ready":true,"merge_ready":true,"pending_threads":2,"head_reviewed":true}' \
+  'head not reviewed|{"head_sha":"h1","ci_ready":true,"merge_ready":true,"pending_threads":0,"head_reviewed":false}' \
+  'head moved|{"head_sha":"h2","ci_ready":true,"merge_ready":true,"pending_threads":0,"head_reviewed":true}' \
+  'on hold|{"head_sha":"h1","ci_ready":true,"merge_ready":true,"pending_threads":0,"head_reviewed":true,"on_hold":true}' \
+  'hold unreadable|{"head_sha":"h1","ci_ready":true,"merge_ready":true,"pending_threads":0,"head_reviewed":true,"hold_unknown":true}'; do
+  out="$(silent_case 1000 "${case#*|}")"
+  assert_contains "${case%%|*}: the loop carries on" "$out" 'rc=1'
+  assert_contains "${case%%|*}: the clock is reset" "$out" 'since_reset=1'
+  assert_not_contains "${case%%|*}: nothing is completed or emailed" "$out" 'email head='
+done
+
+printf '\n=== a clock that belongs to another head starts again ===\n'
+out="$(silent_case 1000 "${ready_status}" CLOCK_HEAD=old)"
+assert_contains 'a clock kept for an older head does not complete the new one' "$out" 'rc=1'
+[[ "$out" =~ \ [01]s\ of\ 900s ]] && ok=1 || ok=0
+assert_contains 'and the wait starts from zero' "ok=${ok}" 'ok=1'
+
+printf '\n=== the limit can be changed or turned off ===\n'
+out="$(silent_case 100 "${ready_status}" AGENT_REVIEW_SILENT_SIGNOFF_S=60)"
+assert_contains 'a lower limit completes sooner' "$out" 'rc=0'
+out="$(silent_case 100000 "${ready_status}" AGENT_REVIEW_SILENT_SIGNOFF_S=0)"
+assert_contains 'a limit of 0 turns it off' "$out" 'rc=1'
+assert_not_contains 'and sends nothing' "$out" 'email head='
+out="$(silent_case 1000 "${ready_status}" AGENT_REVIEW_SILENT_SIGNOFF_S=abc)"
+assert_contains 'a value that is not a number falls back to the default' "$out" 'rc=0'
+
+printf '\n=== a failed email does not complete silently ===\n'
+out="$(silent_case 1000 "${ready_status}" EMAIL_RC=1 || true)"
+assert_contains 'a failed delivery is an error, not a quiet success' "$out" 'could not email the operator'
+assert_not_contains 'and the loop does not report completion' "$out" 'review loop complete'
+
+printf '\n=== the loop calls it on the reviewed-but-no-sign-off pass and documents it ===\n'
+assert_contains 'cmd_loop calls the silent sign-off check in the exit 5 branch' \
+  "$(awk '/^ {6}5\)$/,/^ {8};;$/' "${wait_script}")" 'cmd_loop_complete_on_silent_reviewer'
+assert_contains 'the library declares the 900 second default' \
+  "$(cat "${script_dir}/../scripts/lib/agent-review")" 'agent_review_default_silent_signoff_s=900'
+assert_contains 'AGENTS.md documents the setting' "$(cat "${script_dir}/../AGENTS.md")" 'AGENT_REVIEW_SILENT_SIGNOFF_S'
+assert_contains 'the ship-and-review skill documents the setting' \
+  "$(cat "${script_dir}/../.agents/skills/ship-and-review/SKILL.md")" 'AGENT_REVIEW_SILENT_SIGNOFF_S'
+
+printf '\n=== the email names the reason and states that nothing was approved ===\n'
+email_out="$(AGENT_REVIEW_REPORT_TO=ops@example.test bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_require_cmd() { :; }
+  agent_review_email_read_pr_meta() { agent_review_email_pr_title="T"; agent_review_email_pr_url="U"; }
+  agent_review_email_reviewers_list() { printf "copilot"; }
+  agent_review_email_merge_state_status() { printf "CLEAN"; }
+  agent_review_email_work_complete_checklist() { printf "checklist"; }
+  agent_review_email_send_plain() { printf "SUBJECT=%s\n%s\n" "$1" "$2"; }
+  agent_review_email_silent_signoff_complete o/r 5 abcdef1234 901
+  ' _ "${email_lib}" 2>&1 || true)"
+assert_contains 'the subject says the reviewer was silent and for how long' "$email_out" 'reviewer silent for 901s'
+assert_contains 'the body names the stop reason' "$email_out" 'silent-signoff'
+assert_contains 'the body says the PR is not approved' "$email_out" 'the PR is not approved'
+assert_contains 'the body names the setting' "$email_out" 'AGENT_REVIEW_SILENT_SIGNOFF_S'
+
+test_summary
