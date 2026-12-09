@@ -38,6 +38,11 @@ agent_review_loop_last_merge_state=''
 agent_review_loop_last_env_approval_epoch=0
 # Epoch since which CI has been pending without a break (0 = not pending) and of the last stuck-job look (#934).
 agent_review_loop_ci_pending_since_epoch=0
+# Silent-reviewer sign-off clock (#934): the head it belongs to and the epoch the loop first found it ready on.
+agent_review_loop_silent_head=''
+agent_review_loop_silent_since_epoch=0
+# 1 while the previous pass qualified for the silent-reviewer wait; a pass that did not leaves it 0 (restarts the clock).
+agent_review_loop_silent_alive=0
 agent_review_loop_ci_stuck_checked_epoch=0
 # The head the pending clock belongs to, and the jobs (job ids, space separated) the last stuck look found: a job must
 # look stuck on two looks in a row, because one finishing normally looks the same for a few seconds.
@@ -140,6 +145,8 @@ Environment:
                                 one is reported as ERROR: CI_STUCK and ends the loop (exit 15)
   AGENT_REVIEW_CI_PENDING_TIMEOUT_S  Seconds of pending CI after which the loop ends with
                                 ERROR: CI_PENDING_TIMEOUT (exit 15, default 7200; 0 off)
+  AGENT_REVIEW_SILENT_SIGNOFF_S Seconds a reviewer that reviewed the head may stay silent, with CI green, nothing
+                                unanswered and the PR merge ready, before it counts as signed off (default 900; 0 off)
   AGENT_REVIEW_MAX_ROUNDS       Review rounds before the loop accepts a PR with CI green and nothing unanswered
                                 (default: the agent-review-max-rounds repo property, else 3; 0 means no cap)
   AGENT_REVIEW_PROBE_REQUESTED_TTL  Expire outstanding Copilot/Bugbot probe waits (default: 15m)
@@ -249,7 +256,8 @@ cmd_loop_ci_pending_names() {
 
 # cmd_loop_ci_head_unchanged <repo> <pr>: true while the PR head is still the one the pending clock belongs to. A push
 # during the reads of a stall check moves the head; that restarts the clock and the check ends without a stop. A head
-# that cannot be read is not known to be unchanged: the check ends without a stop and the clock is kept for a later read.
+# that cannot be read is not known to be unchanged: the check ends without a stop and the clock is kept for a later
+# read.
 cmd_loop_ci_head_unchanged() {
   local head
 
@@ -1734,14 +1742,16 @@ cmd_loop_nothing_outstanding() {
   local -r status="$3"
   local -r snapshot="$4"
   local -r head="$5"
+  local -r allow_unsigned="${6:-0}"
   local saved_agent agent
 
   if ! cmd_loop_ready_for_idle_wait "${status}"; then
     return 1
   fi
   # Head must have at least one agent sign-off (real pass) — not a bare CR status. A repo with
-  # agent review disabled (agent-review-enabled=false) needs none (#716).
-  if ! agent_review_reviewers_is_disabled "${repo}" \
+  # agent review disabled (agent-review-enabled=false) needs none (#716). The silent-reviewer
+  # completion passes allow_unsigned=1: a missing sign-off is exactly what it waits out (#934).
+  if [[ "${allow_unsigned}" != 1 ]] && ! agent_review_reviewers_is_disabled "${repo}" \
     && ! agent_review_agent_signed_off_on_head "${snapshot}" "${head}" "${repo}" "${pr}"; then
     return 1
   fi
@@ -2923,6 +2933,141 @@ cmd_complete_max_rounds() {
 }
 
 
+# cmd_loop_silent_pass_start: called at the top of every loop pass. The silent-reviewer clock survives only through
+# consecutive passes that all qualified (cmd_loop_complete_on_silent_reviewer marks the pass); a pass that took any
+# other path (CI pending, a hold, unanswered feedback, a restack, another exit of the check) leaves the mark unset,
+# so the next pass restarts the clock instead of counting time during which the gates did not hold.
+cmd_loop_silent_pass_start() {
+  if (( agent_review_loop_silent_alive == 0 )); then
+    agent_review_loop_silent_since_epoch=0
+  fi
+  agent_review_loop_silent_alive=0
+}
+
+# cmd_loop_silent_status_ready <status-json> <head> — 0 when one status read shows the exact head reviewed, CI and
+# merge ready, nothing unanswered, not on hold and no head-check finding or error. The gate, its final recheck and the
+# loop's later status read all use it, so no pass keeps the silent-reviewer mark on a status that fails a gate.
+cmd_loop_silent_status_ready() {
+  local -r status="$1"
+  local -r head="$2"
+  local pending
+
+  if [[ "$(wait_ar_jq_status "${status}" '.on_hold // false')" == 'true' ]] \
+    || [[ "$(wait_ar_jq_status "${status}" '.hold_unknown // false')" == 'true' ]]; then
+    return 1
+  fi
+  pending="$(wait_ar_jq_status "${status}" '.pending_threads // 0')"
+  if [[ "$(wait_ar_jq_status "${status}" '.head_sha // ""')" != "${head}" \
+    || "$(wait_ar_jq_status "${status}" '.ci_ready')" != 'true' \
+    || "$(wait_ar_jq_status "${status}" '.merge_ready')" != 'true' \
+    || "$(wait_ar_jq_status "${status}" '.head_reviewed // false')" != 'true' ]] || (( pending > 0 )); then
+    return 1
+  fi
+  # A head check that reported findings or failed to run is not silence: its comments may not have landed yet.
+  if [[ "$(wait_ar_jq_status "${status}" '.head_check_findings // false')" == 'true' ]] \
+    || [[ "$(wait_ar_jq_status "${status}" '.head_check_error // false')" == 'true' ]]; then
+    return 1
+  fi
+  return 0
+}
+
+# cmd_loop_complete_on_silent_reviewer <repo> <pr> <head> <snapshot> — returns 0 after completing the PR whose
+# reviewer reviewed the head and then stayed silent for AGENT_REVIEW_SILENT_SIGNOFF_S (default 900, 0 turns it
+# off), 1 to carry on.
+# It runs only on the loop's "reviewed the head but no sign-off yet" pass (cmd_check exit 5). Every gate is read again
+# from one fresh status: the same head, CI ready, merge ready, nothing unanswered, not on hold, a review on the head, no
+# findings or error reported by the head check, and no other configured reviewer still outstanding (the same test the
+# early complete uses). Anything else carries on, and a pass that does not qualify restarts the clock
+# (cmd_loop_silent_pass_start), so a push, a failure or new feedback never completes on stale data. The loop says
+# what it is waiting for and for how long, and the operator is emailed (no gh approve; merge stays an operator step).
+cmd_loop_complete_on_silent_reviewer() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local -r head="$3"
+  local -r snapshot="$4"
+  local limit now status waited work_checklist checklist_ok final_status email_exit
+
+  # shellcheck disable=SC2154  # agent_review_default_silent_signoff_s comes from the sourced lib
+  limit="$(cmd_loop_setting_seconds AGENT_REVIEW_SILENT_SIGNOFF_S "${agent_review_default_silent_signoff_s}")"
+  if (( limit == 0 )); then
+    return 1
+  fi
+  status="$(cmd_status "${repo}" "${pr}")" || return 1
+  if ! cmd_loop_silent_status_ready "${status}" "${head}"; then
+    return 1
+  fi
+  # Another configured reviewer that was asked and has not delivered is a real wait, not silence.
+  # Refresh the wait state for this pass first, as the early complete does, so it is not read stale.
+  cmd_loop_track_outstanding_agent_reviews "${repo}" "${pr}" "${head}" "${snapshot}"
+  cmd_loop_refresh_waiting_agents "${repo}" "${pr}" "${head}" "${snapshot}"
+  if ! cmd_loop_nothing_outstanding "${repo}" "${pr}" "${status}" "${snapshot}" "${head}" 1; then
+    return 1
+  fi
+  agent_review_loop_silent_alive=1
+  printf -v now '%(%s)T' -1
+  if [[ "${agent_review_loop_silent_head}" != "${head}" ]] || (( agent_review_loop_silent_since_epoch == 0 )); then
+    agent_review_loop_silent_head="${head}"
+    agent_review_loop_silent_since_epoch="${now}"
+  fi
+  waited=$(( now - agent_review_loop_silent_since_epoch ))
+  if (( waited < limit )); then
+    printf 'wait-for-agent-review loop: head %s is reviewed, CI green, nothing unanswered; waiting for the sign-off' \
+      "${head:0:7}" >&2
+    printf ', %ss of %ss (then accepted as signed off, AGENT_REVIEW_SILENT_SIGNOFF_S)\n' "${waited}" "${limit}" >&2
+    return 1
+  fi
+  # The same final checklist the idle complete reads: a review still requested or awaited is outstanding work.
+  checklist_ok=1
+  work_checklist="$(agent_review_email_work_complete_checklist "${repo}" "${pr}")" || checklist_ok=0
+  # The checklist builder keeps going after a failed read (errexit is off inside it), so its exit status proves
+  # little: require its positive lines (no pending feedback, no open thread, CI success). A missing or empty
+  # count is not silence: carry on and restart the clock.
+  if (( checklist_ok == 0 )) \
+    || ! grep -qE 'Pending feedback \(threads \+ PR comments \+ review bodies\): 0$' <<<"${work_checklist}" \
+    || ! grep -qE 'Open review threads needing action: 0$' <<<"${work_checklist}" \
+    || ! grep -qxF '  Required CI: success' <<<"${work_checklist}" \
+    || grep -qE 'Pending feedback \(threads \+ PR comments \+ review bodies\): [1-9]' <<<"${work_checklist}" \
+    || grep -qE 'Open review threads needing action: [1-9]' <<<"${work_checklist}" \
+    || grep -qF 'review requested (visible on PR)' <<<"${work_checklist}" \
+    || grep -qF 'awaiting review completion' <<<"${work_checklist}" \
+    || grep -qF 'Bugbot check workflow: running' <<<"${work_checklist}" \
+    || grep -qF 'CodeRabbit workflow: running' <<<"${work_checklist}"; then
+    # Not a qualifying pass after all: the next pass must restart the wait, not reuse an expired clock.
+    agent_review_loop_silent_alive=0
+    printf 'wait-for-agent-review loop: head %s: the work checklist still shows outstanding work; not accepting\n' \
+      "${head:0:7}" >&2
+    return 1
+  fi
+  if ! pr_cc_ensure_pr_title "${repo}" "${pr}"; then
+    agent_review_die \
+      "complete blocked: PR #${pr} title is not a Conventional Commits header (see ERROR: PR_CC_TITLE_* above)"
+  fi
+  # Everything read so far can be stale by now (a push, new feedback, CI moving): read the status once more for the
+  # exact head that was timed, and let the email's own fresh checklist veto too, before anything is sent.
+  final_status="$(cmd_status "${repo}" "${pr}")" || final_status=''
+  if ! cmd_loop_silent_status_ready "${final_status}" "${head}"; then
+    agent_review_loop_silent_alive=0
+    printf 'wait-for-agent-review loop: head %s: the PR changed while the wait was ending; not accepting\n' \
+      "${head:0:7}" >&2
+    return 1
+  fi
+  email_exit=0
+  agent_review_email_silent_signoff_complete "${repo}" "${pr}" "${head}" "${waited}" || email_exit=$?
+  if (( email_exit == 2 )); then
+    agent_review_loop_silent_alive=0
+    printf 'wait-for-agent-review loop: head %s: the final checklist shows outstanding work; not accepting\n' \
+      "${head:0:7}" >&2
+    return 1
+  fi
+  if (( email_exit != 0 )); then
+    agent_review_die "could not email the operator about the silent reviewer on PR #${pr}; not completing silently"
+  fi
+  printf 'NOTE: AGENT_REVIEW_SILENT_SIGNOFF pr=#%s repo=%s head=%s waited_s=%s limit_s=%s reason=silent-signoff\n' \
+    "${pr}" "${repo}" "${head:0:7}" "${waited}" "${limit}" >&2
+  printf 'PR #%s review loop complete: reviewer silent for %ss (emailed operator, no self-approve)\n' \
+    "${pr}" "${waited}" >&2
+}
+
 # cmd_loop_restack_at_cap <repo> <pr> — restacks a capped head that is BEHIND its base. Returns 0 when it was
 # restacked (the caller starts a new pass), 4 when the restack failed for good (the loop stops) and 1 for a
 # transient failure (mergeability not settled yet; the caller retries with the loop's own backoff and cap).
@@ -3165,6 +3310,7 @@ cmd_loop() {
     "${pr}" "${pr_cap}" "${transient_max}" >&2
 
   while true; do
+    cmd_loop_silent_pass_start
     now="$(date +%s)"
     if (( now - pr_started >= pr_cap )); then
       # The PR cap does not end a held PR: nothing is reviewed until `release`, so there is nothing to give up on.
@@ -3502,6 +3648,10 @@ cmd_loop() {
             'Feedback items still need a reply or resolve (threads, issue comments, review bodies).'
           return 3
         fi
+        # A reviewer that reviewed the head and then stays silent is accepted as signed off after a bounded wait (#934).
+        if cmd_loop_complete_on_silent_reviewer "${repo}" "${pr}" "${head}" "${snapshot}"; then
+          return 0
+        fi
         # Still allow early-complete when nothing is outstanding (threads clear,
         # agents delivered, CodeRabbit idle).
         :
@@ -3518,6 +3668,10 @@ cmd_loop() {
     esac
 
     status="$(cmd_status "${repo}" "${pr}")"
+    # The silent-reviewer mark is only valid when the pass's last status read still passes its gates (#934).
+    if (( agent_review_loop_silent_alive == 1 )) && ! cmd_loop_silent_status_ready "${status}" "${head}"; then
+      agent_review_loop_silent_alive=0
+    fi
     status_pending="$(wait_ar_jq_status "$status" '.pending_threads // 0')"
     if (( status_pending > 0 )); then
       pending_exit=0

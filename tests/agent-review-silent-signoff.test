@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+# Tests for the review loop's silent-reviewer sign-off (#934): a head that a reviewer reviewed, with CI green, nothing
+# unanswered and the PR merge ready, is accepted as signed off once the reviewer has stayed silent for
+# AGENT_REVIEW_SILENT_SIGNOFF_S, and the loop says what it waits for until then.
+# shellcheck disable=SC2016  # the single-quoted bash -c programs are literals, not expansions
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime
+source "${script_dir}/lib/test-assert"
+test_init
+
+wait_script="${script_dir}/../scripts/wait-for-agent-review"
+email_lib="${script_dir}/../scripts/lib/agent-review-email"
+readonly wait_script email_lib
+
+work="$(mktemp -d)"
+readonly work
+trap 'rm -rf "${work}"' EXIT
+export HOME="${work}/home"
+mkdir -p "${HOME}"
+export AGENT_REVIEW_ENV_FILE=/dev/null
+unset AGENT_REVIEW_AGENT AGENT_REVIEW_QUOTA_FALLBACK_CHAIN AGENT_REVIEW_GITHUB_REPO AGENT_REVIEW_SILENT_SIGNOFF_S
+
+ready_status='{"head_sha":"h1","ci_ready":true,"merge_ready":true,"pending_threads":0,"head_reviewed":true,"on_hold":false}'
+
+# silent_case <waited seconds> <status json> [ENV=value…] — one pass of the check, printing rc, stdout, stderr and
+# whether the operator email was sent. waited < 0 means the clock has not started.
+silent_case() {
+  local -r waited="$1" status="$2"
+  shift 2
+  env "$@" WORK="${work}" WAITED="${waited}" STATUS="${status}" bash -c '
+    set -uo pipefail
+    source "$1"
+    now=$(printf "%(%s)T" -1)
+    if (( WAITED >= 0 )); then
+      agent_review_loop_silent_head="${CLOCK_HEAD:-h1}"
+      agent_review_loop_silent_since_epoch=$(( now - WAITED ))
+    fi
+    reads_file="${WORK}/status-reads"
+    : >"${reads_file}"
+    cmd_status() {
+      echo x >>"${reads_file}"
+      if (( $(wc -l <"${reads_file}") > 1 )) && [[ -n "${FINAL_STATUS+x}" ]]; then
+        printf "%s" "$FINAL_STATUS"
+      else
+        printf "%s" "$STATUS"
+      fi
+    }
+    cmd_loop_track_outstanding_agent_reviews() { echo "tracked"; }
+    cmd_loop_refresh_waiting_agents() { echo "refreshed"; }
+    cmd_loop_nothing_outstanding() { [[ "${6:-0}" == 1 && "${NOTHING_OUT:-1}" == 1 ]]; }
+    agent_review_email_work_complete_checklist() {
+      printf "  Pending feedback (threads + PR comments + review bodies): %s\n" "${PENDING_COUNT-0}"
+      printf "  Open review threads needing action: %s\n" "${OPEN_COUNT-0}"
+      [[ -z "${CHECKLIST:-}" ]] || printf "  %s\n" "${CHECKLIST}"
+      printf "  Required CI: %s\n" "${CHECKLIST_CI-success}"
+      return "${CHECKLIST_RC:-0}"
+    }
+    pr_cc_ensure_pr_title() { return 0; }
+    agent_review_email_silent_signoff_complete() { echo "email head=$3 waited_ok=$(( $4 >= 0 ))"; return "${EMAIL_RC:-0}"; }
+    rc=0
+    cmd_loop_complete_on_silent_reviewer o/r 5 h1 snap || rc=$?
+    echo "rc=${rc} alive=${agent_review_loop_silent_alive}"' _ "${wait_script}" 2>&1
+}
+
+printf '\n=== a reviewed, green, merge-ready head is accepted after the wait ===\n'
+out="$(silent_case 1000 "${ready_status}")"
+assert_contains 'a head silent past the limit completes with exit 0' "$out" 'rc=0'
+assert_contains 'one machine-parseable NOTE names the reason' "$out" 'NOTE: AGENT_REVIEW_SILENT_SIGNOFF pr=#5 repo=o/r head=h1'
+assert_contains 'the NOTE ends with the reason silent-signoff' "$out" 'reason=silent-signoff'
+assert_contains 'the operator is emailed with the head' "$out" 'email head=h1'
+assert_contains 'the loop says it is complete and not approved' "$out" 'emailed operator, no self-approve'
+
+printf '\n=== before the limit the loop waits and says for how long ===\n'
+out="$(silent_case 100 "${ready_status}")"
+assert_contains 'a head silent for less than the limit carries on' "$out" 'rc=1'
+assert_contains 'the line says what the loop waits for' "$out" 'waiting for the sign-off'
+[[ "$out" =~ \ (100|101|102)s\ of\ 900s ]] && ok=1 || ok=0
+assert_contains 'the line gives the elapsed time and the limit' "ok=${ok}" 'ok=1'
+assert_not_contains 'no NOTE is printed' "$out" 'AGENT_REVIEW_SILENT_SIGNOFF pr='
+assert_not_contains 'no email is sent' "$out" 'email head='
+out="$(silent_case -1 "${ready_status}")"
+assert_contains 'the first pass starts the clock and carries on' "$out" 'rc=1'
+[[ "$out" =~ \ [01]s\ of\ 900s ]] && ok=1 || ok=0
+assert_contains 'with 0 seconds elapsed' "ok=${ok}" 'ok=1'
+
+printf '\n=== any gate that fails carries on without marking the pass ===\n'
+for case in \
+  'CI not ready|{"head_sha":"h1","ci_ready":false,"merge_ready":true,"pending_threads":0,"head_reviewed":true}' \
+  'not merge ready|{"head_sha":"h1","ci_ready":true,"merge_ready":false,"pending_threads":0,"head_reviewed":true}' \
+  'feedback pending|{"head_sha":"h1","ci_ready":true,"merge_ready":true,"pending_threads":2,"head_reviewed":true}' \
+  'head not reviewed|{"head_sha":"h1","ci_ready":true,"merge_ready":true,"pending_threads":0,"head_reviewed":false}' \
+  'head moved|{"head_sha":"h2","ci_ready":true,"merge_ready":true,"pending_threads":0,"head_reviewed":true}' \
+  'on hold|{"head_sha":"h1","ci_ready":true,"merge_ready":true,"pending_threads":0,"head_reviewed":true,"on_hold":true}' \
+  'hold unreadable|{"head_sha":"h1","ci_ready":true,"merge_ready":true,"pending_threads":0,"head_reviewed":true,"hold_unknown":true}' \
+  'head check reported findings|{"head_sha":"h1","ci_ready":true,"merge_ready":true,"pending_threads":0,"head_reviewed":true,"head_check_findings":true}' \
+  'head check failed to run|{"head_sha":"h1","ci_ready":true,"merge_ready":true,"pending_threads":0,"head_reviewed":true,"head_check_error":true}'; do
+  out="$(silent_case 1000 "${case#*|}")"
+  assert_contains "${case%%|*}: the loop carries on" "$out" 'rc=1'
+  assert_contains "${case%%|*}: the pass is not marked as qualifying" "$out" 'alive=0'
+  assert_not_contains "${case%%|*}: nothing is completed or emailed" "$out" 'email head='
+done
+
+printf '\n=== another reviewer that is still outstanding is a wait, not silence ===\n'
+out="$(silent_case 1000 "${ready_status}" NOTHING_OUT=0)"
+assert_contains 'an agent review still outstanding carries on' "$out" 'rc=1'
+assert_contains 'and the pass is not marked as qualifying' "$out" 'alive=0'
+assert_not_contains 'and nothing is emailed' "$out" 'email head='
+out="$(silent_case 1000 "${ready_status}" CHECKLIST='review requested (visible on PR)')"
+assert_contains 'a review the work checklist still shows as requested carries on' "$out" 'rc=1'
+assert_contains 'and the loop says why it did not accept' "$out" 'work checklist still shows outstanding work'
+assert_not_contains 'and nothing is emailed for it' "$out" 'email head='
+out="$(silent_case 1000 "${ready_status}" CHECKLIST='awaiting review completion')"
+assert_contains 'a review the checklist shows as awaited carries on' "$out" 'rc=1'
+assert_not_contains 'and nothing is emailed for that either' "$out" 'email head='
+for c in 'Pending feedback (threads + PR comments + review bodies): 1' 'Open review threads needing action: 2' \
+  'Bugbot check workflow: running' 'CodeRabbit workflow: running'; do
+  out="$(silent_case 1000 "${ready_status}" CHECKLIST="${c}")"
+  assert_contains "a checklist line '${c}' carries on" "$out" 'rc=1'
+  assert_contains "and clears the qualifying mark for '${c}'" "$out" 'alive=0'
+  assert_not_contains "and nothing is emailed for '${c}'" "$out" 'email head='
+done
+
+printf '\n=== the final checklist must read CI as success and be readable ===\n'
+for c in 'CHECKLIST_CI=pending' 'CHECKLIST_CI=failure' 'CHECKLIST_CI=unknown' 'CHECKLIST_RC=1'; do
+  out="$(silent_case 1000 "${ready_status}" "${c}")"
+  assert_contains "with ${c} the loop carries on" "$out" 'rc=1'
+  assert_contains "and clears the qualifying mark for ${c}" "$out" 'alive=0'
+  assert_not_contains "and nothing is emailed for ${c}" "$out" 'email head='
+done
+
+for c in 'PENDING_COUNT=' 'OPEN_COUNT=' 'PENDING_COUNT=x' 'CHECKLIST_CI='; do
+  out="$(silent_case 1000 "${ready_status}" "${c}")"
+  assert_contains "a checklist with an empty or malformed value (${c}) carries on" "$out" 'rc=1'
+  assert_contains "and clears the qualifying mark for ${c}" "$out" 'alive=0'
+  assert_not_contains "and nothing is emailed for ${c}" "$out" 'email head='
+done
+
+printf '\n=== the clock survives only consecutive qualifying passes ===\n'
+pass_start_case() {
+  bash -c '
+    set -uo pipefail
+    source "$1"
+    agent_review_loop_silent_since_epoch=500
+    agent_review_loop_silent_alive="$2"
+    cmd_loop_silent_pass_start
+    echo "since=${agent_review_loop_silent_since_epoch} alive=${agent_review_loop_silent_alive}"' _ "${wait_script}" "$1" 2>&1
+}
+out="$(pass_start_case 1)"
+assert_contains 'after a qualifying pass the clock is kept' "$out" 'since=500'
+assert_contains 'and the mark is cleared for the next pass to set again' "$out" 'alive=0'
+out="$(pass_start_case 0)"
+assert_contains 'after a pass that did not qualify (CI pending, a hold, feedback) the clock restarts' "$out" 'since=0'
+out="$(bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_loop_silent_since_epoch=500
+  agent_review_loop_silent_alive=0
+  cmd_loop_silent_pass_start
+  cmd_loop_silent_pass_start
+  echo "since=${agent_review_loop_silent_since_epoch}"' _ "${wait_script}" 2>&1)"
+assert_contains 'two passes in a row with no qualifying pass between keep it restarted' "$out" 'since=0'
+assert_contains 'cmd_loop starts every pass by calling the pass-start hook' \
+  "$(awk '/^ {2}while true; do$/ {getline n; if (n ~ /cmd_loop_silent_pass_start/) print n}' "${wait_script}")" \
+  'cmd_loop_silent_pass_start'
+
+printf '\n=== a clock that belongs to another head starts again ===\n'
+out="$(silent_case 1000 "${ready_status}" CLOCK_HEAD=old)"
+assert_contains 'a clock kept for an older head does not complete the new one' "$out" 'rc=1'
+[[ "$out" =~ \ [01]s\ of\ 900s ]] && ok=1 || ok=0
+assert_contains 'and the wait starts from zero' "ok=${ok}" 'ok=1'
+
+printf '\n=== the limit can be changed or turned off ===\n'
+out="$(silent_case 100 "${ready_status}" AGENT_REVIEW_SILENT_SIGNOFF_S=60)"
+assert_contains 'a lower limit completes sooner' "$out" 'rc=0'
+out="$(silent_case 100000 "${ready_status}" AGENT_REVIEW_SILENT_SIGNOFF_S=0)"
+assert_contains 'a limit of 0 turns it off' "$out" 'rc=1'
+assert_not_contains 'and sends nothing' "$out" 'email head='
+out="$(silent_case 1000 "${ready_status}" AGENT_REVIEW_SILENT_SIGNOFF_S=abc)"
+assert_contains 'a value that is not a number falls back to the default' "$out" 'rc=0'
+
+printf '\n=== a failed email does not complete silently ===\n'
+out="$(silent_case 1000 "${ready_status}" EMAIL_RC=1 || true)"
+assert_contains 'a failed delivery is an error, not a quiet success' "$out" 'could not email the operator'
+assert_not_contains 'and the loop does not report completion' "$out" 'review loop complete'
+assert_not_contains 'and no sign-off NOTE is logged for a stop that failed' "$out" 'AGENT_REVIEW_SILENT_SIGNOFF pr='
+
+printf '\n=== the real outstanding check ignores a missing sign-off only for the silent completion ===\n'
+real_out() {
+  bash -c '
+    set -uo pipefail
+    source "$1"
+    cmd_loop_ready_for_idle_wait() { return 0; }
+    agent_review_reviewers_is_disabled() { return 1; }
+    agent_review_reviewers_is_enabled() { return 1; }
+    agent_review_agent_signed_off_on_head() { return 1; }
+    rc=0
+    cmd_loop_nothing_outstanding o/r 5 "{}" snap h1 ${2:-} || rc=$?
+    echo "rc=${rc}"' _ "${wait_script}" "$1" 2>&1
+}
+assert_contains 'a reviewed head with no sign-off is outstanding by default' "$(real_out '')" 'rc=1'
+assert_contains 'the silent completion accepts a head with no sign-off' "$(real_out 1)" 'rc=0'
+silent_body="$(awk '/^cmd_loop_complete_on_silent_reviewer\(\)/,/^}/' "${wait_script}")"
+track_line="$(grep -n '^  cmd_loop_track_outstanding_agent_reviews ' <<<"${silent_body}" | cut -d: -f1)"
+refresh_line="$(grep -n '^  cmd_loop_refresh_waiting_agents ' <<<"${silent_body}" | cut -d: -f1)"
+outstanding_line="$(grep -n 'cmd_loop_nothing_outstanding ' <<<"${silent_body}" | head -1 | cut -d: -f1)"
+assert_contains 'the silent check tracks outstanding reviews, then refreshes the wait state, then tests outstanding' \
+  "$([[ -n "${track_line}" && -n "${refresh_line}" && -n "${outstanding_line}" \
+    && "${track_line}" -lt "${refresh_line}" && "${refresh_line}" -lt "${outstanding_line}" ]] && echo ordered)" 'ordered'
+
+printf '\n=== the idle complete keeps its own checklist gate untouched ===\n'
+idle_body="$(awk '/^cmd_complete_idle\(\)/,/^}/' "${wait_script}")"
+assert_not_contains 'the idle complete does not touch the silent-reviewer mark' "${idle_body}" 'agent_review_loop_silent_alive'
+
+printf '\n=== the loop calls it on the reviewed-but-no-sign-off pass and documents it ===\n'
+assert_contains 'cmd_loop calls the silent sign-off check in the exit 5 branch' \
+  "$(awk '/^ {6}5\)$/,/^ {8};;$/' "${wait_script}")" 'cmd_loop_complete_on_silent_reviewer'
+assert_contains 'the library declares the 900 second default' \
+  "$(cat "${script_dir}/../scripts/lib/agent-review")" 'agent_review_default_silent_signoff_s=900'
+assert_contains 'AGENTS.md documents the setting' "$(cat "${script_dir}/../AGENTS.md")" 'AGENT_REVIEW_SILENT_SIGNOFF_S'
+assert_contains 'the ship-and-review skill documents the setting' \
+  "$(cat "${script_dir}/../.agents/skills/ship-and-review/SKILL.md")" 'AGENT_REVIEW_SILENT_SIGNOFF_S'
+
+printf '\n=== the email names the reason and states that nothing was approved ===\n'
+clear_checklist=$'  Pending feedback (threads + PR comments + review bodies): 0\n'
+clear_checklist+=$'  Open review threads needing action: 0\n  Required CI: success'
+email_out="$(CLEAR_CHECKLIST="${clear_checklist}" AGENT_REVIEW_REPORT_TO=ops@example.test bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_require_cmd() { :; }
+  agent_review_email_read_pr_meta() { agent_review_email_pr_title="T"; agent_review_email_pr_url="U"; }
+  agent_review_email_reviewers_list() { printf "copilot"; }
+  agent_review_email_merge_state_status() { printf "CLEAN"; }
+  agent_review_email_work_complete_checklist() { printf "%s\n" "${CLEAR_CHECKLIST}"; }
+  agent_review_email_send_plain() { printf "SUBJECT=%s\n%s\n" "$1" "$2"; }
+  agent_review_email_silent_signoff_complete o/r 5 abcdef1234 901
+  ' _ "${email_lib}" 2>&1 || true)"
+assert_contains 'the subject says the reviewer was silent and for how long' "$email_out" 'reviewer silent for 901s'
+assert_contains 'the body names the stop reason' "$email_out" 'silent-signoff'
+assert_contains 'the body says the PR is not approved' "$email_out" 'the PR is not approved'
+assert_contains 'the body names the setting' "$email_out" 'AGENT_REVIEW_SILENT_SIGNOFF_S'
+
+printf '\n=== the email refuses to send when its own fresh checklist shows outstanding work ===\n'
+email_case() {
+  local -r checklist="$1" rc_wanted="${2:-0}"
+  CHECKLIST_TEXT="${checklist}" CHECKLIST_RC="${rc_wanted}" AGENT_REVIEW_REPORT_TO=ops@example.test bash -c '
+    set -uo pipefail
+    source "$1"
+    agent_review_require_cmd() { :; }
+    agent_review_email_read_pr_meta() { agent_review_email_pr_title="T"; agent_review_email_pr_url="U"; }
+    agent_review_email_reviewers_list() { printf "copilot"; }
+    agent_review_email_merge_state_status() { printf "CLEAN"; }
+    agent_review_email_work_complete_checklist() { printf "%s\n" "${CHECKLIST_TEXT}"; return "${CHECKLIST_RC}"; }
+    agent_review_email_send_plain() { echo "SENT"; }
+    rc=0
+    agent_review_email_silent_signoff_complete o/r 5 abcdef1234 901 >/dev/null 2>&1 || rc=$?
+    echo "rc=${rc} $(agent_review_email_send_plain 2>/dev/null | head -0)"' _ "${email_lib}" 2>&1
+}
+pend0=$'  Pending feedback (threads + PR comments + review bodies): 0\n  Open review threads needing action: 0'
+ok_text="${pend0}"$'\n  Required CI: success'
+assert_contains 'a clear checklist still lets the email go out' "$(email_case "${ok_text}")" 'rc=0'
+new_feedback=$'  Pending feedback (threads + PR comments + review bodies): 1\n'
+new_feedback+=$'  Open review threads needing action: 0\n  Required CI: success'
+assert_contains 'new pending feedback returns 2, the not-ready result' "$(email_case "${new_feedback}")" 'rc=2'
+missing_count=$'  Open review threads needing action: 0\n  Required CI: success'
+assert_contains 'a missing count returns 2' "$(email_case "${missing_count}")" 'rc=2'
+assert_contains 'CI that is not success returns 2' "$(email_case "${pend0}"$'\n  Required CI: pending')" 'rc=2'
+assert_contains 'a Bugbot check still running returns 2' \
+  "$(email_case "${ok_text}"$'\n  Bugbot check workflow: running')" 'rc=2'
+assert_contains 'a checklist read that fails is an error (1), not a completion' "$(email_case "${ok_text}" 1)" 'rc=1'
+assert_contains 'the email lib guards the snapshot read in the checklist builder' \
+  "$(awk '/^agent_review_email_work_complete_checklist\(\)/,/^}/' "${email_lib}")" \
+  'agent_review_graphql_pr_snapshot "${owner}" "${name}" "${pr}")" || return 1'
+
+printf '\n=== the loop resumes waiting when the final recheck or the email vetoes ===\n'
+out="$(silent_case 1000 "${ready_status}" EMAIL_RC=2)"
+assert_contains 'an email that reports outstanding work carries on' "$out" 'rc=1'
+assert_contains 'and clears the qualifying mark' "$out" 'alive=0'
+assert_contains 'and says why' "$out" 'the final checklist shows outstanding work'
+assert_not_contains 'and does not report completion' "$out" 'review loop complete'
+assert_not_contains 'and logs no sign-off NOTE' "$out" 'AGENT_REVIEW_SILENT_SIGNOFF pr='
+for st in '{"head_sha":"h2","ci_ready":true,"merge_ready":true,"pending_threads":0,"head_reviewed":true}' \
+  '{"head_sha":"h1","ci_ready":false,"merge_ready":true,"pending_threads":0,"head_reviewed":true}' \
+  '{"head_sha":"h1","ci_ready":true,"merge_ready":true,"pending_threads":1,"head_reviewed":true}' ''; do
+  out="$(silent_case 1000 "${ready_status}" FINAL_STATUS="${st}")"
+  assert_contains "a final status that fails a gate (${st:0:32}) carries on" "$out" 'rc=1'
+  assert_contains 'and clears the qualifying mark' "$out" 'alive=0'
+  assert_contains 'and says the PR changed' "$out" 'the PR changed while the wait was ending'
+  assert_not_contains 'and sends nothing' "$out" 'email head='
+done
+
+printf '\n=== the loop clears the mark when its later status read fails a gate ===\n'
+later_body="$(awk '/The silent-reviewer mark is only valid/,/status_pending=/' "${wait_script}")"
+assert_contains 'the loop checks the mark against the later status read' "${later_body}" \
+  'cmd_loop_silent_status_ready "${status}" "${head}"'
+assert_contains 'and clears it when a gate fails' "${later_body}" 'agent_review_loop_silent_alive=0'
+ready_fn() {
+  bash -c '
+    set -uo pipefail
+    source "$1"
+    cmd_loop_silent_status_ready "$2" h1 && echo ready || echo not-ready' _ "${wait_script}" "$1" 2>&1
+}
+assert_contains 'a status that passes every gate is ready' "$(ready_fn "${ready_status}")" 'ready'
+ci_down='{"head_sha":"h1","ci_ready":false,"merge_ready":true,"pending_threads":0,"head_reviewed":true}'
+assert_contains 'a status with CI not ready is not ready' "$(ready_fn "${ci_down}")" 'not-ready'
+other_head='{"head_sha":"h9","ci_ready":true,"merge_ready":true,"pending_threads":0,"head_reviewed":true}'
+assert_contains 'a status for another head is not ready' "$(ready_fn "${other_head}")" 'not-ready'
+
+test_summary
