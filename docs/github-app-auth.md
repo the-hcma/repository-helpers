@@ -71,10 +71,15 @@ GITHUB_APP_PRIVATE_KEY_FILE=/var/lib/repository-helpers/app-key.pem
 Key Vault secret shape: the PEM text as is, or the base64 of the PEM file (both are accepted; a single-line base64 value is the easiest to set from a pipeline).
 
 ```bash
-az keyvault secret set --vault-name <vault> --name <secret-name> --file app-key.pem
-# or the base64 form, from a file (never pass key material as a command-line value: it shows in the process list):
-base64 < app-key.pem | tr -d '\n' > app-key.b64 && az keyvault secret set --vault-name <vault> --name <secret-name> --file app-key.b64
+az keyvault secret set --vault-name <vault> --name <secret-name> --file app-key.pem --output none
+# or the base64 form, from a mode-600 file that is removed afterwards (never pass key material as a command-line
+# value: it shows in the process list):
+( umask 077 && base64 < app-key.pem | tr -d '\n' > app-key.b64 ) \
+  && az keyvault secret set --vault-name <vault> --name <secret-name> --file app-key.b64 --output none
+rm -f app-key.b64
 ```
+
+`--output none` matters: by default `az keyvault secret set` prints the stored `value` (the key) as JSON, which would land in a terminal scrollback or a pipeline log.
 
 Grant the container's managed identity read access to that one secret (the `Key Vault Secrets User` role, or a `get` access policy on secrets), then give the container this environment (no key material):
 
@@ -128,7 +133,15 @@ The units are pinned to one host with `ConditionHost=` lines that `setup-service
 1. **Tron prerequisites.** Install the toolchain the jobs call (`gh`, `jq`, `openssl`, `curl`, GNU coreutils, `rg`, `uv`, `pnpm`, `cargo` as listed in AGENTS.md) and clone the scan root (`DEP_UPDATER_BATCH_SCAN_ROOT`, default the parent of this checkout) on tron's local disk.
 2. **Key.** Put the PEM on tron's local disk (above) and set the variables in `~/.config/dep-updater.env`.
 3. **Host-local state to copy** (it is not in git and not under the NFS home): `~/scratch/repository-helpers/`, in particular `secret-audit-intake.json` (the intake ledger) and, if you want the history, the batch logs and `dep-updater-batch-timings.jsonl`. Copy it before the first tron run, or the intake ledger check starts from an empty ledger.
-4. **Re-pin the host.** On tron, keep the old values as a backup, set the new host and let tron capture its own identity:
+4. **Stop the old host first.** Editing the shared unit files does not reload meerkat's running user manager, and `setup-service` runs `daemon-reload` only on the host it is run from, so meerkat would keep its old guards and active timers and both hosts could run the jobs. On meerkat, stop the timers, wait for any running job to finish, and keep them enabled (use `stop`, not `disable`, so the shared wants links survive):
+
+   ```bash
+   systemctl --user stop dep-updater.timer github-repo-lint.timer secret-audit.timer
+   systemctl --user is-active dep-updater.service github-repo-lint.service secret-audit.service   # all "inactive" before you go on
+   ```
+
+   After tron has regenerated the units (step 6), run `systemctl --user daemon-reload` on meerkat too, so its manager reads the new `ConditionHost=` guards and its timers stay quiet.
+5. **Re-pin the host.** On tron, keep the old values as a backup, set the new host and let tron capture its own identity:
 
    ```bash
    cd ~/.config
@@ -137,8 +150,8 @@ The units are pinned to one host with `ConditionHost=` lines that `setup-service
    rm user-services-host-fqdn user-services-machine-id
    ```
 
-5. **Install on tron** from this repository: `./scripts/setup-service`, `./scripts/setup-github-repo-lint` and `./scripts/setup-secret-audit`. Each captures tron's FQDN and `/etc/machine-id`, injects the `ConditionHost=` lines and arms the timers on tron only.
-6. **Check that only tron fires.** On tron, `systemctl --user list-timers` lists the three timers with a next run. On meerkat the injected `ConditionHost=` lines name tron, so the units cannot start there even though the files are shared: check that no meerkat-side run appears in `journalctl --user` after the cutover. Never disable timers from the standby (that removes the shared links).
+6. **Install on tron** from this repository: `./scripts/setup-service`, `./scripts/setup-github-repo-lint` and `./scripts/setup-secret-audit`. Each captures tron's FQDN and `/etc/machine-id`, injects the `ConditionHost=` lines and arms the timers on tron only.
+7. **Check that only tron fires.** On tron, `systemctl --user list-timers` lists the three timers with a next run. On meerkat the injected `ConditionHost=` lines name tron, so the units cannot start there even though the files are shared: check that no meerkat-side run appears in `journalctl --user` after the cutover. Never disable timers from the standby (that removes the shared links).
 
 ## Validation
 
