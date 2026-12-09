@@ -163,7 +163,7 @@ Reuses `~/.config/dep-updater.env` for SMTP; optional overlay `~/.config/secret-
 
 ## GitHub App identity (#958)
 
-The timer can scan as an org GitHub App installation instead of the operator's `gh` login: set `GITHUB_APP_SECRET_SOURCE` (and the identifiers) in `~/.config/dep-updater.env` or `~/.config/secret-audit.env`, and `secret-audit-batch-run` mints an installation token, exports it as `GH_TOKEN` and fails closed if that does not work. A read-only token is enough (`GITHUB_APP_PERMISSIONS_SECRET_AUDIT={"contents":"read","metadata":"read"}`), and the intake ledger stays host-local under `~/scratch/repository-helpers`, so copy it when the service host changes. See [github-app-auth.md](./github-app-auth.md).
+The timer can scan as an org GitHub App installation instead of the operator's `gh` login: set `GITHUB_APP_SECRET_SOURCE` (and the identifiers) in `~/.config/dep-updater.env` or `~/.config/secret-audit.env`, and `secret-audit-batch-run` mints an installation token, exports it as `GH_TOKEN` and fails closed if that does not work. Two things are not proven yet: the sweep is one `trufflehog github --org` process with a two hour limit, which a one-hour installation token cannot outlive, and TruffleHog's token mode may call `GET /user`, which an installation token cannot. Until a full sweep has run under the App, keep this job on the operator login with `GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT=` (empty) and let the other jobs use the App. A read-only token is enough (`GITHUB_APP_PERMISSIONS_SECRET_AUDIT='{"contents":"read","metadata":"read"}'`), and the intake ledger stays host-local under `~/scratch/repository-helpers`, so copy it when the service host changes. See [github-app-auth.md](./github-app-auth.md).
 
 ## AGPL note
 

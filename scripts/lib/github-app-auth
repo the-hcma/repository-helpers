@@ -26,6 +26,8 @@
 #                                                 optional JSON object, e.g. {"contents":"read"}, narrows the
 #                                                 token below the installation's permissions (per job first)
 #   GITHUB_APP_TOKEN_MIN_TTL_S                    github_app_auth_refresh re-mints below this (default 1200)
+#   GITHUB_APP_SECRET_SOURCE_<JOB>                optional per-job override of the source (empty = this job keeps
+#                                                 the operator login), <JOB> as above, e.g. ..._SECRET_AUDIT=
 #   GITHUB_APP_AUTH_RETRY_SLEEP_S                 base back-off between Key Vault attempts (default 2)
 #
 # Behaviour:
@@ -36,6 +38,9 @@
 #     operator's keyring login.
 #   - Nothing secret is printed: the PEM, the JWT, the Key Vault bearer token and the installation token
 #     only ever travel through variables, pipes, `curl --config -` and the child's environment, never argv.
+#   - Git over the network uses the same token: github.com SSH remotes are rewritten to HTTPS and the credential
+#     helper is `gh auth git-credential`, so a push cannot go out under the operator's SSH key or keychain login.
+#     The shared GitHub API pacing state is kept per installation, not per host.
 #   - GITHUB_APP_TOKEN_BROKER (a token broker such as Conveyor) is reserved: it fails closed until a broker
 #     endpoint exists, rather than being ignored.
 #
@@ -58,6 +63,11 @@ if ! declare -F github_api_exec_with_rate_limit_retry >/dev/null 2>&1; then
 fi
 
 readonly github_app_auth_azure_api_version='7.4'
+# Key Vault data-plane hosts of the public, China, US Government and Germany clouds. The managed-identity
+# bearer token is only ever sent to one of these (a look-alike host would otherwise receive it).
+readonly github_app_auth_azure_vault_suffixes='vault\.azure\.net|vault\.azure\.cn|vault\.usgovcloudapi\.net'
+readonly github_app_auth_azure_vault_host_re=\
+"^https://[A-Za-z0-9-]+\\.(${github_app_auth_azure_vault_suffixes}|vault\\.microsoftazure\\.de)/?\$"
 readonly github_app_auth_failed_placeholder='github-app-auth-failed-no-token'
 readonly github_app_auth_http_connect_timeout_s=5
 readonly github_app_auth_http_max_attempts=3
@@ -71,15 +81,25 @@ readonly github_app_auth_min_ttl_default_s=1200
 # as GH_TOKEN. Returns 0 when the source is unset (disabled) or the token is in place, 1 otherwise.
 github_app_auth_activate() {
   local -r job="${1:?github_app_auth_activate: job required}"
-  local source_kind app_id installation_id perms pem jwt token expires_at expires_epoch
+  local source_kind override_var app_id installation_id perms pem jwt token expires_at expires_epoch
   local was_active=0
 
   source_kind="${GITHUB_APP_SECRET_SOURCE:-}"
+  # GITHUB_APP_SECRET_SOURCE_<JOB> (even when empty) overrides the shared value for one job, so a job that
+  # cannot run under an installation token yet can stay on the operator login while the others move.
+  override_var="GITHUB_APP_SECRET_SOURCE_${job^^}"
+  override_var="${override_var//-/_}"
+  if [[ -n "${!override_var+x}" ]]; then
+    source_kind="${!override_var}"
+  fi
   if [[ -z "$source_kind" ]]; then
-    printf 'NOTE: GITHUB_APP_AUTH_DISABLED job=%s reason=GITHUB_APP_SECRET_SOURCE unset (ambient gh credentials)\n' \
+    printf 'NOTE: GITHUB_APP_AUTH_DISABLED job=%s reason=no GitHub App secret source set (ambient gh credentials)\n' \
       "$job" >&2
     return 0
   fi
+  # Begin the runner session here, not inside one of the $(...) subshells below, so the captured output
+  # of every call lives in one session the caller cleans up.
+  runner_session_ensure
   if [[ "${GITHUB_APP_AUTH_ACTIVE:-0}" == '1' ]]; then
     was_active=1
   else
@@ -93,15 +113,24 @@ github_app_auth_activate() {
     return 1
   fi
 
+  if (( ! was_active )); then
+    _github_app_auth_scope_environment "$installation_id"
+  fi
+
   if ! perms="$(_github_app_auth_permissions_for "$job")"; then
-    _github_app_auth_fail "$job" "$source_kind" "GITHUB_APP_PERMISSIONS for ${job} is not a JSON object of read|write|admin values"
+    _github_app_auth_fail "$job" "$source_kind" \
+      "GITHUB_APP_PERMISSIONS for ${job} is not a JSON object of read|write|admin values"
     _github_app_auth_poison "$was_active"
     return 1
   fi
 
   case "$source_kind" in
-    local) pem="$(_github_app_auth_pem_local "$job")" || { _github_app_auth_poison "$was_active"; return 1; } ;;
-    azure-keyvault) pem="$(_github_app_auth_pem_azure "$job")" || { _github_app_auth_poison "$was_active"; return 1; } ;;
+    local)
+      pem="$(_github_app_auth_pem_local "$job")" || { _github_app_auth_poison "$was_active"; return 1; }
+      ;;
+    azure-keyvault)
+      pem="$(_github_app_auth_pem_azure "$job")" || { _github_app_auth_poison "$was_active"; return 1; }
+      ;;
   esac
 
   if ! pem="$(_github_app_auth_normalize_pem "$pem")"; then
@@ -161,14 +190,15 @@ github_app_auth_refresh() {
     return 0
   fi
   min_ttl="${GITHUB_APP_TOKEN_MIN_TTL_S:-$github_app_auth_min_ttl_default_s}"
-  if [[ ! "$min_ttl" =~ ^[0-9]+$ ]]; then
+  if [[ ! "$min_ttl" =~ ^[0-9]{1,9}$ ]]; then
     _github_app_auth_fail "${GITHUB_APP_AUTH_JOB:-unknown}" "${GITHUB_APP_SECRET_SOURCE:-unknown}" \
       'GITHUB_APP_TOKEN_MIN_TTL_S must be a non-negative integer'
     return 1
   fi
   now="$(date +%s)"
   expires="${GITHUB_APP_TOKEN_EXPIRES_AT:-0}"
-  if (( expires - now > min_ttl )); then
+  # 10#: a validated value such as 0900 is decimal seconds, not (invalid) octal.
+  if (( expires - now > 10#$min_ttl )); then
     return 0
   fi
   github_app_auth_activate "${GITHUB_APP_AUTH_JOB:-unknown}"
@@ -177,14 +207,15 @@ github_app_auth_refresh() {
 # _github_app_auth_azure_token <job> -> stdout: managed-identity access token for Key Vault
 _github_app_auth_azure_token() {
   local -r job="$1"
-  local resource resource_enc client_id url header_line
+  local resource resource_enc client_id url header_line access_token
 
   resource="${AZURE_KEYVAULT_RESOURCE:-https://vault.azure.net}"
   if [[ ! "$resource" =~ ^https://[A-Za-z0-9.-]+/?$ ]]; then
     _github_app_auth_fail "$job" azure-keyvault 'AZURE_KEYVAULT_RESOURCE is not an https host URL'
     return 1
   fi
-  resource_enc="$(jq -rn --arg v "$resource" '$v | @uri')"
+  # shellcheck disable=SC2016  # '$v | @uri' is a jq program: $v is a jq variable, not shell
+  resource_enc="$(runner_exec_stdout 'github-app-auth jq uri' -- jq -rn --arg v "$resource" '$v | @uri')"
   client_id="${AZURE_CLIENT_ID:-}"
   if [[ -n "$client_id" && ! "$client_id" =~ ^[A-Za-z0-9-]+$ ]]; then
     _github_app_auth_fail "$job" azure-keyvault 'AZURE_CLIENT_ID has unexpected characters'
@@ -218,12 +249,14 @@ _github_app_auth_azure_token() {
       "managed identity token request failed (HTTP ${github_app_auth_http_code:-none}); is a managed identity assigned?"
     return 1
   fi
-  if ! jq -er '.access_token' <<<"$github_app_auth_http_body" 2>/dev/null; then
+  if ! access_token="$(_github_app_auth_runner_exec_secret 'gha jq access_token' jq -er '.access_token' \
+    <(printf '%s' "$github_app_auth_http_body"))"; then
     github_app_auth_http_body=''
     _github_app_auth_fail "$job" azure-keyvault 'managed identity response carried no access_token'
     return 1
   fi
   github_app_auth_http_body=''
+  printf '%s' "$access_token"
 }
 
 # _github_app_auth_b64url -> stdin to stdout, base64url without padding
@@ -239,24 +272,33 @@ _github_app_auth_fail() {
 
 # _github_app_auth_http_get <curl --config text>
 # Sets github_app_auth_http_code and github_app_auth_http_body. The request (URL and headers, which may
-# carry a bearer token) goes in on stdin so it never shows in a process listing. Transient failures
-# (transport error, 429, 5xx) are retried a bounded number of times; 4xx answers are final.
+# carry a bearer token) goes in through a pipe (--config /dev/fd/N), so it never shows in a process
+# listing. Transient failures (transport error, 429, 5xx) are retried a bounded number of times; 4xx
+# answers are final.
 _github_app_auth_http_get() {
   local -r curl_config="$1"
   local attempt=1 out rc code sleep_base
 
   github_app_auth_http_code=''
   github_app_auth_http_body=''
+  github_app_auth_http_attempts=0
   sleep_base="${GITHUB_APP_AUTH_RETRY_SLEEP_S:-2}"
-  if [[ ! "$sleep_base" =~ ^[0-9]+$ ]]; then
+  if [[ ! "$sleep_base" =~ ^[0-9]{1,6}$ ]]; then
     sleep_base=2
   fi
+  sleep_base=$(( 10#$sleep_base ))
   while (( attempt <= github_app_auth_http_max_attempts )); do
+    # Each attempt reports its own outcome, so a final transport failure never shows an earlier HTTP status.
+    github_app_auth_http_attempts="$attempt"
+    github_app_auth_http_code=''
     rc=0
-    out="$(printf '%s\n' "$curl_config" | curl --silent --show-error --config - \
+    # --disable first: the service account's ~/.curlrc (tracing, a proxy, ...) must not apply to a request
+    # that carries a bearer token or returns the private key.
+    out="$(_github_app_auth_runner_exec_secret 'gha http get' curl --disable --silent --show-error \
+      --config <(printf '%s\n' "$curl_config") \
       --connect-timeout "$github_app_auth_http_connect_timeout_s" \
       --max-time "$github_app_auth_http_timeout_s" \
-      --write-out $'\n%{http_code}' 2>/dev/null)" || rc=$?
+      --write-out $'\n%{http_code}')" || rc=$?
     if (( rc == 0 )); then
       code="${out##*$'\n'}"
       github_app_auth_http_code="$code"
@@ -282,14 +324,16 @@ _github_app_auth_http_get() {
 _github_app_auth_jwt() {
   local -r app_id="$1"
   local -r pem="$2"
-  local now header payload signing_input signature
+  local now header payload_json payload signing_input signature
 
   now="$(date +%s)"
   header="$(printf '%s' '{"alg":"RS256","typ":"JWT"}' | _github_app_auth_b64url)"
-  payload="$(jq -cn \
+  # shellcheck disable=SC2016  # the jq program below uses jq variables ($iat, $exp, $iss), not shell ones
+  payload_json="$(runner_exec_stdout 'github-app-auth jq jwt payload' -- jq -cn \
     --argjson iat "$(( now - github_app_auth_jwt_backdate_s ))" \
     --argjson exp "$(( now + github_app_auth_jwt_ttl_s ))" \
-    --arg iss "$app_id" '{iat: $iat, exp: $exp, iss: $iss}' | _github_app_auth_b64url)"
+    --arg iss "$app_id" '{iat: $iat, exp: $exp, iss: $iss}')"
+  payload="$(printf '%s' "$payload_json" | _github_app_auth_b64url)"
   signing_input="${header}.${payload}"
   # The key reaches openssl through a pipe (process substitution), never a file on disk.
   signature="$(printf '%s' "$signing_input" \
@@ -310,31 +354,38 @@ _github_app_auth_mint() {
   local -r installation_id="$3"
   local -r jwt="$4"
   local -r perms="$5"
-  local response token expires_at uuid run_dir perm_field
+  local response token expires_at perm_field perm_fields mint_path
+  local mint_rc=0
   local -a perm_args=()
 
   if [[ -n "$perms" ]]; then
+    # shellcheck disable=SC2016  # the jq program below uses a jq variable ($p), not a shell one
+    perm_fields="$(runner_exec_stdout 'github-app-auth jq permissions' -- jq -rn --argjson p "$perms" \
+      '$p | to_entries[] | "permissions[\(.key)]=\(.value)"')"
     while IFS= read -r perm_field; do
       perm_args+=(-f "$perm_field")
-    done < <(jq -r 'to_entries[] | "permissions[\(.key)]=\(.value)"' <<<"$perms")
+    done <<<"$perm_fields"
   fi
 
-  if ! response="$(GH_TOKEN="$jwt" github_api_exec_with_rate_limit_retry github-app-installation-token -- \
-    gh api --method POST "/app/installations/${installation_id}/access_tokens" "${perm_args[@]}" 2>/dev/null)"; then
+  mint_path="/app/installations/${installation_id}/access_tokens"
+  # GITHUB_API_PACING=0: this one call per hour authenticates with the App JWT, which must not feed the shared
+  # pacing state (quota readings and blocks belong to installation tokens), and rate-limit back-off still applies.
+  response="$(GH_TOKEN="$jwt" GITHUB_API_PACING=0 \
+    github_api_exec_with_rate_limit_retry github-app-installation-token -- gh api --method POST "$mint_path" \
+    "${perm_args[@]}" 2>/dev/null)" || mint_rc=$?
+  # The runner keeps each command's stdout under its session directory until the process exits; the
+  # response carries the token, so empty that copy now instead of leaving it on disk for the whole batch.
+  _github_app_auth_scrub_stdout github-app-installation-token
+  if (( mint_rc != 0 )); then
+    response=''
     _github_app_auth_fail "$job" "$source_kind" \
-      'installation token request was refused (wrong App ID / installation ID / key, or the App lacks a requested permission)'
+      'installation token request was refused (check App ID, installation ID, key and requested permissions)'
     return 1
   fi
-  # The runner keeps each command's stdout under its session directory until the process exits; the
-  # response carries the token, so drop that copy now instead of leaving it on disk for the whole batch.
-  uuid="$(runner_last_id 2>/dev/null || true)"
-  run_dir="${RUNNER_SESSION_DIR:-}/${uuid}"
-  if [[ -n "$uuid" && -n "${RUNNER_SESSION_DIR:-}" && -d "$run_dir" ]] \
-    && [[ "$(cat "${run_dir}/label" 2>/dev/null || true)" == github-app-installation-token ]]; then
-    rm -rf -- "$run_dir"
-  fi
-  if ! token="$(jq -er '.token' <<<"$response" 2>/dev/null)" \
-    || ! expires_at="$(jq -er '.expires_at' <<<"$response" 2>/dev/null)"; then
+  if ! token="$(_github_app_auth_runner_exec_secret 'gha jq token' jq -er '.token' \
+    <(printf '%s' "$response"))" \
+    || ! expires_at="$(_github_app_auth_runner_exec_secret 'gha jq expires_at' jq -er '.expires_at' \
+      <(printf '%s' "$response"))"; then
     response=''
     _github_app_auth_fail "$job" "$source_kind" 'installation token response had no token / expires_at'
     return 1
@@ -364,13 +415,14 @@ _github_app_auth_normalize_pem() {
 # _github_app_auth_pem_azure <job> -> stdout: secret value from Azure Key Vault (managed identity)
 _github_app_auth_pem_azure() {
   local -r job="$1"
-  local vault_uri secret_name secret_version access_token url value
+  local vault_uri secret_name secret_version access_token kv_config fail_reason url value
 
   vault_uri="${AZURE_KEYVAULT_URI:-}"
   secret_name="${AZURE_KEYVAULT_SECRET_NAME:-}"
   secret_version="${AZURE_KEYVAULT_SECRET_VERSION:-}"
-  if [[ ! "$vault_uri" =~ ^https://[A-Za-z0-9.-]+/?$ ]]; then
-    _github_app_auth_fail "$job" azure-keyvault 'AZURE_KEYVAULT_URI must be https://<vault>.vault.azure.net/'
+  if [[ ! "$vault_uri" =~ $github_app_auth_azure_vault_host_re ]]; then
+    _github_app_auth_fail "$job" azure-keyvault \
+      'AZURE_KEYVAULT_URI must be https://<vault>.vault.azure.net/ (or the Key Vault host of another Azure cloud)'
     return 1
   fi
   if [[ ! "$secret_name" =~ ^[A-Za-z0-9-]+$ ]]; then
@@ -388,22 +440,30 @@ _github_app_auth_pem_azure() {
     url="${url}/${secret_version}"
   fi
   url="${url}?api-version=${github_app_auth_azure_api_version}"
-  if ! _github_app_auth_http_get "$(printf 'url = "%s"\nheader = "Authorization: Bearer %s"' "$url" "$access_token")"; then
-    access_token=''
+  kv_config="$(printf 'url = "%s"\nheader = "Authorization: Bearer %s"' "$url" "$access_token")"
+  access_token=''
+  if ! _github_app_auth_http_get "$kv_config"; then
+    kv_config=''
     case "${github_app_auth_http_code:-}" in
       401 | 403)
         _github_app_auth_fail "$job" azure-keyvault \
           "Key Vault refused the managed identity (HTTP ${github_app_auth_http_code}); grant it get on secrets" ;;
       404)
-        _github_app_auth_fail "$job" azure-keyvault 'Key Vault secret not found (HTTP 404); check name, version and vault' ;;
-      *)
         _github_app_auth_fail "$job" azure-keyvault \
-          "Key Vault read failed (HTTP ${github_app_auth_http_code:-none}) after ${github_app_auth_http_max_attempts} attempts" ;;
+          'Key Vault secret not found (HTTP 404); check name, version and vault' ;;
+      *)
+        fail_reason="Key Vault read failed (HTTP ${github_app_auth_http_code:-none})"
+        fail_reason+=" after ${github_app_auth_http_attempts} attempt"
+        if (( github_app_auth_http_attempts != 1 )); then
+          fail_reason+='s'
+        fi
+        _github_app_auth_fail "$job" azure-keyvault "$fail_reason" ;;
     esac
     return 1
   fi
-  access_token=''
-  if ! value="$(jq -er '.value' <<<"$github_app_auth_http_body" 2>/dev/null)"; then
+  kv_config=''
+  if ! value="$(_github_app_auth_runner_exec_secret 'gha jq value' jq -er '.value' \
+    <(printf '%s' "$github_app_auth_http_body"))"; then
     github_app_auth_http_body=''
     _github_app_auth_fail "$job" azure-keyvault 'Key Vault response carried no secret value'
     return 1
@@ -422,7 +482,8 @@ _github_app_auth_pem_local() {
     _github_app_auth_fail "$job" local 'GITHUB_APP_PRIVATE_KEY_FILE is not set'
     return 1
   fi
-  if ! resolved="$(realpath -- "$key_file" 2>/dev/null)" || [[ ! -f "$resolved" || ! -r "$resolved" ]]; then
+  if ! resolved="$(runner_exec_stdout 'github-app-auth realpath' --probe -- realpath -- "$key_file")" \
+    || [[ ! -f "$resolved" || ! -r "$resolved" ]]; then
     _github_app_auth_fail "$job" local 'GITHUB_APP_PRIVATE_KEY_FILE does not name a readable file'
     return 1
   fi
@@ -445,11 +506,11 @@ _github_app_auth_permissions_for() {
   if [[ -z "$raw" ]]; then
     return 0
   fi
-  if ! jq -e 'type == "object" and length > 0 and (to_entries | all(.value | IN("read", "write", "admin")))' \
-    >/dev/null 2>&1 <<<"$raw"; then
-    return 1
-  fi
-  jq -c . <<<"$raw"
+  # Prints the compact JSON when it is a non-empty object of read|write|admin levels; no output (-e: exit 4)
+  # for anything else, including text that is not JSON at all.
+  # shellcheck disable=SC2016  # the jq program below uses a jq variable ($p), not a shell one
+  runner_exec_stdout 'github-app-auth jq validate permissions' --probe -- jq -cne --argjson p "$raw" \
+    '$p | select(type == "object" and length > 0 and (to_entries | all(.value | IN("read", "write", "admin"))))'
 }
 
 # _github_app_auth_poison <was_active>
@@ -488,5 +549,74 @@ _github_app_auth_preflight() {
   if [[ ! "$installation_id" =~ ^[0-9]+$ ]]; then
     _github_app_auth_fail "$job" "$source_kind" 'GITHUB_APP_INSTALLATION_ID must be the numeric installation ID'
     return 1
+  fi
+}
+
+# _github_app_auth_runner_exec_secret <label> <cmd> [args...] -> stdout of <cmd>
+# Runs a command that handles secret material through the runner (the repo's single place for external
+# commands) with three safeguards: --probe, so a failure never prints the captured stdout (a Key Vault body
+# or token) to the log; secret input arrives as a /dev/fd path from the caller's process substitution,
+# never argv (the runner records and prints the command line) or a file; and the captured copy of the
+# command's stdout is emptied before this returns.
+_github_app_auth_runner_exec_secret() {
+  local -r label="$1"
+  shift
+  local rc=0 out
+
+  out="$(runner_exec_stdout "$label" --probe -- "$@")" || rc=$?
+  _github_app_auth_scrub_stdout "$label"
+  printf '%s' "$out"
+  return "$rc"
+}
+
+# _github_app_auth_scope_environment <installation_id>
+# Keeps the job from borrowing the operator's identity anywhere but the API:
+#   - pacing state: one directory per installation (unless GITHUB_API_STATE_DIR is already set), so the
+#     host-wide quota cache and rate-limit block of the operator's own gh sessions do not slow these jobs
+#     or the other way round;
+#   - git over the network: github.com SSH remotes are rewritten to HTTPS and the credential helper list is
+#     reset to `gh auth git-credential` (which answers with GH_TOKEN), so a clone whose origin is an SSH URL
+#     or one with a cached keychain login cannot push as the operator. Needs git 2.31+ (GIT_CONFIG_COUNT).
+_github_app_auth_scope_environment() {
+  local -r installation_id="$1"
+  local n
+
+  if [[ -z "${GITHUB_API_STATE_DIR:-}" && -n "${HOME:-}" ]]; then
+    export GITHUB_API_STATE_DIR="${HOME}/scratch/repository-helpers/github-api-state/app-${installation_id}"
+    unset _github_api_pace_dir_value
+  fi
+  if [[ "${GITHUB_APP_AUTH_GIT_ENV:-0}" == '1' ]]; then
+    return 0
+  fi
+  n="${GIT_CONFIG_COUNT:-0}"
+  if [[ ! "$n" =~ ^[0-9]{1,4}$ ]]; then
+    n=0
+  fi
+  n=$(( 10#$n ))
+  export "GIT_CONFIG_KEY_$(( n ))=url.https://github.com/.insteadOf" "GIT_CONFIG_VALUE_$(( n ))=git@github.com:"
+  export "GIT_CONFIG_KEY_$(( n + 1 ))=url.https://github.com/.insteadOf" \
+    "GIT_CONFIG_VALUE_$(( n + 1 ))=ssh://git@github.com/"
+  export "GIT_CONFIG_KEY_$(( n + 2 ))=credential.https://github.com.helper" "GIT_CONFIG_VALUE_$(( n + 2 ))="
+  export "GIT_CONFIG_KEY_$(( n + 3 ))=credential.https://github.com.helper" \
+    "GIT_CONFIG_VALUE_$(( n + 3 ))=!gh auth git-credential"
+  export GIT_CONFIG_COUNT=$(( n + 4 ))
+  export GIT_TERMINAL_PROMPT=0
+  export GITHUB_APP_AUTH_GIT_ENV=1
+}
+
+# _github_app_auth_scrub_stdout <label>
+# Empties the runner's stdout artifact of the newest run when it carries <label>. The runner keeps every
+# command's stdout in its session directory (mode 700, removed at exit) and a few of these hold a token.
+_github_app_auth_scrub_stdout() {
+  local -r label="$1"
+  local uuid run_dir
+
+  uuid="$(runner_last_id 2>/dev/null || true)"
+  if [[ -z "$uuid" || -z "${RUNNER_SESSION_DIR:-}" ]]; then
+    return 0
+  fi
+  run_dir="${RUNNER_SESSION_DIR}/${uuid}"
+  if [[ -d "$run_dir" && "$(cat "${run_dir}/label" 2>/dev/null || true)" == "$label" ]]; then
+    : >"${run_dir}/stdout"
   fi
 }
