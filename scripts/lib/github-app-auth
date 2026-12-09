@@ -346,56 +346,58 @@ _github_app_auth_jwt() {
 }
 
 # _github_app_auth_mint <job> <source> <installation_id> <jwt> <permissions json or empty>
-# stdout: "<installation token>\n<expires_at>". The mint call goes through the shared GitHub API executor
-# (rate-limit / transient back-off); the App JWT reaches gh only through GH_TOKEN in its environment.
+# stdout: "<installation token>\n<expires_at>". The request is made with curl, because GitHub wants an App JWT as
+# "Authorization: Bearer" and gh sends GH_TOKEN as "token". It has the same bounded retry on 429 and 5xx as the
+# Key Vault read, and the JWT reaches curl only inside the --config pipe.
 _github_app_auth_mint() {
   local -r job="$1"
   local -r source_kind="$2"
   local -r installation_id="$3"
   local -r jwt="$4"
   local -r perms="$5"
-  local response token expires_at perm_field perm_fields mint_path
-  local mint_rc=0
-  local -a perm_args=()
+  local token expires_at body body_escaped mint_config
 
+  body=''
   if [[ -n "$perms" ]]; then
     # shellcheck disable=SC2016  # the jq program below uses a jq variable ($p), not a shell one
-    if ! perm_fields="$(runner_exec_stdout 'github-app-auth jq permissions' -- jq -rn --argjson p "$perms" \
-      '$p | to_entries[] | "permissions[\(.key)]=\(.value)"')" || [[ -z "$perm_fields" ]]; then
+    if ! body="$(runner_exec_stdout 'github-app-auth jq permissions' -- jq -cn --argjson p "$perms" \
+      '{permissions: $p}')" || [[ -z "$body" ]]; then
       # Never mint without the requested narrowing: an omitted field grants the installation's full permissions.
       _github_app_auth_fail "$job" "$source_kind" 'could not build the requested token permissions'
       return 1
     fi
-    while IFS= read -r perm_field; do
-      perm_args+=(-f "$perm_field")
-    done <<<"$perm_fields"
   fi
 
-  mint_path="/app/installations/${installation_id}/access_tokens"
-  # GITHUB_API_PACING=0: this one call per hour authenticates with the App JWT, which must not feed the shared
-  # pacing state (quota readings and blocks belong to installation tokens), and rate-limit back-off still applies.
-  # GH_DEBUG is dropped for this call: api debug logging would put the token response in the runner's stderr copy.
-  response="$(GH_TOKEN="$jwt" GITHUB_API_PACING=0 GH_DEBUG='' \
-    github_api_exec_with_rate_limit_retry github-app-installation-token -- gh api --method POST "$mint_path" \
-    "${perm_args[@]}" 2>/dev/null)" || mint_rc=$?
-  # The runner keeps each command's stdout under its session directory until the process exits; the
-  # response carries the token, so empty that copy now instead of leaving it on disk for the whole batch.
-  _github_app_auth_scrub_stdout github-app-installation-token
-  if (( mint_rc != 0 )); then
-    response=''
+  # curl, not gh: `gh api` sends GH_TOKEN as "Authorization: token ...", while GitHub requires "Bearer" for an App
+  # JWT. The JWT and the body travel in the --config pipe, never on the command line. The permission body is not a
+  # secret, but it is quoted for curl's config syntax (backslash and double quote escapes).
+  mint_config="$(printf 'url = "https://api.github.com/app/installations/%s/access_tokens"\n' "$installation_id")"
+  mint_config+=$'\nrequest = "POST"'
+  mint_config+=$'\nheader = "Accept: application/vnd.github+json"'
+  mint_config+=$'\nheader = "X-GitHub-Api-Version: 2022-11-28"'
+  mint_config+=$'\nheader = "Authorization: Bearer '"${jwt}"'"'
+  if [[ -n "$body" ]]; then
+    body_escaped="${body//\\/\\\\}"
+    body_escaped="${body_escaped//\"/\\\"}"
+    mint_config+=$'\nheader = "Content-Type: application/json"'
+    mint_config+=$'\ndata = "'"${body_escaped}"'"'
+  fi
+  if ! _github_app_auth_http_get "$mint_config"; then
+    mint_config=''
     _github_app_auth_fail "$job" "$source_kind" \
-      'installation token request was refused (check App ID, installation ID, key and requested permissions)'
+      "installation token request was refused (HTTP ${github_app_auth_http_code:-none}; check App ID, installation ID, key and requested permissions)"
     return 1
   fi
-  if ! token="$(_github_app_auth_runner_exec_secret 'gha jq token' jq -er '.token | select(type == "string" and length > 0)' \
-    <(printf '%s' "$response"))" \
+  mint_config=''
+  if ! token="$(_github_app_auth_runner_exec_secret 'gha jq token' jq -er \
+    '.token | select(type == "string" and length > 0)' <(printf '%s' "$github_app_auth_http_body"))" \
     || ! expires_at="$(_github_app_auth_runner_exec_secret 'gha jq expires_at' jq -er '.expires_at' \
-      <(printf '%s' "$response"))"; then
-    response=''
+      <(printf '%s' "$github_app_auth_http_body"))"; then
+    github_app_auth_http_body=''
     _github_app_auth_fail "$job" "$source_kind" 'installation token response had no token / expires_at'
     return 1
   fi
-  response=''
+  github_app_auth_http_body=''
   printf '%s\n%s' "$token" "$expires_at"
 }
 
