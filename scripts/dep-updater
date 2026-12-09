@@ -45,6 +45,8 @@ source "${dep_script_dir}/lib/runner"
 source "${dep_script_dir}/lib/github-api-rate-limit"
 # shellcheck source=scripts/lib/github-repo-slug
 source "${dep_script_dir}/lib/github-repo-slug"
+# shellcheck source=scripts/lib/github-app-auth
+source "${dep_script_dir}/lib/github-app-auth"
 # shellcheck disable=SC1091
 source "${dep_script_dir}/lib/dep-updater-org-clone"
 # shellcheck disable=SC1091  # stacking-tool selects the stack backend for submit/restack
@@ -3140,7 +3142,21 @@ check_report_prereqs() {
 check_auth_prereqs() {
   log "[auth]"
 
-  local gh_user
+  local gh_user installation_repos
+  if [[ "${GITHUB_APP_AUTH_ACTIVE:-0}" == '1' ]]; then
+    # An installation token cannot read GET /user (it is not a user), so probe an endpoint it can: the repositories
+    # the installation can reach. Zero is as wrong as a 401 here, since nothing could then be updated (#958).
+    installation_repos="$(dep_runner_gh_stdout "gh api installation repositories" -- \
+      api 'installation/repositories?per_page=1' --jq .total_count 2>/dev/null || true)"
+    if [[ ! "$installation_repos" =~ ^[0-9]+$ ]] || (( 10#$installation_repos == 0 )); then
+      die "'gh' is not authenticated as a GitHub App installation with repository access (see docs/github-app-auth.md)."
+    fi
+    log "  gh: authenticated as a GitHub App installation (${installation_repos} repositories)"
+    # Git is already pointed at 'gh auth git-credential' through the per-process GIT_CONFIG_* entries the App
+    # activation exports, so the user's global git config is left alone.
+    log "  git credential helper: set for this process by the GitHub App activation"
+    return 0
+  fi
   gh_user="$(dep_runner_gh_stdout "gh api user login" -- api user --jq .login 2>/dev/null || true)"
   if [[ -z "$gh_user" ]]; then
     die "'gh' is not authenticated. Run: gh auth login"
@@ -9147,6 +9163,8 @@ wait_for_ci() {
   [[ -n "$pr_num" ]] || die "CI gate requires a PR number for '${branch}'. Expected PR to exist after the stack submit."
 
   while true; do
+    # Installation tokens last one hour; this wait can run for a long time (flake re-runs reset its budget).
+    dep_updater_refresh_app_token 'during the CI wait'
     # Short-circuit: if the PR is already merged, CI obviously passed.
     already_merged="$(gh_pr_merged_for_number "$pr_num")"
     if [[ "$already_merged" == 'true' ]]; then
@@ -9913,13 +9931,14 @@ cleanup_on_error() {
 
   # Leave PRs open when the failure is merge/auto-merge config, CI-not-ready or a full disk —
   # closing them drops a recoverable PR (issue #430 / tsp-maximizer#128; a full disk is the host's
-  # problem, not the update's: repository-helpers#770).
+  # problem, not the update's: repository-helpers#770; a token that could not be renewed mid-wait is an
+  # authentication outage, and the PRs are healthy: repository-helpers#958).
   # Timeout dies that say "preserving existing worktree" keep both the
   # worktree and any same-run PRs so the next attempt does not duplicate stacks.
   case "$reason" in
     *'gh merge failed'*|*'Auto merge is not allowed'*|*'enablePullRequestAutoMerge'*|\
     *'CI not ready'*|*'refusing gh merge'*|*'is not CI-green'*|WAIT_TIMEOUT*|*'WAIT_TIMEOUT '*|\
-    MERGE_QUEUE_REMOVED*|*'MERGE_QUEUE_REMOVED '*|\
+    MERGE_QUEUE_REMOVED*|*'MERGE_QUEUE_REMOVED '*|*'GitHub App token refresh failed'*|\
     *'preserving existing worktree'*|*'No space left on device'*)
       leave_prs_open=1
       ;;
@@ -10095,6 +10114,8 @@ merge_pr_via_gh_single() {
     if (( now_epoch >= deadline )); then
       break
     fi
+    # After the deadline check, so a failed renewal cannot hide a PR that merged during the last sleep.
+    dep_updater_refresh_app_token 'during the merge wait'
     merged="$(gh_pr_merged_for_number "$pr_num")"
     if [[ "$merged" == 'true' ]]; then
       log "PR #${pr_num} merged."
@@ -10237,6 +10258,7 @@ poll_until_merged() {
   local all_merged p merged pending_list check_rollup failed_check failed_branch
   local branches_csv top_branch top_pr top_has_label top_ci_status wait_context
   while true; do
+    dep_updater_refresh_app_token 'while waiting for merges'
     # If we're waiting for merges, CI may finish after initial submission; ensure
     # the top PR is enqueued for merge as soon as it becomes merge-ready,
     # merge-ready, even if it was pending on the first check.
@@ -10899,6 +10921,14 @@ batch_all_write_timings() {
   return 0
 }
 
+# dep_updater_refresh_app_token <where>
+# Renews the GitHub App installation token when it is close to its one-hour expiry (a no-op unless the
+# batch runner activated github-app-auth). Fail closed: a token that cannot be renewed ends the run with
+# the library's ERROR line, never a silent fallback to the operator login.
+dep_updater_refresh_app_token() {
+  github_app_auth_refresh || die "GitHub App token refresh failed ${1} (see ERROR: GITHUB_APP_AUTH_FAILED)."
+}
+
 # batch_all_process_repo <repo_line> <result_prefix> <color_start> <color_reset>
 # Processes one discovered repository: materializes an ephemeral clone when needed, runs the
 # `--batch --dir` child, and logs the outcome. Everything the parent folds into the run lives in
@@ -10918,7 +10948,7 @@ batch_all_process_repo() {
   local -r _color_reset="$4"
   local repo slug checkout_path repo_ephemeral=0 clone_rc=0 missing_tools scraped child_exit line
   local timing_status
-  local repo_started_ms
+  local repo_started_ms refresh_started_ms
   local -a child_args
 
   slug="${repo_line%%$'\t'*}"
@@ -10927,6 +10957,21 @@ batch_all_process_repo() {
     checkout_path="${repo_line#*$'\t'}"
   fi
   [[ -n "$slug" ]] || { : >"${prefix}.done"; return 0; }
+
+  # Installation tokens last one hour and a batch can run for hours: re-mint before this repo's work
+  # starts when the token is near expiry (a no-op without GitHub App auth). The result stays in files,
+  # like every other outcome of this function (see the batch-all invariant on shared state).
+  refresh_started_ms="$(batch_all_now_ms)"
+  if ! github_app_auth_refresh; then
+    printf '%s\n' "${slug##*/}: GitHub App token refresh failed (see ERROR: GITHUB_APP_AUTH_FAILED)" \
+      >>"${prefix}.summary"
+    printf '%s\n' "${slug##*/}: GitHub App token refresh failed" >>"${prefix}.details"
+    printf '%s\n' 1 >"${prefix}.exit"
+    # Every outcome is recorded in the timing baseline, a failed renewal (which retries before it fails) included.
+    batch_all_record_timing "$prefix" "${slug##*/}" failed "$refresh_started_ms"
+    : >"${prefix}.done"
+    return 0
+  fi
 
   repo=""
   if [[ -n "$checkout_path" ]]; then

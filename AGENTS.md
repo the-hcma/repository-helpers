@@ -59,6 +59,7 @@ Top-level scripts (see [README.md](./README.md) for operator-oriented summaries)
 | Merge settings | `scripts/check-merge-settings` | Thin wrapper (merge + GitHub MQ only). |
 | Lockfile drift | `scripts/check-lockfile-drift` | Compare lockfiles to registry constraints. |
 | Credentials | `scripts/check-token-expiry` | Preflight a CI environment PAT's expiry; warn before it dies. |
+| Credentials | `scripts/lib/github-app-auth` | Run the timer jobs under an org GitHub App installation token (`GITHUB_APP_SECRET_SOURCE=local\|azure-keyvault`, fail closed, no PAT fallback); see [docs/github-app-auth.md](./docs/github-app-auth.md) (#958). |
 | GitHub API | `scripts/gh-api` | Throttled `gh` passthrough (primary/secondary rate-limit backoff) for ad-hoc agent calls. |
 | pnpm cutover | `scripts/grandfather-pnpm-release-age` | One-time `minimumReleaseAgeExclude` for existing lockfiles. |
 | Systemd | `scripts/setup-service`, `scripts/setup-github-repo-lint`, `scripts/setup-secret-audit`, `scripts/show-services` | Install timers/units; status summary. |

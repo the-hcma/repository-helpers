@@ -1,0 +1,785 @@
+#!/usr/bin/env bash
+# Tests for scripts/lib/github-app-auth (repository-helpers#958): GitHub App installation tokens for the
+# nightly timers, with the private key read from a local file or from Azure Key Vault.
+# No real network: `gh` and `curl` are stubs on PATH, and the RSA key is generated per run.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+rh_root="${script_dir}/.."
+readonly rh_root
+readonly lib="${rh_root}/scripts/lib/github-app-auth"
+
+# shellcheck source=tests/lib/test-assert
+source "${script_dir}/lib/test-assert"
+# shellcheck source=tests/lib/grep-q-all
+source "${script_dir}/lib/grep-q-all"
+test_init
+
+# assert_equal <label> <actual> <expected>
+assert_equal() {
+  if [[ "$2" == "$3" ]]; then
+    pass_case "$1"
+  else
+    printf '[FAIL] %s: expected "%s", got "%s"\n' "$1" "$3" "$2" >&2
+    fail_case "$1"
+  fi
+}
+
+work="$(mktemp -d)"
+readonly work
+trap 'rm -rf "$work"' EXIT
+readonly fake_bin="${work}/bin"
+readonly log_dir="${work}/log"
+mkdir -p "$fake_bin" "$log_dir"
+
+openssl genrsa -out "${work}/key.pem" 2048 2>/dev/null
+openssl rsa -in "${work}/key.pem" -pubout -out "${work}/pub.pem" 2>/dev/null
+chmod 600 "${work}/key.pem"
+cp "${work}/key.pem" "${work}/key-open.pem"
+chmod 644 "${work}/key-open.pem"
+base64 <"${work}/key.pem" | tr -d '\n' >"${work}/key.b64"
+
+expires_at="$(date -u --date='+1 hour' +%Y-%m-%dT%H:%M:%SZ)"
+readonly expires_at
+
+# gh stub: nothing in the library uses gh any more, so a call is recorded in gh.ever (never cleared) and the
+# last assertion of the file checks that no scenario made one.
+cat >"${fake_bin}/gh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${FAKE_LOG_DIR}/gh.args"
+printf 'gh %s\n' "$*" >>"${FAKE_LOG_DIR}/gh.ever"
+exit 1
+STUB
+
+# curl stub: logs argv and the --config text read from the file argument; serves the identity and Key Vault answers.
+cat >"${fake_bin}/curl" <<'STUB'
+#!/usr/bin/env bash
+ORIG_ARGS=("$@")
+# The request text (URL and headers) arrives as a --config file argument (a /dev/fd pipe in the library).
+while (( $# )); do
+  if [[ "$1" == '--config' ]]; then
+    cfg="$(cat "$2")"
+  fi
+  shift
+done
+set -- "${ORIG_ARGS[@]}"
+printf '%s\n' "$*" >>"${FAKE_LOG_DIR}/curl.argv"
+printf '%s\n----\n' "$cfg" >>"${FAKE_LOG_DIR}/curl.stdin"
+if [[ "$cfg" == *'/access_tokens'* ]]; then
+  printf 'mint\n' >>"${FAKE_LOG_DIR}/curl.calls"
+  printf '%s\n' "$cfg" >>"${FAKE_LOG_DIR}/mint.cfg"
+  printf '%s\n' "$(printf '%s' "$cfg" | sed -n 's/^header = "Authorization: Bearer \(.*\)"$/\1/p')" \
+    >>"${FAKE_LOG_DIR}/mint.jwt"
+  case "${FAKE_GH_MODE:-ok}" in
+    refuse) printf '{"message":"Bad credentials"}\n401'; exit 0 ;;
+    flaky) n="$(grep -c '^mint$' "${FAKE_LOG_DIR}/curl.calls")"
+      if (( n < 3 )); then printf '{}\n503'; exit 0; fi ;;
+    empty-token) printf '{"token":"","expires_at":"%s"}\n201' "${FAKE_EXPIRES_AT}"; exit 0 ;;
+  esac
+  printf '{"token":"ghs_faketoken","expires_at":"%s"}\n201' "${FAKE_EXPIRES_AT}"
+  exit 0
+fi
+if [[ "$cfg" == *'/secrets/'* ]]; then
+  printf 'kv\n' >>"${FAKE_LOG_DIR}/curl.calls"
+  code="${FAKE_KV_CODE:-200}"
+  if [[ -n "${FAKE_KV_CODES:-}" ]]; then
+    # One outcome per call, in order ("FAIL" = transport error); the last one repeats.
+    read -ra codes <<<"$FAKE_KV_CODES"
+    n="$(grep -c '^kv$' "${FAKE_LOG_DIR}/curl.calls")"
+    code="${codes[$(( n - 1 ))]:-${codes[-1]}}"
+    if [[ "$code" == 'FAIL' ]]; then
+      exit 7
+    fi
+  fi
+  printf '%s\n%s' "$(cat "${FAKE_KV_BODY:-/dev/null}")" "$code"
+else
+  printf 'identity\n' >>"${FAKE_LOG_DIR}/curl.calls"
+  printf '{"access_token":"fake-azure-access-token"}\n%s' "${FAKE_IDENTITY_CODE:-200}"
+fi
+STUB
+chmod +x "${fake_bin}/gh" "${fake_bin}/curl"
+
+# kv_body <file> <secret value>: a Key Vault "get secret" response body.
+kv_body() {
+  jq -cn --arg v "$2" '{value: $v, id: "https://vault.example/secrets/app-key/1"}' >"$1"
+}
+kv_body "${work}/kv-pem.json" "$(cat "${work}/key.pem")"
+kv_body "${work}/kv-b64.json" "$(cat "${work}/key.b64")"
+kv_body "${work}/kv-junk.json" 'this is not a key'
+
+mkdir -p "${work}/home" "${work}/tmp"
+# Hermetic environment for every run: nothing from the developer's shell (an exported GITHUB_APP_*, AZURE_*,
+# GH_TOKEN, a git config, ...) can change a result. PATH keeps the stubs first; HOME and TMPDIR are scratch.
+clean_env=(
+  env -i "PATH=${fake_bin}:${PATH}" "HOME=${work}/home" "TMPDIR=${work}/tmp"
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+  "FAKE_LOG_DIR=${log_dir}" "FAKE_EXPIRES_AT=${expires_at}" GITHUB_APP_AUTH_RETRY_SLEEP_S=0
+)
+
+# run_activate <job> [VAR=value ...]
+# Runs github_app_auth_activate in a clean subshell; prints its output, then rc / token / state lines.
+run_activate() {
+  local -r job="$1"
+  shift
+  : >"${log_dir}/gh.args"
+  : >"${log_dir}/curl.argv"
+  : >"${log_dir}/curl.stdin"
+  : >"${log_dir}/curl.calls"
+  : >"${log_dir}/mint.cfg"
+  : >"${log_dir}/mint.jwt"
+  # shellcheck disable=SC2016  # the script body is for the inner bash: its expansions must not run here
+  "${clean_env[@]}" "$@" \
+    bash -c '
+      source "$1"
+      rc=0
+      github_app_auth_activate "$2" || rc=$?
+      printf "rc=%s\nGH_TOKEN=%s\nGITHUB_TOKEN=%s\nACTIVE=%s\nEXPIRES=%s\nSTATE_DIR=%s\n" \
+        "$rc" "${GH_TOKEN:-}" "${GITHUB_TOKEN:-}" "${GITHUB_APP_AUTH_ACTIVE:-}" "${GITHUB_APP_TOKEN_EXPIRES_AT:-}" \
+        "${GITHUB_API_STATE_DIR:-}"
+    ' _ "$lib" "$job" 2>&1
+}
+
+local_env=(
+  GITHUB_APP_SECRET_SOURCE=local
+  GITHUB_APP_ID=1234
+  GITHUB_APP_INSTALLATION_ID=4242
+  "GITHUB_APP_PRIVATE_KEY_FILE=${work}/key.pem"
+)
+azure_env=(
+  GITHUB_APP_SECRET_SOURCE=azure-keyvault
+  GITHUB_APP_ID=1234
+  GITHUB_APP_INSTALLATION_ID=4242
+  AZURE_KEYVAULT_URI=https://example-vault.vault.azure.net/
+  AZURE_KEYVAULT_SECRET_NAME=app-key
+  "FAKE_KV_BODY=${work}/kv-pem.json"
+  AZURE_IMDS_ENDPOINT=http://127.0.0.1:9/metadata/identity/oauth2/token
+)
+
+# b64url_decode <string>: base64url (no padding) to stdout.
+b64url_decode() {
+  local s
+  s="$(printf '%s' "$1" | tr '_-' '/+')"
+  while (( ${#s} % 4 != 0 )); do
+    s+='='
+  done
+  printf '%s' "$s" | base64 --decode
+}
+
+all_output=''
+
+printf '\n=== static: library and wiring ===\n'
+if [[ -f "$lib" ]] && bash -n "$lib"; then
+  pass_case 'scripts/lib/github-app-auth exists and parses'
+else
+  fail_case 'scripts/lib/github-app-auth exists and parses'
+fi
+for entry in scripts/dep-updater-batch-run scripts/secret-audit-batch-run scripts/github-repo-lint; do
+  if grep -q 'github_app_auth_activate' "${rh_root}/${entry}" \
+    && grep -q 'lib/github-app-auth' "${rh_root}/${entry}"; then
+    pass_case "${entry} sources the library and activates App auth"
+  else
+    fail_case "${entry} sources the library and activates App auth"
+  fi
+done
+if grep -q 'github_app_auth_refresh' "${rh_root}/scripts/dep-updater"; then
+  pass_case 'dep-updater refreshes the installation token before each repository'
+else
+  fail_case 'dep-updater refreshes the installation token before each repository'
+fi
+bare_gh="$(awk '/^[[:space:]]+gh / && prev !~ /github_api_exec_with_rate_limit_retry/ \
+  { print NR ": " $0 } { prev = $0 }' "$lib")"
+if [[ -z "$bare_gh" ]]; then
+  pass_case 'library makes no bare gh call'
+else
+  fail_case "library makes a bare gh call: ${bare_gh}"
+fi
+hardcoded_repo="$(grep -nE 'the-hcma/[a-z0-9-]+' "$lib" || true)"
+if [[ -z "$hardcoded_repo" ]]; then
+  pass_case 'library hardcodes no org repository name'
+else
+  fail_case 'library hardcodes an org repository name'
+fi
+
+printf '\n=== behavioural: source unset leaves ambient credentials alone ===\n'
+out="$(run_activate dep-updater GITHUB_APP_SECRET_SOURCE= GH_TOKEN=ambient-pat)"
+all_output+="$out"$'\n'
+assert_contains 'unset source: activation succeeds' "$out" 'rc=0'
+assert_contains 'unset source: says App auth is disabled' "$out" 'NOTE: GITHUB_APP_AUTH_DISABLED'
+assert_contains 'unset source: the ambient token is untouched' "$out" 'GH_TOKEN=ambient-pat'
+
+printf '\n=== behavioural: local key file ===\n'
+out="$(run_activate dep-updater "${local_env[@]}" GH_TOKEN=ambient-pat GITHUB_TOKEN=ambient-2)"
+all_output+="$out"$'\n'
+assert_contains 'local: activation succeeds' "$out" 'rc=0'
+assert_contains 'local: GH_TOKEN is the installation token' "$out" 'GH_TOKEN=ghs_faketoken'
+assert_contains 'local: the ambient GITHUB_TOKEN is dropped' "$out" $'GITHUB_TOKEN=\nACTIVE=1'
+assert_contains 'local: reports the job, source and identifiers' "$out" \
+  'NOTE: GITHUB_APP_AUTH_ACTIVE job=dep-updater source=local app_id=1234 installation_id=4242'
+assert_contains 'local: asks for an installation token of the configured installation' \
+  "$(cat "${log_dir}/mint.cfg")" 'url = "https://api.github.com/app/installations/4242/access_tokens"'
+jwt="$(head -n 1 "${log_dir}/mint.jwt")"
+if [[ "$jwt" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]; then
+  pass_case 'local: the mint request carries a three-part JWT as its Bearer token'
+else
+  fail_case "local: the mint request carries a three-part JWT as its Bearer token (got a ${#jwt}-char value)"
+fi
+jwt_head="${jwt%%.*}"
+jwt_rest="${jwt#*.}"
+jwt_payload="${jwt_rest%%.*}"
+jwt_sig="${jwt_rest#*.}"
+assert_contains 'local: JWT header is RS256' "$(b64url_decode "$jwt_head")" '"alg":"RS256"'
+assert_contains 'local: JWT issuer is the App ID' "$(b64url_decode "$jwt_payload")" '"iss":"1234"'
+b64url_decode "$jwt_sig" >"${work}/jwt.sig"
+if printf '%s' "${jwt_head}.${jwt_payload}" | openssl dgst -sha256 -verify "${work}/pub.pem" \
+  -signature "${work}/jwt.sig" >/dev/null 2>&1; then
+  pass_case 'local: the JWT signature verifies against the App public key'
+else
+  fail_case 'local: the JWT signature verifies against the App public key'
+fi
+iat="$(b64url_decode "$jwt_payload" | jq -r .iat)"
+exp="$(b64url_decode "$jwt_payload" | jq -r .exp)"
+if (( exp - iat <= 600 )); then
+  pass_case 'local: the JWT lives at most 10 minutes, as GitHub requires'
+else
+  fail_case "local: the JWT lives at most 10 minutes (iat=${iat} exp=${exp})"
+fi
+
+printf '\n=== behavioural: per-job permissions ===\n'
+out="$(run_activate secret-audit "${local_env[@]}" GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT=local \
+  'GITHUB_APP_PERMISSIONS_SECRET_AUDIT={"contents":"read","metadata":"read"}')"
+all_output+="$out"$'\n'
+assert_contains 'permissions: the per-job variable narrows the token (contents)' \
+  "$(cat "${log_dir}/mint.cfg")" '\"contents\":\"read\"'
+assert_contains 'permissions: the per-job variable narrows the token (metadata)' \
+  "$(cat "${log_dir}/mint.cfg")" '\"metadata\":\"read\"'
+out="$(run_activate github-repo-lint "${local_env[@]}" 'GITHUB_APP_PERMISSIONS={"issues":"write"}')"
+all_output+="$out"$'\n'
+assert_contains 'permissions: the shared fallback variable applies when no per-job one is set' \
+  "$(cat "${log_dir}/mint.cfg")" '\"issues\":\"write\"'
+out="$(run_activate dep-updater "${local_env[@]}" 'GITHUB_APP_PERMISSIONS_DEP_UPDATER={"contents":"owner"}')"
+all_output+="$out"$'\n'
+assert_contains 'permissions: an invalid level is refused' "$out" 'rc=1'
+assert_contains 'permissions: the refusal names the problem' "$out" 'is not a JSON object of read|write|admin values'
+
+printf '\n=== behavioural: local source fails closed ===\n'
+out="$(run_activate dep-updater "${local_env[@]}" \
+  "GITHUB_APP_PRIVATE_KEY_FILE=${work}/key-open.pem" GH_TOKEN=ambient-pat)"
+all_output+="$out"$'\n'
+assert_contains 'world-readable key: activation fails' "$out" 'rc=1'
+assert_contains 'world-readable key: says the file must be mode 600' "$out" 'private key file must be mode 600'
+assert_not_contains 'world-readable key: the ambient token is not left in place' "$out" 'GH_TOKEN=ambient-pat'
+assert_contains 'world-readable key: no token was minted' "$out" 'GH_TOKEN=github-app-auth-failed-no-token'
+out="$(run_activate dep-updater "${local_env[@]}" "GITHUB_APP_PRIVATE_KEY_FILE=${work}/missing.pem")"
+all_output+="$out"$'\n'
+assert_contains 'missing key file: activation fails clearly' "$out" 'does not name a readable file'
+out="$(run_activate dep-updater "${local_env[@]}" GITHUB_APP_PRIVATE_KEY_FILE=)"
+all_output+="$out"$'\n'
+assert_contains 'unset key file: activation fails clearly' "$out" 'GITHUB_APP_PRIVATE_KEY_FILE is not set'
+printf 'not a key\n' >"${work}/junk.pem"
+chmod 600 "${work}/junk.pem"
+out="$(run_activate dep-updater "${local_env[@]}" "GITHUB_APP_PRIVATE_KEY_FILE=${work}/junk.pem")"
+all_output+="$out"$'\n'
+assert_contains 'junk key file: activation fails clearly' "$out" 'neither a PEM private key nor base64 of one'
+out="$(run_activate dep-updater "${local_env[@]}" GITHUB_APP_SECRET_SOURCE=vault)"
+all_output+="$out"$'\n'
+assert_contains 'unknown source: activation fails clearly' "$out" 'must be local or azure-keyvault'
+out="$(run_activate dep-updater "${local_env[@]}" GITHUB_APP_ID=abc)"
+all_output+="$out"$'\n'
+assert_contains 'non-numeric App ID: activation fails clearly' "$out" 'GITHUB_APP_ID must be the numeric App ID'
+out="$(run_activate dep-updater "${local_env[@]}" GITHUB_APP_INSTALLATION_ID=)"
+all_output+="$out"$'\n'
+assert_contains 'missing installation ID: activation fails clearly' "$out" \
+  'GITHUB_APP_INSTALLATION_ID must be the numeric installation ID'
+out="$(run_activate dep-updater "${local_env[@]}" GITHUB_APP_TOKEN_BROKER=conveyor)"
+all_output+="$out"$'\n'
+assert_contains 'token broker: refused until a broker endpoint exists' "$out" \
+  'GITHUB_APP_TOKEN_BROKER is not supported yet'
+assert_equal 'token broker: nothing is requested from GitHub' "$(wc -c <"${log_dir}/mint.cfg" | tr -d ' ')" 0
+out="$(run_activate dep-updater "${local_env[@]}" FAKE_GH_MODE=refuse GH_TOKEN=ambient-pat)"
+all_output+="$out"$'\n'
+assert_contains 'GitHub refuses the mint: activation fails' "$out" 'rc=1'
+assert_contains 'GitHub refuses the mint: names the likely causes' "$out" 'installation token request failed'
+assert_contains 'GitHub refuses the mint: no fallback to the ambient token' "$out" \
+  'GH_TOKEN=github-app-auth-failed-no-token'
+
+printf '\n=== behavioural: Azure Key Vault source ===\n'
+out="$(run_activate dep-updater "${azure_env[@]}" GH_TOKEN=ambient-pat)"
+all_output+="$out"$'\n'
+assert_contains 'azure: activation succeeds' "$out" 'rc=0'
+assert_contains 'azure: GH_TOKEN is the installation token' "$out" 'GH_TOKEN=ghs_faketoken'
+assert_contains 'azure: reports the source' "$out" 'source=azure-keyvault'
+assert_contains 'azure: reads the secret from the configured vault and name' \
+  "$(cat "${log_dir}/curl.stdin")" 'url = "https://example-vault.vault.azure.net/secrets/app-key?api-version=7.4"'
+assert_contains 'azure: asks the instance identity endpoint for a Key Vault token' \
+  "$(cat "${log_dir}/curl.stdin")" 'resource=https%3A%2F%2Fvault.azure.net'
+assert_contains 'azure: sends the managed-identity token as a bearer to Key Vault' \
+  "$(cat "${log_dir}/curl.stdin")" 'Authorization: Bearer fake-azure-access-token'
+assert_not_contains 'azure: no bearer token or secret on the curl command line' \
+  "$(cat "${log_dir}/curl.argv")" 'fake-azure-access-token'
+assert_not_contains 'azure: no Key Vault URL on the curl command line' \
+  "$(cat "${log_dir}/curl.argv")" 'vault.azure.net'
+assert_equal 'azure: exactly the identity, Key Vault and installation token requests are made' \
+  "$(wc -l <"${log_dir}/curl.calls" | tr -d ' ')" 3
+assert_equal 'azure: every request starts with --disable (no ~/.curlrc)' \
+  "$(grep -c -- '^--disable ' "${log_dir}/curl.argv")" 3
+assert_equal 'azure: every request has a connect timeout' \
+  "$(grep -c -- '--connect-timeout [0-9]' "${log_dir}/curl.argv")" 3
+assert_equal 'azure: every request has a total time limit' "$(grep -c -- '--max-time [0-9]' "${log_dir}/curl.argv")" 3
+assert_contains 'azure: the installation token request sends the App JWT with the Bearer scheme' \
+  "$(cat "${log_dir}/mint.cfg")" 'Authorization: Bearer '
+assert_equal 'azure: the mint call does not go through gh' "$(wc -c <"${log_dir}/gh.args" | tr -d ' ')" 0
+assert_not_contains 'azure: no JWT or request text on any curl command line' "$(cat "${log_dir}/curl.argv")" 'Bearer'
+
+out="$(run_activate dep-updater "${azure_env[@]}" "FAKE_KV_BODY=${work}/kv-b64.json")"
+all_output+="$out"$'\n'
+assert_contains 'azure: a base64-wrapped PEM works too' "$out" 'GH_TOKEN=ghs_faketoken'
+
+out="$(run_activate dep-updater "${azure_env[@]}" AZURE_CLIENT_ID=0000-aaaa AZURE_KEYVAULT_SECRET_VERSION=abc123)"
+all_output+="$out"$'\n'
+assert_contains 'azure: a user-assigned identity is selected with client_id' \
+  "$(cat "${log_dir}/curl.stdin")" '&client_id=0000-aaaa'
+assert_contains 'azure: a pinned secret version is requested' \
+  "$(cat "${log_dir}/curl.stdin")" '/secrets/app-key/abc123?api-version=7.4'
+
+out="$(run_activate dep-updater "${azure_env[@]}" \
+  IDENTITY_ENDPOINT=http://127.0.0.1:9/msi/token IDENTITY_HEADER=hdr-value)"
+all_output+="$out"$'\n'
+assert_contains 'azure: the App Service / Container Apps identity endpoint is used when present' \
+  "$(cat "${log_dir}/curl.stdin")" 'X-IDENTITY-HEADER: hdr-value'
+assert_contains 'azure: that endpoint still yields an installation token' "$out" 'GH_TOKEN=ghs_faketoken'
+
+out="$(run_activate dep-updater "${azure_env[@]}" FAKE_KV_CODE=403 GH_TOKEN=ambient-pat)"
+all_output+="$out"$'\n'
+assert_contains 'azure 403: activation fails' "$out" 'rc=1'
+assert_contains 'azure 403: says Key Vault refused the identity and what to grant' "$out" \
+  'Key Vault refused the managed identity (HTTP 403); grant it get on secrets'
+assert_contains 'azure 403: no fallback to the ambient token' "$out" 'GH_TOKEN=github-app-auth-failed-no-token'
+assert_equal 'azure 403: a final answer is not retried' \
+  "$(grep -c '^kv$' "${log_dir}/curl.calls")" 1
+
+out="$(run_activate dep-updater "${azure_env[@]}" FAKE_KV_CODE=404)"
+all_output+="$out"$'\n'
+assert_contains 'azure 404: says the secret was not found' "$out" 'Key Vault secret not found (HTTP 404)'
+
+out="$(run_activate dep-updater "${azure_env[@]}" FAKE_KV_CODE=503)"
+all_output+="$out"$'\n'
+assert_contains 'azure 503: fails after the bounded retries' "$out" 'Key Vault read failed (HTTP 503) after 3 attempts'
+assert_equal 'azure 503: retried exactly the bounded number of times' \
+  "$(grep -c '^kv$' "${log_dir}/curl.calls")" 3
+
+out="$(run_activate dep-updater "${azure_env[@]}" FAKE_IDENTITY_CODE=400)"
+all_output+="$out"$'\n'
+assert_contains 'azure without a managed identity: says so' "$out" 'managed identity token request failed (HTTP 400)'
+
+out="$(run_activate dep-updater "${azure_env[@]}" "FAKE_KV_BODY=${work}/kv-junk.json")"
+all_output+="$out"$'\n'
+assert_contains 'azure: a secret that is not a key is refused' "$out" 'neither a PEM private key nor base64 of one'
+
+out="$(run_activate dep-updater "${azure_env[@]}" AZURE_KEYVAULT_URI=)"
+all_output+="$out"$'\n'
+assert_contains 'azure: a missing vault URI fails clearly' "$out" \
+  'AZURE_KEYVAULT_URI must be https://<vault>.vault.azure.net/'
+out="$(run_activate dep-updater "${azure_env[@]}" 'AZURE_KEYVAULT_URI=https://evil.example/"')"
+all_output+="$out"$'\n'
+assert_contains 'azure: a vault URI that could inject curl config is refused' "$out" \
+  'AZURE_KEYVAULT_URI must be https://'
+assert_equal 'azure: nothing is requested for a refused vault URI' "$(wc -c <"${log_dir}/curl.calls" | tr -d ' ')" 0
+out="$(run_activate dep-updater "${azure_env[@]}" AZURE_KEYVAULT_SECRET_NAME=)"
+all_output+="$out"$'\n'
+assert_contains 'azure: a missing secret name fails clearly' "$out" 'AZURE_KEYVAULT_SECRET_NAME is missing'
+out="$(run_activate dep-updater "${azure_env[@]}" 'AZURE_KEYVAULT_SECRET_NAME=a/../b')"
+all_output+="$out"$'\n'
+assert_contains 'azure: a secret name with a path is refused' "$out" \
+  'AZURE_KEYVAULT_SECRET_NAME is missing or has unexpected characters'
+
+printf '\n=== behavioural: refresh and deactivate ===\n'
+# refresh_in_subshell <min_ttl_s> [VAR=value ...]
+refresh_in_subshell() {
+  local -r min_ttl="$1"
+  shift
+  : >"${log_dir}/mint.cfg"
+  # shellcheck disable=SC2016  # the script body is for the inner bash: its expansions must not run here
+  "${clean_env[@]}" GITHUB_APP_TOKEN_MIN_TTL_S="$min_ttl" "$@" \
+    bash -c '
+      source "$1"
+      rc=0
+      github_app_auth_refresh || rc=$?
+      printf "rc=%s\nGH_TOKEN=%s\n" "$rc" "${GH_TOKEN:-}"
+    ' _ "$lib" 2>&1
+}
+now="$(date +%s)"
+out="$(refresh_in_subshell 1200 GH_TOKEN=old-token)"
+assert_contains 'refresh: does nothing when App auth was never activated' "$out" 'GH_TOKEN=old-token'
+assert_equal 'refresh: and makes no request when inactive' "$(wc -c <"${log_dir}/mint.cfg" | tr -d ' ')" 0
+out="$(refresh_in_subshell 1200 "${local_env[@]}" GH_TOKEN=old-token GITHUB_APP_AUTH_ACTIVE=1 \
+  GITHUB_APP_AUTH_JOB=dep-updater "GITHUB_APP_TOKEN_EXPIRES_AT=$(( now + 3000 ))")"
+assert_contains 'refresh: keeps a token with plenty of life left' "$out" 'GH_TOKEN=old-token'
+assert_equal 'refresh: and makes no request while the token is fresh' "$(wc -c <"${log_dir}/mint.cfg" | tr -d ' ')" 0
+out="$(refresh_in_subshell 1200 "${local_env[@]}" GH_TOKEN=old-token GITHUB_APP_AUTH_ACTIVE=1 \
+  GITHUB_APP_AUTH_JOB=dep-updater "GITHUB_APP_TOKEN_EXPIRES_AT=$(( now + 60 ))")"
+all_output+="$out"$'\n'
+assert_contains 're-mint: a token close to expiry is replaced' "$out" 'GH_TOKEN=ghs_faketoken'
+assert_contains 're-mint: a fresh installation token was requested' "$(cat "${log_dir}/mint.cfg")" 'access_tokens'
+out="$(refresh_in_subshell 1200 "${local_env[@]}" "GITHUB_APP_PRIVATE_KEY_FILE=${work}/missing.pem" GH_TOKEN=old-token \
+  GITHUB_APP_AUTH_ACTIVE=1 GITHUB_APP_AUTH_JOB=dep-updater "GITHUB_APP_TOKEN_EXPIRES_AT=$(( now + 60 ))")"
+all_output+="$out"$'\n'
+assert_contains 're-mint: a failed re-mint is reported as a failure' "$out" 'rc=1'
+assert_contains 're-mint: a failed re-mint keeps the previous still-valid token' "$out" 'GH_TOKEN=old-token'
+out="$(refresh_in_subshell abc "${local_env[@]}" GITHUB_APP_AUTH_ACTIVE=1 GITHUB_APP_AUTH_JOB=dep-updater)"
+assert_contains 'refresh: a non-numeric minimum TTL is refused' "$out" \
+  'GITHUB_APP_TOKEN_MIN_TTL_S must be a non-negative integer'
+# shellcheck disable=SC2016  # the script body is for the inner bash: its expansions must not run here
+out="$(env bash -c 'source "$1"; export GH_TOKEN=t GITHUB_APP_AUTH_ACTIVE=1; github_app_auth_deactivate
+  printf "[%s][%s]" "${GH_TOKEN:-}" "${GITHUB_APP_AUTH_ACTIVE:-}"' _ "$lib" 2>&1)"
+assert_contains 'deactivate: clears the token and the activation state' "$out" '[][]'
+
+printf '\n=== behavioural: Key Vault host, attempts and parsing ===\n'
+out="$(run_activate dep-updater "${azure_env[@]}" AZURE_KEYVAULT_URI=https://vault.azure.net.evil.example/)"
+all_output+="$out"$'\n'
+assert_contains 'azure: a look-alike vault host is refused' "$out" \
+  'AZURE_KEYVAULT_URI must be https://<vault>.vault.azure.net/'
+assert_equal 'azure: no bearer token is even requested for a look-alike host' \
+  "$(wc -c <"${log_dir}/curl.calls" | tr -d ' ')" 0
+out="$(run_activate dep-updater "${azure_env[@]}" AZURE_KEYVAULT_URI=https://example-vault.vault.azure.cn/)"
+all_output+="$out"$'\n'
+assert_contains 'azure: the Key Vault host of another Azure cloud is accepted' "$out" 'GH_TOKEN=ghs_faketoken'
+out="$(run_activate dep-updater "${azure_env[@]}" FAKE_KV_CODE=400)"
+all_output+="$out"$'\n'
+assert_contains 'azure 400: a final answer reports the one attempt that ran' "$out" 'HTTP 400) after 1 attempt'
+assert_not_contains 'azure 400: it does not claim three attempts' "$out" 'attempts'
+out="$(run_activate dep-updater "${azure_env[@]}" 'FAKE_KV_CODES=503 FAIL FAIL')"
+all_output+="$out"$'\n'
+assert_contains 'azure: a final transport failure does not report the earlier 503' "$out" \
+  'Key Vault read failed (HTTP none) after 3 attempts'
+out="$(run_activate dep-updater "${azure_env[@]}" 'FAKE_KV_CODES=503 503 200')"
+all_output+="$out"$'\n'
+assert_contains 'azure: a transient failure followed by success works' "$out" 'GH_TOKEN=ghs_faketoken'
+assert_equal 'azure: and took exactly the three Key Vault calls' "$(grep -c '^kv$' "${log_dir}/curl.calls")" 3
+out="$(refresh_in_subshell 0900 "${local_env[@]}" GH_TOKEN=old-token GITHUB_APP_AUTH_ACTIVE=1 \
+  GITHUB_APP_AUTH_JOB=dep-updater "GITHUB_APP_TOKEN_EXPIRES_AT=$(( now + 1800 ))")"
+assert_contains 'refresh: 0900 is read as decimal seconds, so 1800 s left is enough' "$out" 'GH_TOKEN=old-token'
+assert_equal 'refresh: and no request is made' "$(wc -c <"${log_dir}/mint.cfg" | tr -d ' ')" 0
+out="$(refresh_in_subshell 0900 "${local_env[@]}" GH_TOKEN=old-token GITHUB_APP_AUTH_ACTIVE=1 \
+  GITHUB_APP_AUTH_JOB=dep-updater "GITHUB_APP_TOKEN_EXPIRES_AT=$(( now + 600 ))")"
+all_output+="$out"$'\n'
+assert_contains 'refresh: with less than 0900 s left it re-mints' "$out" 'GH_TOKEN=ghs_faketoken'
+out="$(run_activate dep-updater "${local_env[@]}" \
+  'GITHUB_APP_PERMISSIONS_DEP_UPDATER={"issues":"write"} {"contents":"read"}')"
+all_output+="$out"$'\n'
+assert_contains 'permissions: two JSON objects in one setting are refused' "$out" \
+  'is not a JSON object of read|write|admin values'
+assert_equal 'permissions: and nothing is requested from GitHub' "$(wc -c <"${log_dir}/mint.cfg" | tr -d ' ')" 0
+
+printf '\n=== behavioural: secret-audit and the token broker ===\n'
+out="$(run_activate secret-audit "${local_env[@]}" GH_TOKEN=ambient-pat)"
+all_output+="$out"$'\n'
+assert_contains 'secret-audit: the shared source does not apply to it' "$out" \
+  'NOTE: GITHUB_APP_AUTH_DISABLED job=secret-audit'
+assert_contains 'secret-audit: so it keeps the operator token' "$out" 'GH_TOKEN=ambient-pat'
+assert_equal 'secret-audit: and nothing is requested from GitHub' "$(wc -c <"${log_dir}/mint.cfg" | tr -d ' ')" 0
+out="$(run_activate secret-audit "${local_env[@]}" GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT=local)"
+all_output+="$out"$'\n'
+assert_contains 'secret-audit: a source named for it runs it under the App' "$out" 'GH_TOKEN=ghs_faketoken'
+out="$(run_activate dep-updater GITHUB_APP_TOKEN_BROKER=https://broker.example GH_TOKEN=ambient-pat)"
+all_output+="$out"$'\n'
+assert_contains 'broker: with no key source it is still an error, not "disabled"' "$out" \
+  'GITHUB_APP_TOKEN_BROKER is not supported yet'
+assert_not_contains 'broker: the run does not silently continue as the operator' "$out" 'GITHUB_APP_AUTH_DISABLED'
+assert_contains 'broker: activation fails' "$out" 'rc=1'
+assert_not_contains 'broker: the ambient operator token does not survive the refusal' "$out" 'GH_TOKEN=ambient-pat'
+assert_contains 'broker: gh is left with the fail-closed placeholder token' "$out" \
+  'GH_TOKEN=github-app-auth-failed-no-token'
+
+printf '\n=== behavioural: per-job override, pacing scope and git transport ===\n'
+out="$(run_activate secret-audit "${local_env[@]}" GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT= GH_TOKEN=ambient-pat)"
+all_output+="$out"$'\n'
+assert_contains 'override: an empty per-job source keeps that job on the operator login' "$out" \
+  'NOTE: GITHUB_APP_AUTH_DISABLED'
+assert_contains 'override: and leaves its token alone' "$out" 'GH_TOKEN=ambient-pat'
+out="$(run_activate dep-updater "${local_env[@]}" GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT= GH_TOKEN=ambient-pat)"
+all_output+="$out"$'\n'
+assert_contains 'override: another job is unaffected by that override' "$out" 'GH_TOKEN=ghs_faketoken'
+out="$(run_activate dep-updater GITHUB_APP_SECRET_SOURCE=local GITHUB_APP_SECRET_SOURCE_DEP_UPDATER=azure-keyvault \
+  GITHUB_APP_ID=1234 GITHUB_APP_INSTALLATION_ID=4242)"
+all_output+="$out"$'\n'
+assert_contains 'override: a per-job source replaces the shared one' "$out" 'source=azure-keyvault'
+out="$(run_activate dep-updater "${local_env[@]}")"
+all_output+="$out"$'\n'
+assert_contains 'pacing: the shared state is scoped to the installation' "$out" \
+  "STATE_DIR=${work}/home/scratch/repository-helpers/github-api-state/app-4242"
+out="$(run_activate dep-updater "${local_env[@]}" GITHUB_API_STATE_DIR=/custom/state)"
+all_output+="$out"$'\n'
+assert_contains 'pacing: an explicit state directory is respected' "$out" 'STATE_DIR=/custom/state'
+
+out="$(run_activate dep-updater "${local_env[@]}" FAKE_GH_MODE=flaky)"
+all_output+="$out"$'\n'
+assert_contains 'mint: a 503 from GitHub is retried and the third answer is used' "$out" 'GH_TOKEN=ghs_faketoken'
+assert_equal 'mint: exactly three installation token requests were made' "$(grep -c '^mint$' "${log_dir}/curl.calls")" 3
+out="$(run_activate dep-updater "${local_env[@]}" FAKE_GH_MODE=refuse)"
+all_output+="$out"$'\n'
+assert_contains 'mint: a refusal names the HTTP status' "$out" 'HTTP 401'
+assert_equal 'mint: a 401 is final and is not retried' "$(grep -c '^mint$' "${log_dir}/curl.calls")" 1
+out="$(run_activate dep-updater "${local_env[@]}" FAKE_GH_MODE=empty-token GH_TOKEN=ambient-pat)"
+all_output+="$out"$'\n'
+assert_contains 'empty token: an empty installation token is refused' "$out" 'installation token response had no token'
+assert_not_contains 'empty token: App auth is not marked active' "$out" 'ACTIVE=1'
+assert_contains 'empty token: the ambient token is replaced by the fail-closed placeholder' "$out" \
+  'GH_TOKEN=github-app-auth-failed-no-token'
+out="$(run_activate dep-updater "${local_env[@]}" 'GITHUB_APP_PERMISSIONS_DEP_UPDATER={}')"
+all_output+="$out"$'\n'
+assert_contains 'permissions: an empty object is refused, so it never mints an unnarrowed token' "$out" \
+  'is not a JSON object of read|write|admin values'
+assert_equal 'permissions: and nothing is requested from GitHub for it' "$(wc -c <"${log_dir}/mint.cfg" | tr -d ' ')" 0
+
+# An operator's global git config carrying a GitHub-scoped Authorization header (what actions/checkout writes into
+# a runner's repository config, and what a developer may have in ~/.gitconfig). The probe runs in an empty
+# directory, so no repository config of the machine running the test can leak into the result.
+operator_gitconfig="${work}/operator-gitconfig"
+printf '[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic not-a-real-credential\n' \
+  >"$operator_gitconfig"
+printf '[http "https://github.com/octo/widget"]\n\textraheader = AUTHORIZATION: basic repo-scoped-credential\n' \
+  >>"$operator_gitconfig"
+mkdir -p "${work}/probe-dir"
+
+# git_probe [VAR=value ...]: activate twice (the second is the refresh path), then read git's effective config.
+git_probe() {
+  # shellcheck disable=SC2016  # the script body is for the inner bash: its expansions must not run here
+  "${clean_env[@]}" "${local_env[@]}" "GIT_CONFIG_GLOBAL=${operator_gitconfig}" "$@" bash -c '
+    source "$1"
+    cd "$2" || exit 1
+    github_app_auth_activate dep-updater >/dev/null 2>&1
+    github_app_auth_activate dep-updater >/dev/null 2>&1
+    git config --get-all url.https://github.com/.insteadOf
+    git config --get-all credential.https://github.com.helper
+    git config --get user.name
+    # --get-all lists the operator header first and the reset entry (an empty value) last. A command
+    # substitution would strip that trailing empty line, so the list is read through awk.
+    git config --get-all http.https://github.com/.extraheader \
+      | awk "{ last = \$0 } END { printf \"extraheader entries=%d last=[%s]\\n\", NR, last }"
+    git config --get-all http.https://github.com/octo/widget.extraheader \
+      | awk "{ last = \$0 } END { printf \"repo-scoped entries=%d last=[%s]\\n\", NR, last }"
+    printf "count=%s prompt=%s\n" "$GIT_CONFIG_COUNT" "$GIT_TERMINAL_PROMPT"
+  ' _ "$lib" "${work}/probe-dir" 2>&1
+}
+out="$(git_probe GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=preset-user)"
+assert_contains 'git: SSH remotes of github.com are rewritten to HTTPS (scp form)' "$out" 'git@github.com:'
+assert_contains 'git: SSH remotes of github.com are rewritten to HTTPS (ssh:// form)' "$out" 'ssh://git@github.com/'
+assert_contains 'git: the credential helper is gh, answering with GH_TOKEN' "$out" '!gh auth git-credential'
+assert_contains 'git: earlier credential helpers (a keychain login) are reset first' "$out" $'github.com/\n\n!gh'
+assert_contains 'git: a caller'"'"'s own GIT_CONFIG_* entry is kept' "$out" 'preset-user'
+assert_contains 'git: the operator header is still configured, so the reset has something to override' "$out" \
+  'extraheader entries=2'
+assert_contains 'git: the last extraheader entry is the empty reset, which drops every earlier Authorization header' \
+  "$out" 'last=[]'
+assert_contains 'git: a repository-scoped header of the operator is configured too' "$out" 'repo-scoped entries=2'
+assert_contains 'git: and its last entry is also an empty reset, so the more specific section cannot win' \
+  "$out" 'repo-scoped entries=2 last=[]'
+assert_contains 'git: entries are added once, even when activation runs again (refresh)' "$out" 'count=7 prompt=0'
+
+printf '\n=== behavioural: entry points ===\n'
+for print_case in \
+  "scripts/secret-audit-batch-run|SECRET_AUDIT_BATCH_SKIP_ENV_FILE=1" \
+  "scripts/dep-updater-batch-run|DEP_UPDATER_BATCH_SKIP_ENV_FILE=1" \
+  "scripts/github-repo-lint|GITHUB_REPO_LINT_SKIP_ENV_FILE=1"; do
+  print_script="${print_case%%|*}"
+  print_skip="${print_case#*|}"
+  print_args=(--print)
+  if [[ "$print_script" == 'scripts/github-repo-lint' ]]; then
+    print_args=(--enforcer --print)
+  fi
+  rc=0
+  out="$(env REPO_HELPERS_TEST_MODE=1 "$print_skip" GITHUB_APP_SECRET_SOURCE=bogus DEP_UPDATER_SMTP_HOST=localhost \
+    DEP_UPDATER_REPORT_TO=ops@example.com DEP_UPDATER_REPORT_FROM=bot@example.com GITHUB_API_PACING=0 \
+    timeout 120 "${rh_root}/${print_script}" "${print_args[@]}" 2>&1)" || rc=$?
+  assert_equal "${print_script} --print succeeds even with an invalid App source" "$rc" 0
+  assert_not_contains "${print_script} --print never tries to authenticate" "$out" 'GITHUB_APP_AUTH'
+done
+batch_work_anchor='^  batch_run_git_fetch_all \|\|'
+for entry_case in \
+  "scripts/dep-updater-batch-run|timer_singleton_acquire_lock|github_app_auth_activate|${batch_work_anchor}" \
+  "scripts/secret-audit-batch-run|timer_singleton_acquire_lock|github_app_auth_activate|^    batch_load_scoped_repos$" \
+  "scripts/github-repo-lint|^  timer_singleton_acquire_lock|github_app_auth_activate|^    enforcer_run_checks \|\|"; do
+  IFS='|' read -r entry_script lock_pat act_pat work_pat <<<"$entry_case"
+  lock_line="$(grep -nE "$lock_pat" "${rh_root}/${entry_script}" | tail -n 1 | cut -d: -f1 || true)"
+  act_line="$(grep -nE "$act_pat" "${rh_root}/${entry_script}" | tail -n 1 | cut -d: -f1 || true)"
+  work_line="$(grep -nE "$work_pat" "${rh_root}/${entry_script}" | tail -n 1 | cut -d: -f1 || true)"
+  if [[ -n "$lock_line" && -n "$act_line" && -n "$work_line" ]] \
+    && (( lock_line < act_line && act_line < work_line )); then
+    pass_case "${entry_script} takes its singleton lock, then activates App auth, then starts the work"
+  else
+    fail_case "${entry_script} lock=${lock_line:-?} activate=${act_line:-?} work=${work_line:-?}"
+  fi
+done
+refresh_calls="$(grep -c -E '^[[:space:]]+dep_updater_refresh_app_token ' "${rh_root}/scripts/dep-updater" || true)"
+if (( refresh_calls == 3 )); then
+  pass_case 'dep-updater renews the token at the head of its CI-wait and both merge-wait loops'
+else
+  fail_case "dep-updater renews the token at its wait loops (found ${refresh_calls} call sites, want exactly 3)"
+fi
+audit_fn_src="$(awk '/^rp_check_one_repo\(\)/,/^}$/' "${rh_root}/scripts/lib/repo-practices")"
+if grep_q_all 'github_app_auth_refresh' <<<"$audit_fn_src"; then
+  pass_case 'the org audit renews the token before each repository'
+else
+  fail_case 'the org audit renews the token before each repository'
+fi
+# The org audit runs as a child process of the enforcer, so the library must be loaded by the checker itself.
+enforcer_src="$(awk '/^enforcer_require_libs\(\)/,/^}$/' "${rh_root}/scripts/github-repo-lint")"
+assert_not_contains 'the enforcer loads the App-auth library at the top of the script, not only in its timer wrapper' \
+  "$enforcer_src" 'github-app-auth'
+assert_contains 'github-repo-lint sources the App-auth library before the audit library' \
+  "$(sed -n '1,40p' "${rh_root}/scripts/github-repo-lint")" 'lib/github-app-auth'
+assert_contains 'dep-updater-batch-run skips the operator-credential expiry line under App auth' \
+  "$(rg -n 'GITHUB_APP_AUTH_ACTIVE' "${rh_root}/scripts/dep-updater-batch-run")" 'GITHUB_APP_AUTH_ACTIVE:-0}" != '"'1'"
+# A token that cannot be renewed during a wait must leave the run's open PRs for retry, not close them.
+cleanup_src="$(awk '/^cleanup_on_error\(\)/,/^}$/' "${rh_root}/scripts/dep-updater")"
+assert_contains 'dep-updater: a failed token refresh keeps the run'"'"'s PRs open for retry' \
+  "$(printf '%s' "$cleanup_src" | awk '/leave_prs_open=1/{exit} {print}')" 'GitHub App token refresh failed'
+assert_contains 'dep-updater: the refresh helper dies with the message the keep-open pattern matches' \
+  "$(awk '/^dep_updater_refresh_app_token\(\)/,/^}$/' "${rh_root}/scripts/dep-updater")" \
+  'GitHub App token refresh failed'
+# The batch child's own preflight must not call GET /user, which an installation token cannot read.
+auth_prereqs_src="$(awk '/^check_auth_prereqs\(\)/,/^}/' "${rh_root}/scripts/dep-updater")"
+app_branch="$(printf '%s\n' "$auth_prereqs_src" \
+  | awk '/GITHUB_APP_AUTH_ACTIVE/{on=1} on{print} /return 0/{if(on) exit}')"
+assert_contains 'dep-updater preflight: under App auth it probes the installation repositories' "$app_branch" \
+  'installation/repositories'
+assert_not_contains 'dep-updater preflight: under App auth it does not call GET /user' "$app_branch" 'api user'
+assert_not_contains 'dep-updater preflight: under App auth it does not rewrite the user git config' "$app_branch" \
+  'auth setup-git'
+# Run the real function with a stubbed gh runner for each answer the installation endpoint can give.
+for probe_case in '3|ok' '0|zero' 'x|junk' '|empty'; do
+  probe_value="${probe_case%%|*}"
+  probe_name="${probe_case#*|}"
+  probe_out="$(
+    # shellcheck disable=SC1090
+    source <(printf '%s\n' "$auth_prereqs_src")
+    # shellcheck disable=SC2317,SC2329  # stubs called by the sourced check_auth_prereqs, which shellcheck cannot see
+    log() { printf 'log: %s\n' "$*"; }
+    # shellcheck disable=SC2317,SC2329  # same
+    die() { printf 'die: %s\n' "$*"; exit 9; }
+    # shellcheck disable=SC2317,SC2329  # same
+    dep_runner_gh_stdout() { printf '%s' "$FAKE_TOTAL"; }
+    # shellcheck disable=SC2317,SC2329  # same
+    dep_runner_gh() { printf 'gh-called: %s\n' "$*"; }
+    FAKE_TOTAL="$probe_value" GITHUB_APP_AUTH_ACTIVE=1 check_auth_prereqs 2>&1
+    printf 'rc=%s\n' "$?"
+  )" || true
+  case "$probe_name" in
+    ok)
+      assert_contains 'dep-updater preflight: an installation with repositories passes' "$probe_out" 'rc=0'
+      assert_contains 'dep-updater preflight: and says it is an installation' "$probe_out" \
+        'GitHub App installation (3 repositories)'
+      assert_not_contains 'dep-updater preflight: and leaves the global git config alone' "$probe_out" \
+        'gh-called' ;;
+    *)
+      assert_contains "dep-updater preflight: a ${probe_name} answer is refused" "$probe_out" \
+        "die: 'gh' is not authenticated as a GitHub App installation" ;;
+  esac
+done
+
+# A failed activation is reported by the job's normal failure path, and the work never starts (static checks:
+# the three entry points are exercised end to end by their own suites with App auth off).
+for report_case in \
+  "scripts/dep-updater-batch-run|app_auth_failed=1|batch FAILED" \
+  "scripts/secret-audit-batch-run|app_auth_failed=1|send_report" \
+  "scripts/github-repo-lint|run_exit=2|enforcer_send_report"; do
+  IFS='|' read -r report_script report_flag report_sender <<<"$report_case"
+  report_src="$(cat "${rh_root}/${report_script}")"
+  assert_contains "${report_script}: a failed activation is recorded as a failed run" "$report_src" "$report_flag"
+  assert_contains "${report_script}: and still reaches the report sender" "$report_src" "$report_sender"
+  assert_not_contains "${report_script}: and no longer dies before the report" "$report_src" \
+    'die "GitHub App authentication failed'
+done
+assert_not_contains 'github-repo-lint: no enforcer_die on a failed activation' \
+  "$(cat "${rh_root}/scripts/github-repo-lint")" 'enforcer_die "GitHub App authentication failed'
+# The audit records the refresh failure as a repository entry, the dep-updater worker as a timing row.
+assert_contains 'the org audit records a failed token refresh as a failure of that repository' \
+  "$audit_fn_src" "rp_log_fail 'GitHub App token refresh failed; repository not checked'"
+worker_src="$(awk '/^batch_all_process_repo\(\)/,/^}$/' "${rh_root}/scripts/dep-updater")"
+assert_contains 'the dep-updater worker records a timing row for a failed token refresh' \
+  "$(printf '%s\n' "$worker_src" | awk '/github_app_auth_refresh/{on=1} on{print} /\.done/{if(on) exit}')" \
+  'batch_all_record_timing'
+# The merge wait checks its deadline before it tries to renew the token.
+merge_wait_src="$(awk '/^merge_pr_via_gh_single\(\)/,/^}$/' "${rh_root}/scripts/dep-updater")"
+deadline_pos="$(printf '%s\n' "$merge_wait_src" | grep -n 'now_epoch >= deadline' | head -n 1 | cut -d: -f1 || true)"
+renew_pos="$(printf '%s\n' "$merge_wait_src" \
+  | grep -n "refresh_app_token 'during the merge wait'" | head -n 1 | cut -d: -f1 || true)"
+if [[ -n "$deadline_pos" && -n "$renew_pos" ]] && (( deadline_pos < renew_pos )); then
+  pass_case 'the merge wait checks its deadline before it renews the token'
+else
+  fail_case "the merge wait checks its deadline before it renews (deadline=${deadline_pos:-?}, renew=${renew_pos:-?})"
+fi
+
+# The failure branch of the per-repository refresh in dep-updater's batch-all worker.
+refresh_prefix="${work}/worker"
+out="$(
+  # shellcheck disable=SC1090
+  source <(awk '/^batch_all_process_repo\(\)/,/^}$/' "${rh_root}/scripts/dep-updater")
+  # shellcheck disable=SC2317,SC2329  # stub invoked by the sourced batch_all_process_repo, which shellcheck cannot see
+  github_app_auth_refresh() { return 1; }
+  # shellcheck disable=SC1090
+  source <(awk '/^batch_all_now_ms\(\)/,/^}$/' "${rh_root}/scripts/dep-updater")
+  # shellcheck disable=SC1090
+  source <(awk '/^batch_all_record_timing\(\)/,/^}$/' "${rh_root}/scripts/dep-updater")
+  # shellcheck disable=SC2317,SC2329  # stub invoked by the sourced batch_all_record_timing
+  log() { printf '%s\n' "$*"; }
+  batch_all_process_repo $'octo/widget\t' "$refresh_prefix" '' '' 2>&1
+  printf 'timing=%s\n' "$(cut -f1,2 "${refresh_prefix}.timing" 2>/dev/null || printf missing)"
+  printf 'exit_file=%s\n' "$(cat "${refresh_prefix}.exit" 2>/dev/null || printf missing)"
+  printf 'summary=%s\n' "$(cat "${refresh_prefix}.summary" 2>/dev/null || printf missing)"
+  printf 'done=%s\n' "$([[ -e "${refresh_prefix}.done" ]] && printf yes || printf no)"
+)"
+assert_contains 'dep-updater worker: a failed token refresh records exit 1 for the repository' "$out" 'exit_file=1'
+assert_contains 'dep-updater worker: and names it in the batch summary' "$out" \
+  'summary=widget: GitHub App token refresh failed'
+assert_contains 'dep-updater worker: and records a failed timing row for the repository' "$out" $'timing=widget\tfailed'
+assert_not_contains 'dep-updater worker: with no missing-helper error from the failure path' "$out" 'command not found'
+assert_contains 'dep-updater worker: and marks the worker done so the batch folds the result' "$out" 'done=yes'
+
+printf '\n=== behavioural: no secret is left in the runner capture files ===\n'
+# scan_runner_captures <VAR=value ...>: activates, then counts runner session files that still hold a secret.
+scan_runner_captures() {
+  local session jwt_signature
+  local -r secret_pattern='ghs_faketoken|BEGIN [A-Z ]*PRIVATE KEY|fake-azure-access-token|Bearer'
+  session="$(mktemp -d "${work}/runner-session.XXXXXX")"
+  # shellcheck disable=SC2016  # the script body is for the inner bash: its expansions must not run here
+  "${clean_env[@]}" RUNNER_SESSION_DIR="$session" "$@" \
+    bash -c 'source "$1"; github_app_auth_activate dep-updater >/dev/null 2>&1; printf "%s" "$GH_TOKEN"' _ "$lib" \
+    >"${work}/scan-token.out"
+  # The JWT the mint sent in this activation (its signature part is the secret one), searched for without echoing it,
+  # in base64url form (as sent) and in the standard base64 form the runner's openssl capture holds.
+  jwt_signature="$(tail -n 1 "${log_dir}/mint.jwt")"
+  jwt_signature="${jwt_signature##*.}"
+  printf 'token=%s files_with_secrets=%s files=%s jwt_in_files=%s jwt_known=%s' "$(cat "${work}/scan-token.out")" \
+    "$(grep -rlE "$secret_pattern" "$session" | wc -l | tr -d ' ')" \
+    "$(find "$session" -type f | wc -l | tr -d ' ')" \
+    "$(grep -rlF -e "$jwt_signature" -e "$(printf '%s' "$jwt_signature" | tr '_-' '/+')" "$session" \
+      | wc -l | tr -d ' ')" \
+    "$([[ ${#jwt_signature} -gt 100 ]] && printf yes || printf no)"
+}
+out="$(scan_runner_captures "${local_env[@]}")"
+assert_contains 'local: activation worked for the capture scan' "$out" 'token=ghs_faketoken'
+assert_contains 'local: no runner capture file still holds a secret' "$out" 'files_with_secrets=0'
+assert_contains 'local: the scan knew the JWT of that activation' "$out" 'jwt_known=yes'
+assert_contains 'local: no runner capture file holds that JWT' "$out" 'jwt_in_files=0'
+out="$(scan_runner_captures "${azure_env[@]}")"
+assert_contains 'azure: activation worked for the capture scan' "$out" 'token=ghs_faketoken'
+assert_contains 'azure: no runner capture file still holds a secret' "$out" 'files_with_secrets=0'
+assert_contains 'azure: no runner capture file holds the JWT of that activation' "$out" 'jwt_in_files=0'
+if [[ "$out" =~ files=([0-9]+) ]] && (( BASH_REMATCH[1] > 0 )); then
+  pass_case 'azure: the scan really looked at runner capture files'
+else
+  fail_case 'azure: the scan really looked at runner capture files'
+fi
+
+printf '\n=== behavioural: nothing secret is ever printed ===\n'
+assert_not_contains 'no output contains PEM material' "$all_output" 'BEGIN'
+assert_not_contains 'no output contains the Key Vault bearer token' "$all_output" 'fake-azure-access-token'
+assert_not_contains 'no output contains the JWT' "$all_output" "$jwt_sig"
+assert_not_contains 'no output mentions the base64 key bytes' "$all_output" "$(head -c 40 "${work}/key.b64")"
+
+assert_equal 'gh was never called by any scenario above (the mint, refresh and Key Vault paths do not use it)' \
+  "$(cat "${log_dir}/gh.ever" 2>/dev/null | wc -c | tr -d ' ')" 0
+
+test_summary
