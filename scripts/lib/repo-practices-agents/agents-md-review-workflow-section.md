@@ -1,8 +1,8 @@
 <!--
 Snippet for the "review workflow" section of a consumer's AGENTS.md (repository-helpers#936). An agent in a
 consumer repo reads that repo's AGENTS.md, not the helpers' rules, so the commands that keep it inside the review
-loop have to be there. The agent-bootstrap check SUGGESTs this block when AGENTS.md names none of the helpers'
-review commands; it never edits a non-empty AGENTS.md, so add it by hand and keep the command names.
+loop have to be there. The agent-bootstrap check SUGGESTs this block when AGENTS.md does not name all of the
+helpers' review commands (merge-stack, reply-thread or reply-comment, pre-pr-checks); it never edits a non-empty AGENTS.md, so add it by hand and keep the command names.
 -->
 
 ## Review workflow
