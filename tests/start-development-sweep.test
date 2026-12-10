@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Tests for scripts/dev/start-development against throwaway git repositories (no network):
+#   #947: --refresh exits non-zero with one ERROR: REFRESH_FETCH_FAILED line when the fetch of main fails.
+#   #949: a brand-new branch with no commits is never swept as "merged into main", with or without a worktree.
+# A fake gh answers "no PR" and the stacking marker is the org default, so nothing leaves the machine.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+work="$(mktemp -d)"
+readonly work
+trap 'rm -rf "$work"' EXIT
+
+readonly git_id=(-c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false)
+
+# The script under test runs from a copy of scripts/ inside the fixture checkout, like merge-stack's tests do,
+# so its own relative library paths resolve and the main checkout is the fixture.
+fixture="${work}/repo"
+origin="${work}/origin.git"
+mkdir -p "${fixture}/.github"
+cp -R "${script_dir}/../scripts" "${fixture}/scripts"
+printf 'gh-stack\n' >"${fixture}/.github/stacking-tool"
+git -C "$fixture" init --quiet --initial-branch=main
+git -C "$fixture" remote add origin "https://github.com/example/fixture.git"
+git -C "$fixture" add .
+git -C "$fixture" "${git_id[@]}" commit --quiet -m base
+git clone --quiet --bare "$fixture" "$origin"
+# The fixture's origin URL is rewritten to the local bare repository, so a fetch works offline; a case that
+# needs a failing fetch points the rewrite at a path that does not exist.
+git -C "$fixture" config "url.${origin}.insteadOf" "https://github.com/example/fixture.git"
+git -C "$fixture" fetch --quiet origin main
+
+fake_bin="${work}/bin"
+mkdir -p "$fake_bin"
+cat >"${fake_bin}/gh" <<'STUB'
+#!/usr/bin/env bash
+# No pull request exists for any branch; every other gh call is a no-op.
+case " $* " in
+  *' pr list '*) printf 'NOT_FOUND\n' ;;
+esac
+exit 0
+STUB
+chmod +x "${fake_bin}/gh"
+
+# run_sd <args...> — run the fixture's start-development, print its output and EXIT=<status>.
+run_sd() {
+  local rc=0 out
+  out="$(cd "$fixture" && env PATH="${fake_bin}:${PATH}" HOME="${work}/home" \
+    START_DEVELOPMENT_EMPTY_BRANCH_GRACE_S="${GRACE:-86400}" \
+    bash scripts/dev/start-development "$@" 2>&1)" || rc=$?
+  printf '%s\nEXIT=%d\n' "$out" "$rc"
+}
+status_of() { sed -n 's/^EXIT=//p' <<<"$1"; }
+branch_exists() { git -C "$fixture" show-ref --verify --quiet "refs/heads/$1"; }
+assert_eq() {
+  if [[ "$2" == "$3" ]]; then
+    pass_case "$1"
+  else
+    fail_case "$1 (got '$2', want '$3')"
+  fi
+}
+mkdir -p "${work}/home"
+
+printf '\n=== functional: --refresh with a failing fetch of main (#947) ===\n'
+# Break the fetch by pointing the remote at a path that is not a repository (one rewrite only: two insteadOf
+# entries for the same URL leave git to pick either).
+git -C "$fixture" config --unset "url.${origin}.insteadOf"
+git -C "$fixture" remote set-url origin "${work}/does-not-exist.git"
+out="$(run_sd --refresh)"
+assert_eq 'exits 1 when the fetch of main fails' "$(status_of "$out")" '1'
+assert_contains 'prints one machine-parseable line' "$out" 'remote=origin branch=main reason=failed exit=128'
+assert_eq 'prints it exactly once' "$(grep -c 'ERROR: REFRESH_FETCH_FAILED' <<<"$out")" '1'
+assert_not_contains 'does not go on to set up the service' "$out" 'Running setup-service'
+out_default="$(run_sd --worktree fetchfail-wt --no-interactive)"
+assert_eq 'a non-refresh run still continues with the local main' "$(status_of "$out_default")" '0'
+assert_contains 'and says the fetch failed' "$out_default" 'Fetch of origin main failed'
+git -C "$fixture" worktree remove --force "${fixture}/.worktrees/fetchfail-wt-wt" >/dev/null 2>&1 || true
+git -C "$fixture" branch -D fetchfail-wt-wt >/dev/null 2>&1 || true
+git -C "$fixture" remote set-url origin "https://github.com/example/fixture.git"
+git -C "$fixture" config "url.${origin}.insteadOf" "https://github.com/example/fixture.git"
+out="$(run_sd --refresh)"
+assert_not_contains 'a working fetch is not reported as a failure' "$out" 'REFRESH_FETCH_FAILED'
+
+printf '\n=== functional: a new empty worktree survives a second run (#949) ===\n'
+git -C "$fixture" worktree add --quiet -b young-wt "${fixture}/.worktrees/young-wt" main
+out="$(run_sd --refresh)"
+assert_eq 'the second run does not fail' "$(status_of "$out")" '0'
+assert_eq 'the new worktree directory is still there' "$([[ -d "${fixture}/.worktrees/young-wt" ]] && echo yes || echo no)" 'yes'
+assert_eq 'and so is its branch' "$(branch_exists young-wt && echo yes || echo no)" 'yes'
+assert_contains 'the run says why it kept it' "$out" 'no commits and is new'
+
+printf '\n=== functional: a new empty branch without a worktree survives the orphan sweep (#949) ===\n'
+git -C "$fixture" branch young-orphan main
+out="$(run_sd --refresh)"
+assert_eq 'the new branch is still there' "$(branch_exists young-orphan && echo yes || echo no)" 'yes'
+assert_contains 'the run says why it kept it' "$out" 'Keeping young-orphan (new branch with no commits'
+
+printf '\n=== functional: an old empty branch is still cleaned up ===\n'
+GRACE=1 out="$(sleep 2; GRACE=1 run_sd --refresh)"
+assert_eq 'an empty branch past the grace period is swept as merged' "$(branch_exists young-orphan && echo yes || echo no)" 'no'
+assert_eq 'and so is its worktree' "$([[ -d "${fixture}/.worktrees/young-wt" ]] && echo yes || echo no)" 'no'
+
+printf '\n=== functional: a branch that had commits is cleaned up once merged ===\n'
+git -C "$fixture" branch -q worked main
+git -C "$fixture" worktree add --quiet "${fixture}/.worktrees/worked-wt" worked
+git -C "${fixture}/.worktrees/worked-wt" "${git_id[@]}" commit --quiet --allow-empty -m 'real work'
+git -C "$fixture" merge --quiet --ff-only worked
+out="$(run_sd --refresh)"
+assert_eq 'a branch that had commits and is merged is removed' "$(branch_exists worked && echo yes || echo no)" 'no'
+
+printf '\n=== functional: the grace period can be turned off ===\n'
+git -C "$fixture" branch fresh main
+out="$(GRACE=0 run_sd --refresh)"
+assert_eq 'with the grace period at 0 an empty branch is swept at once' "$(branch_exists fresh && echo yes || echo no)" 'no'
+
+test_summary
