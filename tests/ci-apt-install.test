@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# Tests for scripts/lib/ci-apt-install (#931 CI): refresh the apt lists, check every package has a candidate,
+# repeat a bounded number of times, then install. Deterministic: stub apt-get / apt-cache / sleep on PATH.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+script="${script_dir}/../scripts/lib/ci-apt-install"
+readonly script
+workflows_dir="${script_dir}/../.github/workflows"
+readonly workflows_dir
+
+work="$(mktemp -d)"
+printf 'NAME="Ubuntu"\nVERSION_CODENAME=resolute\n' >"${work}/os-release"
+trap 'rm -rf "$work"' EXIT
+mkdir -p "${work}/bin"
+
+# apt-get logs its arguments, fails `update` while APT_UPDATE_FAIL is set; apt-cache reports a candidate
+# only once `update` has run APT_VISIBLE_AFTER times; sleep records its argument instead of sleeping.
+cat >"${work}/bin/apt-get" <<'STUB'
+#!/usr/bin/env bash
+printf 'apt-get %s\n' "$*" >>"$APT_LOG"
+case " $* " in
+  *' install '*)
+    [[ -z "${APT_INSTALL_FAIL:-}" ]] || exit 100
+    ;;
+  *' update '*)
+    n="$(grep -c 'update' "$APT_LOG" || true)"
+    printf '%s\n' "$n" >"$APT_STATE"
+    [[ -z "${APT_UPDATE_FAIL:-}" ]] || exit 100
+    ;;
+esac
+exit 0
+STUB
+cat >"${work}/bin/apt-cache" <<'STUB'
+#!/usr/bin/env bash
+# Like the real apt-cache, write a long version table after the Candidate line: a reader that stops at the
+# first match would leave this writing to a closed pipe (SIGPIPE, or exit 100 with the real apt-cache).
+[[ -z "${APT_CACHE_FAIL:-}" ]] || exit 100
+if [[ $# -eq 1 ]]; then
+  # `apt-cache policy` with no package: the configured sources. Ubuntu is listed unless APT_NO_UBUNTU is set
+  # and no fallback file has been written yet.
+  printf 'Package files:\n 100 /var/lib/dpkg/status\n 500 https://packages.microsoft.com/ubuntu/26.04/prod resolute/main amd64 Packages\n'
+  if [[ -z "${APT_NO_UBUNTU:-}" || -s "${CI_APT_SOURCES_FILE:-/nonexistent}" ]]; then
+    printf ' 500 %s resolute/main amd64 Packages\n     release v=26.04,o=Ubuntu,a=resolute,n=resolute,l=Ubuntu,c=main,b=amd64\n' "${APT_UBUNTU_URL:-http://archive.ubuntu.com/ubuntu}"
+  fi
+  exit 0
+fi
+n="$(cat "$APT_STATE" 2>/dev/null || echo 0)"
+if [[ -n "${APT_NO_UBUNTU:-}" && ! -s "${CI_APT_SOURCES_FILE:-/nonexistent}" ]]; then
+  n=0
+fi
+if (( n >= ${APT_VISIBLE_AFTER:-1} )); then
+  printf '%s:\n  Installed: (none)\n  Candidate: 1.2.3\n  Version table:\n' "$2"
+else
+  printf '%s:\n  Installed: (none)\n  Candidate: (none)\n  Version table:\n' "$2"
+fi
+for (( i = 0; i < 20000; i++ )); do
+  printf '     1.2.%d 500\n        500 http://archive.example/ubuntu resolute/main amd64 Packages\n' "$i"
+done
+STUB
+cat >"${work}/bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+printf 'sleep %s\n' "$*" >>"$APT_LOG"
+STUB
+chmod +x "${work}/bin/apt-get" "${work}/bin/apt-cache" "${work}/bin/sleep"
+
+# run_case <name> <env assignments...> -- <args...> — print combined output, the log and the exit code.
+run_case() {
+  local -r name="$1"
+  shift
+  local -a env_args=()
+  while [[ "${1:-}" != '--' ]]; do
+    env_args+=("$1")
+    shift
+  done
+  shift
+  : >"${work}/${name}.log"
+  rm -f "${work}/${name}.state"
+  local rc=0 out
+  out="$(env PATH="${work}/bin:${PATH}" APT_LOG="${work}/${name}.log" APT_STATE="${work}/${name}.state" \
+    CI_APT_SUDO= CI_APT_INSTALL_DELAY_S=0 CI_APT_SOURCES_FILE="${work}/${name}.default.sources" \
+    CI_APT_OS_RELEASE="${work}/os-release" "${env_args[@]}" bash "$script" "$@" 2>&1)" || rc=$?
+  printf '%s\nEXIT=%d\n' "$out" "$rc"
+}
+log_of() { cat "${work}/$1.log"; }
+# status_of <run_case output> — the recorded exit status, exactly (EXIT=100 is not EXIT=1).
+status_of() { sed -n 's/^EXIT=//p' <<<"$1"; }
+# assert_eq <label> <actual> <expected> — exact comparison, unlike a substring match on a count.
+assert_eq() {
+  if [[ "$2" == "$3" ]]; then
+    pass_case "$1"
+  else
+    fail_case "$1 (got '$2', want '$3')"
+  fi
+}
+
+printf '\n=== functional: packages visible at once ===\n'
+out="$(run_case ready APT_VISIBLE_AFTER=1 -- ripgrep jq)"
+log="$(log_of ready)"
+assert_eq 'exits 0' "$(status_of "$out")" '0'
+assert_eq 'refreshes the lists once' "$(grep -c 'update' <<<"$log")" '1'
+assert_contains 'installs every package with --yes' "$log" 'install --yes ripgrep jq'
+assert_contains 'every apt-get call carries the timeouts and retries' "$log" \
+  '-o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 -o Acquire::Retries=3 update'
+assert_contains 'the install carries the timeouts and retries too' "$log" \
+  '-o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 -o Acquire::Retries=3 install --yes ripgrep jq'
+assert_not_contains 'does not sleep when the first round works' "$log" 'sleep'
+if [[ "$(grep -n 'update' <<<"$log" | head -1 | cut -d: -f1)" -lt "$(grep -n 'install' <<<"$log" | head -1 | cut -d: -f1)" ]]; then
+  pass_case 'the update runs before the install'
+else
+  fail_case 'the update must run before the install'
+fi
+
+printf '\n=== functional: packages appear on a later round ===\n'
+out="$(run_case late APT_VISIBLE_AFTER=3 CI_APT_INSTALL_DELAY_S=7 -- ripgrep)"
+log="$(log_of late)"
+assert_eq 'exits 0 once the package shows up' "$(status_of "$out")" '0'
+assert_contains 'says what is missing on the first round' "$out" 'NOTE: CI_APT_PACKAGE_NOT_FOUND attempt=1/3 missing=ripgrep'
+assert_contains 'says what is missing on the second round' "$out" 'NOTE: CI_APT_PACKAGE_NOT_FOUND attempt=2/3 missing=ripgrep'
+assert_contains 'waits the configured delay between rounds' "$log" 'sleep 7'
+assert_eq 'installs after the third refresh' "$(grep -c 'update' <<<"$log")" '3'
+assert_eq 'installs once' "$(grep -c 'install' <<<"$log")" '1'
+
+printf '\n=== functional: packages never appear ===\n'
+out="$(run_case never APT_VISIBLE_AFTER=99 -- ripgrep jq)"
+log="$(log_of never)"
+assert_eq 'exits 1' "$(status_of "$out")" '1'
+assert_contains 'prints one machine-parseable failure line' "$out" \
+  'ERROR: CI_APT_INSTALL_FAILED packages=ripgrep jq missing=ripgrep,jq attempts=3'
+assert_not_contains 'never installs' "$log" 'install'
+assert_eq 'refreshes once per attempt' "$(grep -c 'update' <<<"$log")" '3'
+out="$(run_case capped APT_VISIBLE_AFTER=99 CI_APT_INSTALL_ATTEMPTS=2 -- ripgrep)"
+assert_contains 'honours CI_APT_INSTALL_ATTEMPTS' "$out" 'attempts=2'
+
+printf '\n=== functional: a runner with no Ubuntu archive configured gets one written ===\n'
+printf 'NAME="Ubuntu"\nVERSION_CODENAME=resolute\n' >"${work}/os-release"
+printf 'NAME="Mystery"\n' >"${work}/os-release-unknown"
+out="$(run_case restore APT_NO_UBUNTU=1 APT_VISIBLE_AFTER=1 CI_APT_OS_RELEASE="${work}/os-release" \
+  CI_APT_SOURCES_FILE="${work}/restore.sources" -- ripgrep)"
+log="$(log_of restore)"
+assert_eq 'exits 0 once the Ubuntu archive is back' "$(status_of "$out")" '0'
+assert_contains 'says it restored the sources' "$out" 'NOTE: CI_APT_SOURCES_RESTORED'
+assert_contains 'names the suite' "$out" 'suite=resolute'
+assert_contains 'writes the codename into the sources file' "$(cat "${work}/restore.sources")" 'Suites: resolute resolute-updates'
+assert_contains 'writes the security suite too' "$(cat "${work}/restore.sources")" 'Suites: resolute-security'
+assert_contains 'writes a deb822 stanza' "$(cat "${work}/restore.sources")" 'Types: deb'
+assert_eq 'refreshes again after writing the file' "$(grep -c 'update' <<<"$log")" '2'
+assert_eq 'does not sleep, the restore is not a delay' "$(grep -c 'sleep' <<<"$log" || true)" '0'
+assert_contains 'installs afterwards' "$log" 'install --yes ripgrep'
+out="$(run_case norestore APT_VISIBLE_AFTER=99 CI_APT_OS_RELEASE="${work}/os-release" \
+  CI_APT_SOURCES_FILE="${work}/norestore.sources" -- ripgrep)"
+assert_eq 'a runner that has an Ubuntu archive is never rewritten' "$([[ -e "${work}/norestore.sources" ]] && echo yes || echo no)" 'no'
+assert_not_contains 'and says nothing about restoring' "$out" 'CI_APT_SOURCES_RESTORED'
+assert_eq 'and still gives up when the package never shows up' "$(status_of "$out")" '1'
+out="$(run_case mirror APT_VISIBLE_AFTER=99 APT_UBUNTU_URL=http://mirror.example/pool CI_APT_SOURCES_FILE="${work}/mirror.sources" -- ripgrep)"
+assert_not_contains 'a private Ubuntu mirror counts as an Ubuntu archive and is never rewritten' "$out" 'CI_APT_SOURCES_RESTORED'
+assert_eq 'and no sources file is written for it' "$([[ -e "${work}/mirror.sources" ]] && echo yes || echo no)" 'no'
+out="$(run_case writefail APT_NO_UBUNTU=1 APT_VISIBLE_AFTER=99 CI_APT_SUDO=false CI_APT_SOURCES_FILE="${work}/wf.sources" -- ripgrep)"
+assert_contains 'a failed sources write is reported' "$out" 'NOTE: CI_APT_SOURCES_WRITE_FAILED'
+assert_not_contains 'and never reported as restored' "$out" 'CI_APT_SOURCES_RESTORED'
+assert_contains 'and the run still ends with the failure line' "$out" 'reason=no-candidate'
+out="$(run_case unknownrel APT_NO_UBUNTU=1 APT_VISIBLE_AFTER=99 CI_APT_OS_RELEASE="${work}/os-release-unknown" \
+  CI_APT_SOURCES_FILE="${work}/unknown.sources" -- ripgrep)"
+assert_contains 'an unreadable release is noted' "$out" 'NOTE: CI_APT_SOURCES_UNKNOWN_RELEASE'
+assert_eq 'and writes nothing' "$([[ -e "${work}/unknown.sources" ]] && echo yes || echo no)" 'no'
+assert_contains 'and still ends with the failure line' "$out" 'ERROR: CI_APT_INSTALL_FAILED packages=ripgrep missing=ripgrep attempts=3 reason=no-candidate'
+out="$(run_case restoreonce APT_NO_UBUNTU=1 APT_VISIBLE_AFTER=99 CI_APT_OS_RELEASE="${work}/os-release" \
+  CI_APT_SOURCES_FILE="${work}/once.sources" -- ripgrep)"
+assert_eq 'the sources are restored once, not every round' "$(grep -c 'CI_APT_SOURCES_RESTORED' <<<"$out")" '1'
+
+printf '\n=== functional: a failing refresh with usable lists still installs ===\n'
+out="$(run_case stale APT_UPDATE_FAIL=1 APT_VISIBLE_AFTER=0 -- ripgrep)"
+assert_contains 'notes the failed refresh' "$out" 'NOTE: CI_APT_UPDATE_FAILED attempt=1/3'
+assert_contains 'still installs from the lists it has' "$(log_of stale)" 'install --yes ripgrep'
+assert_eq 'exits 0' "$(status_of "$out")" '0'
+
+printf '\n=== functional: apt-cache failing is a missing package, not a crash ===\n'
+out="$(run_case cachefail APT_CACHE_FAIL=1 CI_APT_INSTALL_ATTEMPTS=2 -- ripgrep)"
+assert_contains 'exits 1 with the failure line' "$out" 'ERROR: CI_APT_INSTALL_FAILED packages=ripgrep missing=ripgrep attempts=2'
+assert_not_contains 'never installs' "$(log_of cachefail)" 'install'
+
+printf '\n=== functional: apt-get install itself failing ===\n'
+out="$(run_case installfail APT_INSTALL_FAIL=1 APT_VISIBLE_AFTER=1 -- ripgrep)"
+assert_eq 'exits 1' "$(status_of "$out")" '1'
+assert_contains 'prints the failure line with the install reason' "$out" \
+  'ERROR: CI_APT_INSTALL_FAILED packages=ripgrep missing= attempts=3 reason=install'
+assert_contains 'the no-candidate failure names its reason too' \
+  "$(run_case reason APT_VISIBLE_AFTER=99 CI_APT_INSTALL_ATTEMPTS=1 -- jq)" 'attempts=1 reason=no-candidate'
+
+printf '\n=== functional: usage errors ===\n'
+assert_eq 'no package is a usage error' "$(status_of "$(run_case usage1 -- )")" '2'
+assert_eq 'a bad attempt count is a usage error' "$(status_of "$(run_case usage2 CI_APT_INSTALL_ATTEMPTS=9 -- jq)")" '2'
+assert_eq 'a bad delay is a usage error' "$(status_of "$(run_case usage3 CI_APT_INSTALL_DELAY_S=soon -- jq)")" '2'
+assert_eq 'a delay over the cap is a usage error' "$(status_of "$(run_case usage4 CI_APT_INSTALL_DELAY_S=301 -- jq)")" '2'
+assert_eq 'a delay too large for integer conversion is a usage error' \
+  "$(status_of "$(run_case usage5 CI_APT_INSTALL_DELAY_S=18446744073709551616 -- jq)")" '2'
+
+printf '\n=== static: workflows install apt packages through the script ===\n'
+for wf in ci.yml dep-updater.yml github-repo-lint.yml; do
+  text="$(cat "${workflows_dir}/${wf}")"
+  assert_contains "${wf} calls scripts/lib/ci-apt-install" "$text" 'scripts/lib/ci-apt-install'
+done
+direct=''
+for wf in "$workflows_dir"/*.yml; do
+  if grep -qE '(^|[[:space:]])apt-get([[:space:]]|$)' "$wf"; then
+    direct="${direct} $(basename "$wf")"
+  fi
+done
+assert_not_contains 'no workflow calls apt-get directly' "x${direct}" '.yml'
+if [[ -x "$script" ]]; then pass_case 'the script is executable'; else fail_case 'the script must be executable'; fi
+
+test_summary "ci-apt-install"

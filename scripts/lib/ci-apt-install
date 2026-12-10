@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# scripts/lib/ci-apt-install <package>... — install apt packages on a CI runner, tolerating a runner that has
+# no usable package lists.
+#
+# A runner can come up with its Ubuntu apt sources missing (an `apt-get update` then fetches only the vendor
+# repositories and `apt-get install` fails with "Unable to locate package"), or with no lists at all. So this
+# refreshes the lists first, checks that every package has an install candidate, and repeats the refresh a
+# bounded number of times before it installs. Every apt-get call carries explicit timeouts and retries.
+#
+# Environment:
+#   CI_APT_INSTALL_ATTEMPTS   refresh-and-check rounds before giving up (default 3, 1 to 5)
+#   CI_APT_INSTALL_DELAY_S    seconds between rounds (default 20, 0 to 300, at most three digits)
+#   CI_APT_SUDO               privilege command; empty runs apt directly (default `sudo`)
+#   CI_APT_SOURCES_FILE       where the fallback Ubuntu sources are written (default
+#                             /etc/apt/sources.list.d/ci-ubuntu-fallback.sources)
+#   CI_APT_OS_RELEASE         os-release file the codename is read from (default /etc/os-release)
+#
+# A missing package with no Ubuntu archive configured at all (only vendor repositories) is not a delay that a
+# retry cures, so the first such round writes a standard Ubuntu deb822 sources file for the runner's codename
+# and architecture and refreshes again (`NOTE: CI_APT_SOURCES_RESTORED`); a runner that has an Ubuntu archive
+# is never touched.
+#
+# Exit status: 0 installed, 1 a package never got a candidate or apt failed, 2 usage error. A giving-up run
+# prints one machine-parseable `ERROR: CI_APT_INSTALL_FAILED packages=... missing=... attempts=... reason=...`
+# line, with reason `no-candidate` (a package never showed up) or `install` (apt-get install itself failed).
+set -euo pipefail
+
+# Print the comma-separated packages among "$@" that have no install candidate.
+ci_apt_install_missing() {
+  local pkg policy candidate missing=''
+  for pkg in "$@"; do
+    # Capture the whole output first: a reader that exits at the first match leaves apt-cache writing to a
+    # closed pipe, and it then fails with "E: Write error" (exit 100) under pipefail.
+    policy="$(apt-cache policy "$pkg" 2>/dev/null || true)"
+    candidate="$(awk '/^[[:space:]]*Candidate:/ && !seen { print $2; seen = 1 }' <<<"$policy")"
+    if [[ -z "$candidate" || "$candidate" == '(none)' ]]; then
+      missing="${missing:+${missing},}${pkg}"
+    fi
+  done
+  printf '%s' "$missing"
+}
+
+# True when some configured apt source is an Ubuntu archive. The Release file's Origin (`o=Ubuntu` in
+# `apt-cache policy`) identifies it whatever the host name or path, so a private mirror counts; the
+# `.ubuntu.com` host names are a second signal for a source whose Release file has not been read yet.
+ci_apt_install_has_ubuntu_source() {
+  local all
+  all="$(apt-cache policy 2>/dev/null || true)"
+  [[ "$all" =~ o=Ubuntu([,[:space:]]|$) || "$all" =~ \.ubuntu\.com ]]
+}
+
+# Write a standard Ubuntu deb822 sources file for this runner's codename and architecture.
+ci_apt_install_restore_sources() {
+  local -r os_release="${CI_APT_OS_RELEASE:-/etc/os-release}"
+  local -r target="${CI_APT_SOURCES_FILE:-/etc/apt/sources.list.d/ci-ubuntu-fallback.sources}"
+  local -r keyring='/usr/share/keyrings/ubuntu-archive-keyring.gpg'
+  local codename arch uri security_uri
+  codename="$(sed -n 's/^VERSION_CODENAME=//p' "$os_release" 2>/dev/null | head --lines=1 | tr --delete '"' || true)"
+  if [[ ! "$codename" =~ ^[a-z]+$ ]]; then
+    printf 'NOTE: CI_APT_SOURCES_UNKNOWN_RELEASE file=%s\n' "$os_release" >&2
+    return 1
+  fi
+  arch="$(dpkg --print-architecture 2>/dev/null || true)"
+  if [[ "$arch" == 'amd64' || "$arch" == 'i386' ]]; then
+    uri='http://archive.ubuntu.com/ubuntu'
+    security_uri='http://security.ubuntu.com/ubuntu'
+  else
+    uri='http://ports.ubuntu.com/ubuntu-ports'
+    security_uri="$uri"
+  fi
+  local -a sudo_cmd=()
+  if [[ -n "${CI_APT_SUDO-sudo}" ]]; then
+    sudo_cmd=("${CI_APT_SUDO-sudo}")
+  fi
+  {
+    printf 'Types: deb\nURIs: %s\nSuites: %s %s-updates\n' "$uri" "$codename" "$codename"
+    printf 'Components: main universe\nSigned-By: %s\n\n' "$keyring"
+    printf 'Types: deb\nURIs: %s\nSuites: %s-security\n' "$security_uri" "$codename"
+    printf 'Components: main universe\nSigned-By: %s\n' "$keyring"
+  } | "${sudo_cmd[@]}" tee "$target" >/dev/null || {
+    printf 'NOTE: CI_APT_SOURCES_WRITE_FAILED file=%s\n' "$target" >&2
+    return 1
+  }
+  printf 'NOTE: CI_APT_SOURCES_RESTORED file=%s suite=%s arch=%s\n' "$target" "$codename" "$arch" >&2
+}
+
+ci_apt_install_main() {
+  local -r attempts="${CI_APT_INSTALL_ATTEMPTS:-3}"
+  local -r delay_s="${CI_APT_INSTALL_DELAY_S:-20}"
+  local -a sudo_cmd=()
+  local -a apt_opts=(-o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 -o Acquire::Retries=3)
+  local attempt missing='' restored=0
+
+  if [[ ! "$attempts" =~ ^[1-5]$ ]]; then
+    printf 'ERROR: CI_APT_INSTALL_ATTEMPTS must be 1 to 5, got "%s"\n' "$attempts" >&2
+    return 2
+  fi
+  if [[ ! "$delay_s" =~ ^[0-9]{1,3}$ ]] || (( 10#$delay_s > 300 )); then
+    printf 'ERROR: CI_APT_INSTALL_DELAY_S must be 0 to 300, got "%s"\n' "$delay_s" >&2
+    return 2
+  fi
+  if (( $# == 0 )); then
+    printf 'Usage: ci-apt-install <package>...\n' >&2
+    return 2
+  fi
+  if [[ -n "${CI_APT_SUDO-sudo}" ]]; then
+    sudo_cmd=("${CI_APT_SUDO-sudo}")
+  fi
+
+  for (( attempt = 1; attempt <= attempts; attempt++ )); do
+    if ! "${sudo_cmd[@]}" apt-get "${apt_opts[@]}" update; then
+      printf 'NOTE: CI_APT_UPDATE_FAILED attempt=%d/%d\n' "$attempt" "$attempts" >&2
+    fi
+    missing="$(ci_apt_install_missing "$@")"
+    if [[ -n "$missing" && "$restored" == 0 ]] && ! ci_apt_install_has_ubuntu_source; then
+      restored=1
+      if ci_apt_install_restore_sources; then
+        if ! "${sudo_cmd[@]}" apt-get "${apt_opts[@]}" update; then
+          printf 'NOTE: CI_APT_UPDATE_FAILED attempt=%d/%d\n' "$attempt" "$attempts" >&2
+        fi
+        missing="$(ci_apt_install_missing "$@")"
+      fi
+    fi
+    if [[ -z "$missing" ]]; then
+      break
+    fi
+    printf 'NOTE: CI_APT_PACKAGE_NOT_FOUND attempt=%d/%d missing=%s\n' "$attempt" "$attempts" "$missing" >&2
+    if (( attempt < attempts )); then
+      sleep "$delay_s"
+    fi
+  done
+
+  if [[ -n "$missing" ]]; then
+    printf 'ERROR: CI_APT_INSTALL_FAILED packages=%s missing=%s attempts=%d reason=no-candidate\n' \
+      "$*" "$missing" "$attempts" >&2
+    return 1
+  fi
+  if ! "${sudo_cmd[@]}" apt-get "${apt_opts[@]}" install --yes "$@"; then
+    printf 'ERROR: CI_APT_INSTALL_FAILED packages=%s missing= attempts=%d reason=install\n' "$*" "$attempts" >&2
+    return 1
+  fi
+}
+
+# Allow `source scripts/lib/ci-apt-install` in tests.
+if ! (return 0 2>/dev/null); then
+  ci_apt_install_main "$@"
+fi
