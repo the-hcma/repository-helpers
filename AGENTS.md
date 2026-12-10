@@ -230,6 +230,7 @@ Operator-oriented copy of this table also lives in [README.md](README.md#github-
 | GitHub merge queue wiring | yes | yes | `protect-main` `merge_queue`, `ci.yml` `merge_group` |
 | Merged PR Closer retired | yes | — | SUGGEST-only: a leftover `.github/workflows/merged-pr-closer.yml` is reported and `--apply-fix` queues its deletion in the candidate PR (a deletion needs a local clone) |
 | CI guard CodeRabbit-edit skip | yes | — | SUGGEST-only during the rollout: a `ci.yml` guard that skips CI on a CodeRabbit description edit reports the required check as skipped, which counts as passing and can override a failed check on the same head; `--apply-fix` removes the skip (from a local clone: the API-only fallback skips workflow files), and for a skip it cannot remove `--suggest` asks for a manual removal (#931) |
+| `ci.yml` push trigger | yes | — | SUGGEST-only during the rollout, never a FAIL: a `ci.yml` with a `push:` trigger runs a second CI run on every push to a PR branch; the org guard skips it while a PR is open, which leaves a skipped copy of the required check on the head next to the `pull_request` one, and a hand rerun of it writes a newer skipped result over a failed check (#931); `--apply-fix` removes a block-form `push:` trigger and the guard's push-dedup block (a one-line, list or flow form is left for a manual removal, with a SUGGEST) |
 | Dependabot auto-merge retired | yes | — | SUGGEST-only: a leftover `.github/workflows/dependabot-auto-merge.yml` or `auto-merge-dependabot.yml` is reported (the repo is not red) and `--apply-fix` queues its deletion in the candidate PR, one file each (a deletion needs a local clone: run `--apply-fix` from the clone, because the API-only fallback warns and skips it, and `--dry-run` says so); Dependabot only opens PRs, and `pull_request_target` is restricted on public repos by default (see "Dependabot opens PRs, it does not merge them"); a GitHub API error reading the workflow FAILS |
 | Workflow file extensions | yes | — | `.github/workflows/*` use `.yml` (not `.yaml`) |
 | Branch cleanup workflows | yes | — | `cleanup-branch-on-merge.yml`, `cleanup-merged-branches.yml` |
@@ -329,7 +330,7 @@ Create or repair ruleset + classic settings with `scripts/github-repo-lint --rep
 **Org default** is **GitHub’s native merge queue** (not Graphite MQ):
 
 - `protect-main` includes a `merge_queue` rule (`SQUASH`)
-- `ci.yml` triggers on `merge_group` (and ignores `gh-readonly-queue/**` pushes when needed)
+- `ci.yml` triggers on `pull_request` and `merge_group`, with no `push` trigger (#931)
 - Merge with `"${REPOSITORY_HELPERS_DIR:-$HOME/work/ai/repository-helpers}"/scripts/dev/merge-stack --pr <n>` once the user explicitly confirms: it picks `gh stack merge --yes --squash` (a PR in a gh stack cannot use auto-merge), the merge queue, or auto-merge for the repository's setup
 - Do **not** use the `merge-it` label to land PRs — leftover labels are harmless noise and are ignored by dep-updater
 
