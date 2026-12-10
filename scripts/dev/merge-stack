@@ -45,12 +45,18 @@
 # one NOTE: MERGE_STACK_THREADS_ALLOWED line, for a thread that is not worth resolving (a stale bot nit on a PR that
 # already merged what it asked for).
 #
+# It also refuses to merge a PR whose enabled agent review on HEAD is still pending or missing (repository-helpers#967),
+# for every open PR of a stack, unless agent review is disabled for the repository or the PR has already met
+# AGENT_REVIEW_MAX_ROUNDS (with zero open threads). Unreadable review state fails closed (refuses with exit 2).
+# The refusal prints the exact `wait-for-agent-review loop --pr <n>` command. --allow-pending-agent-review merges
+# anyway with one NOTE: MERGE_STACK_AGENT_REVIEW_ALLOWED line.
+#
 # Exit codes: 0 merged or queued, 1 usage/error, 2 PR not ready or the merge command failed,
 # 3 queued but not merged within --timeout (ERROR: WAIT_TIMEOUT line).
 #
 # Usage:
 #   scripts/dev/merge-stack --pr <number> [--repo OWNER/NAME] [--wait] [--timeout SECONDS] [--allow-no-checks]
-#                           [--allow-unresolved-threads]
+#                           [--allow-unresolved-threads] [--allow-pending-agent-review]
 #   scripts/dev/merge-stack --help
 set -euo pipefail
 
@@ -65,6 +71,8 @@ source "${script_dir}/../lib/stacking-tool"
 source "${script_dir}/../lib/github-repo-slug"
 # shellcheck disable=SC1091  # sibling lib: throttled gh reads (primary/secondary rate-limit backoff)
 source "${script_dir}/../lib/github-api-rate-limit"
+# shellcheck disable=SC1091  # sibling lib: agent-review helpers (reviewers, max-rounds, head sign-off)
+source "${script_dir}/../lib/agent-review"
 # Referenced below; assigned readonly in scripts/lib/stacking-tool.
 # shellcheck disable=SC2154
 : "${stacking_tool_value_gh_stack}" "${stacking_tool_value_graphite}"
@@ -100,6 +108,7 @@ repo_arg=""
 wait_for_merge=0
 allow_no_checks=0
 allow_unresolved_threads=0
+allow_pending_agent_review=0
 wait_timeout_s=2400
 # Seconds between --wait polls and between the bounded re-reads of GitHub's state (tests set them to 0).
 poll_interval_s="${MERGE_STACK_POLL_INTERVAL_S:-15}"
@@ -143,6 +152,10 @@ parse_args() {
         ;;
       --allow-unresolved-threads)
         allow_unresolved_threads=1
+        shift
+        ;;
+      --allow-pending-agent-review)
+        allow_pending_agent_review=1
         shift
         ;;
       --timeout)
@@ -265,6 +278,110 @@ require_no_open_threads() {
   fi
   printf 'ERROR: merge-stack: PR #%s has %s unresolved review thread(s); nothing was merged. Answer each one: %s, then %s reply-thread --thread-id <id> --body "<text>" and %s resolve-thread --thread-id <id> (--allow-unresolved-threads merges anyway)\n' \
     "$target" "$count" "$list_cmd" "$wait_script" "$wait_script" >&2
+  exit 2
+}
+
+# resolve_pr_repo_slug <pr> — resolves OWNER/NAME for <pr> using the PR's own URL first, falling back only to
+# explicit --repo / GH_REPO (never the clone origin, matching open_review_threads). Prints empty on failure.
+resolve_pr_repo_slug() {
+  local -r target="$1"
+  local url slug=''
+  local -a repo_flags=()
+
+  [[ -z "$repo_arg" ]] || repo_flags=(--repo "$repo_arg")
+  url="$(gh_read "merge-stack gh pr url ${target}" pr view "$target" "${repo_flags[@]+"${repo_flags[@]}"}" --json url --jq .url)" || url=''
+  if [[ "$url" =~ ^https?://([^/]+)/([^/]+/[^/]+)/pull/[0-9]+ ]]; then
+    slug="${BASH_REMATCH[2]}"
+  else
+    slug="${repo_arg:-${GH_REPO:-}}"
+    if [[ "$slug" == */*/* ]]; then
+      slug="${slug#*/}"
+    fi
+  fi
+  if [[ "$slug" == */* ]]; then
+    printf '%s' "$slug"
+  fi
+}
+
+# require_agent_review_on_head <pr> — refuse (exit 2) when an enabled agent reviewer has not finished reviewing
+# the PR's current headRefOid (repository-helpers#967), unless:
+#   - --allow-pending-agent-review was passed (prints one NOTE: MERGE_STACK_AGENT_REVIEW_ALLOWED line),
+#   - agent review is disabled for the repository (agent-review-enabled=false or empty chain),
+#   - an enabled agent reviewer has delivered a recognized pass on HEAD, or
+#   - the PR has already met AGENT_REVIEW_MAX_ROUNDS (and has zero open threads, already verified by
+#     require_no_open_threads).
+# Unreadable repository/PR snapshot state fails closed (exit 2).
+require_agent_review_on_head() {
+  local -r target="$1"
+  local slug owner name snapshot head max_rounds rounds wait_script loop_cmd reason='' open_threads
+
+  if (( allow_pending_agent_review == 1 )); then
+    printf 'NOTE: MERGE_STACK_AGENT_REVIEW_ALLOWED pr=#%s reason=--allow-pending-agent-review\n' "$target"
+    return 0
+  fi
+
+  wait_script="$(printf '%q' "$(cd "${script_dir}/.." && pwd)/wait-for-agent-review")"
+  loop_cmd="${wait_script} loop --pr ${target}${repo_arg:+ --repo ${repo_arg}}"
+
+  slug="$(resolve_pr_repo_slug "$target")"
+  if [[ "$slug" != */* ]]; then
+    printf 'ERROR: merge-stack: could not resolve repository for PR #%s to verify agent review on HEAD; nothing was merged (run %s, or pass --allow-pending-agent-review)\n' \
+      "$target" "$loop_cmd" >&2
+    exit 2
+  fi
+
+  if agent_review_reviewers_is_disabled "$slug"; then
+    return 0
+  fi
+
+  owner="${slug%%/*}"
+  name="${slug#*/}"
+  snapshot="$(agent_review_graphql_pr_snapshot "$owner" "$name" "$target" 2>/dev/null)" || snapshot=''
+  if [[ -z "$snapshot" ]]; then
+    printf 'ERROR: merge-stack: could not read agent review state for PR #%s; nothing was merged (run %s, or pass --allow-pending-agent-review)\n' \
+      "$target" "$loop_cmd" >&2
+    exit 2
+  fi
+  if ! ( agent_review_assert_snapshot_complete "$snapshot" ) 2>/dev/null; then
+    printf 'ERROR: merge-stack: PR #%s agent review snapshot is incomplete (truncated); nothing was merged (run %s, or pass --allow-pending-agent-review)\n' \
+      "$target" "$loop_cmd" >&2
+    exit 2
+  fi
+
+  head="$(ar_runner_jq_file "merge-stack jq snapshot head" "${snapshot}" -r '.data.repository.pullRequest.headRefOid // ""' 2>/dev/null)" || head=''
+  if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
+    printf 'ERROR: merge-stack: could not read headRefOid for PR #%s to verify agent review; nothing was merged (run %s, or pass --allow-pending-agent-review)\n' \
+      "$target" "$loop_cmd" >&2
+    exit 2
+  fi
+
+  # A recognized pass from an enabled reviewer on HEAD satisfies the gate.
+  if agent_review_agent_signed_off_on_head "$snapshot" "$head" "$slug" "$target"; then
+    return 0
+  fi
+
+  # If the PR has already met AGENT_REVIEW_MAX_ROUNDS with zero open threads, allow merge without waiting for
+  # another review round on HEAD.
+  max_rounds="$(agent_review_max_rounds_effective "$slug" 2>/dev/null || printf '0')"
+  if [[ "$max_rounds" =~ ^[1-9][0-9]*$ ]]; then
+    open_threads="$(ar_runner_jq_file "merge-stack jq snapshot open threads" "${snapshot}" -r '[.data.repository.pullRequest.reviewThreads.nodes[]? | select(.isResolved | not)] | length' 2>/dev/null)" || open_threads=''
+    if [[ "$open_threads" == '0' ]]; then
+      rounds="$(agent_review_feedback_rounds_from_snapshot "$snapshot" 2>/dev/null)" || rounds=''
+      if [[ "$rounds" =~ ^[0-9]+$ ]] && (( 10#${rounds} >= 10#${max_rounds} )); then
+        return 0
+      fi
+    fi
+  fi
+
+  # Check whether an enabled reviewer is explicitly pending in reviewRequests to give a sharper diagnostic.
+  if agent_review_reviewers_is_enabled copilot "$slug" \
+    && ar_runner_jq_file "merge-stack jq copilot pending" --probe "${snapshot}" -e 'any(.data.repository.pullRequest.reviewRequests.nodes[]?.requestedReviewer.login? // empty; ascii_downcase == "copilot" or ascii_downcase == "copilot-pull-request-reviewer")' >/dev/null 2>&1; then
+    reason="Copilot review is still pending on head ${head:0:7}"
+  else
+    reason="no enabled agent reviewer has finished reviewing head ${head:0:7} yet"
+  fi
+  printf 'ERROR: merge-stack: PR #%s agent review on HEAD is not complete (%s); nothing was merged. Wait for review: %s (--allow-pending-agent-review merges anyway)\n' \
+    "$target" "$reason" "$loop_cmd" >&2
   exit 2
 }
 
@@ -707,6 +824,7 @@ main() {
   is_draft="$(pr_field '.isDraft')"
   [[ "$is_draft" == 'false' ]] || { printf 'ERROR: merge-stack: PR #%s is a draft\n' "$pr_number" >&2; exit 2; }
   require_no_open_threads "$pr_number"
+  require_agent_review_on_head "$pr_number"
 
   if in_stack "$tool"; then
     stacked=1
@@ -727,6 +845,7 @@ main() {
       [[ -n "$open_pr" ]] || continue
       if [[ "$open_pr" != "$pr_number" ]]; then
         require_no_open_threads "$open_pr"
+        require_agent_review_on_head "$open_pr"
       fi
       merge_state="$(ready_state "$open_pr")"
       case "$merge_state" in
