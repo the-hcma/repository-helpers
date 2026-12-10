@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Tests for scripts/lib/ci-apt-install (#931 CI): refresh the apt lists, check every package has a candidate,
+# repeat a bounded number of times, then install. Deterministic: stub apt-get / apt-cache / sleep on PATH.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+script="${script_dir}/../scripts/lib/ci-apt-install"
+readonly script
+workflows_dir="${script_dir}/../.github/workflows"
+readonly workflows_dir
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+mkdir -p "${work}/bin"
+
+# apt-get logs its arguments, fails `update` while APT_UPDATE_FAIL is set; apt-cache reports a candidate
+# only once `update` has run APT_VISIBLE_AFTER times; sleep records its argument instead of sleeping.
+cat >"${work}/bin/apt-get" <<'STUB'
+#!/usr/bin/env bash
+printf 'apt-get %s\n' "$*" >>"$APT_LOG"
+case " $* " in
+  *' update '*)
+    n="$(grep -c 'update' "$APT_LOG" || true)"
+    printf '%s\n' "$n" >"$APT_STATE"
+    [[ -z "${APT_UPDATE_FAIL:-}" ]] || exit 100
+    ;;
+esac
+exit 0
+STUB
+cat >"${work}/bin/apt-cache" <<'STUB'
+#!/usr/bin/env bash
+n="$(cat "$APT_STATE" 2>/dev/null || echo 0)"
+if (( n >= ${APT_VISIBLE_AFTER:-1} )); then
+  printf '%s:\n  Installed: (none)\n  Candidate: 1.2.3\n' "$2"
+else
+  printf '%s:\n  Installed: (none)\n  Candidate: (none)\n' "$2"
+fi
+STUB
+cat >"${work}/bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+printf 'sleep %s\n' "$*" >>"$APT_LOG"
+STUB
+chmod +x "${work}/bin/apt-get" "${work}/bin/apt-cache" "${work}/bin/sleep"
+
+# run_case <name> <env assignments...> -- <args...> — print combined output, the log and the exit code.
+run_case() {
+  local -r name="$1"
+  shift
+  local -a env_args=()
+  while [[ "${1:-}" != '--' ]]; do
+    env_args+=("$1")
+    shift
+  done
+  shift
+  : >"${work}/${name}.log"
+  rm -f "${work}/${name}.state"
+  local rc=0 out
+  out="$(env PATH="${work}/bin:${PATH}" APT_LOG="${work}/${name}.log" APT_STATE="${work}/${name}.state" \
+    CI_APT_SUDO= CI_APT_INSTALL_DELAY_S=0 "${env_args[@]}" bash "$script" "$@" 2>&1)" || rc=$?
+  printf '%s\nEXIT=%d\n' "$out" "$rc"
+}
+log_of() { cat "${work}/$1.log"; }
+# assert_eq <label> <actual> <expected> — exact comparison, unlike a substring match on a count.
+assert_eq() {
+  if [[ "$2" == "$3" ]]; then
+    pass_case "$1"
+  else
+    fail_case "$1 (got '$2', want '$3')"
+  fi
+}
+
+printf '\n=== functional: packages visible at once ===\n'
+out="$(run_case ready APT_VISIBLE_AFTER=1 -- ripgrep jq)"
+log="$(log_of ready)"
+assert_contains 'exits 0' "$out" 'EXIT=0'
+assert_eq 'refreshes the lists once' "$(grep -c 'update' <<<"$log")" '1'
+assert_contains 'installs every package with --yes' "$log" 'install --yes ripgrep jq'
+assert_contains 'every apt-get call carries the timeouts and retries' "$log" \
+  '-o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 -o Acquire::Retries=3 update'
+assert_contains 'the install carries the timeouts and retries too' "$log" \
+  '-o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 -o Acquire::Retries=3 install --yes ripgrep jq'
+assert_not_contains 'does not sleep when the first round works' "$log" 'sleep'
+if [[ "$(grep -n 'update' <<<"$log" | head -1 | cut -d: -f1)" -lt "$(grep -n 'install' <<<"$log" | head -1 | cut -d: -f1)" ]]; then
+  pass_case 'the update runs before the install'
+else
+  fail_case 'the update must run before the install'
+fi
+
+printf '\n=== functional: packages appear on a later round ===\n'
+out="$(run_case late APT_VISIBLE_AFTER=3 CI_APT_INSTALL_DELAY_S=7 -- ripgrep)"
+log="$(log_of late)"
+assert_contains 'exits 0 once the package shows up' "$out" 'EXIT=0'
+assert_contains 'says what is missing on the first round' "$out" 'NOTE: CI_APT_PACKAGE_NOT_FOUND attempt=1/3 missing=ripgrep'
+assert_contains 'says what is missing on the second round' "$out" 'NOTE: CI_APT_PACKAGE_NOT_FOUND attempt=2/3 missing=ripgrep'
+assert_contains 'waits the configured delay between rounds' "$log" 'sleep 7'
+assert_eq 'installs after the third refresh' "$(grep -c 'update' <<<"$log")" '3'
+assert_eq 'installs once' "$(grep -c 'install' <<<"$log")" '1'
+
+printf '\n=== functional: packages never appear ===\n'
+out="$(run_case never APT_VISIBLE_AFTER=99 -- ripgrep jq)"
+log="$(log_of never)"
+assert_contains 'exits 1' "$out" 'EXIT=1'
+assert_contains 'prints one machine-parseable failure line' "$out" \
+  'ERROR: CI_APT_INSTALL_FAILED packages=ripgrep jq missing=ripgrep,jq attempts=3'
+assert_not_contains 'never installs' "$log" 'install'
+assert_eq 'refreshes once per attempt' "$(grep -c 'update' <<<"$log")" '3'
+out="$(run_case capped APT_VISIBLE_AFTER=99 CI_APT_INSTALL_ATTEMPTS=2 -- ripgrep)"
+assert_contains 'honours CI_APT_INSTALL_ATTEMPTS' "$out" 'attempts=2'
+
+printf '\n=== functional: a failing refresh with usable lists still installs ===\n'
+out="$(run_case stale APT_UPDATE_FAIL=1 APT_VISIBLE_AFTER=0 -- ripgrep)"
+assert_contains 'notes the failed refresh' "$out" 'NOTE: CI_APT_UPDATE_FAILED attempt=1/3'
+assert_contains 'still installs from the lists it has' "$(log_of stale)" 'install --yes ripgrep'
+assert_contains 'exits 0' "$out" 'EXIT=0'
+
+printf '\n=== functional: usage errors ===\n'
+assert_contains 'no package is a usage error' "$(run_case usage1 -- )" 'EXIT=2'
+assert_contains 'a bad attempt count is a usage error' "$(run_case usage2 CI_APT_INSTALL_ATTEMPTS=9 -- jq)" 'EXIT=2'
+assert_contains 'a bad delay is a usage error' "$(run_case usage3 CI_APT_INSTALL_DELAY_S=soon -- jq)" 'EXIT=2'
+assert_contains 'a delay over the cap is a usage error' "$(run_case usage4 CI_APT_INSTALL_DELAY_S=301 -- jq)" 'EXIT=2'
+
+printf '\n=== static: workflows install apt packages through the script ===\n'
+for wf in ci.yml dep-updater.yml github-repo-lint.yml; do
+  text="$(cat "${workflows_dir}/${wf}")"
+  assert_contains "${wf} calls scripts/lib/ci-apt-install" "$text" 'scripts/lib/ci-apt-install'
+done
+direct=''
+for wf in "$workflows_dir"/*.yml; do
+  if grep -qE '(^|[[:space:]])apt-get([[:space:]]|$)' "$wf"; then
+    direct="${direct} $(basename "$wf")"
+  fi
+done
+assert_not_contains 'no workflow calls apt-get directly' "x${direct}" '.yml'
+if [[ -x "$script" ]]; then pass_case 'the script is executable'; else fail_case 'the script must be executable'; fi
+
+test_summary "ci-apt-install"
