@@ -291,6 +291,49 @@ branch_patch_already_on_main() {
   return 0
 }
 
+# branch_is_young_and_empty <repo> <branch>
+# Exit 0 when the branch has not moved since it was created and that was less than
+# START_DEVELOPMENT_EMPTY_BRANCH_GRACE_S seconds ago (default 86400, 0 turns the protection off). A branch made a
+# moment ago points at the commit it was cut from, so for a branch cut from main it is an ancestor of main and
+# its patch is "already on main", and for any branch its HEAD commit can be old: the sweeps below would take it
+# for merged or stale and delete a worktree nobody has used yet (#949). The branch's own reflog gives both facts:
+# it starts with the creation entry, and the tip is still that entry while no commit was made on it. This is
+# "the tip has not moved", not "the branch has no commits": a branch cut from an unmerged commit
+# (git branch x <sha>, a checked-out PR) is kept for the grace period too, which only delays a cleanup. An
+# unreadable reflog (expired, or logging turned off) is "not young", so the other rules apply as before.
+branch_is_young_and_empty() {
+  local -r repo="$1"
+  local -r branch="$2"
+  local -r grace_s="${START_DEVELOPMENT_EMPTY_BRANCH_GRACE_S:-86400}"
+  local tip reflog oldest oldest_sha oldest_epoch now exit_code
+
+  [[ "$grace_s" =~ ^[0-9]{1,9}$ ]] || return 1
+  (( 10#$grace_s > 0 )) || return 1
+
+  exit_code=0
+  tip="$(sd_runner_git_c_stdout "$repo" "start-development branch tip" \
+    -- rev-parse --verify "refs/heads/${branch}^{commit}")" || exit_code=$?
+  [[ "$exit_code" -eq 0 && -n "$tip" ]] || return 1
+
+  exit_code=0
+  reflog="$(sd_runner_git_c_stdout "$repo" "start-development branch reflog" \
+    -- reflog show --date=unix --format='%H %gd' "refs/heads/${branch}")" || exit_code=$?
+  [[ "$exit_code" -eq 0 && -n "$reflog" ]] || return 1
+
+  # The reflog lists the newest entry first, so the creation entry is the last line (parameter expansion, no
+  # external command).
+  oldest="${reflog##*$'\n'}"
+  oldest_sha="${oldest%% *}"
+  [[ "$oldest" =~ @\{([0-9]+)\}$ ]] || return 1
+  oldest_epoch="${BASH_REMATCH[1]}"
+  [[ "$oldest_sha" == "$tip" ]] || return 1
+
+  exit_code=0
+  now="$(runner_exec_stdout "start-development branch age clock" -- date +%s)" || exit_code=$?
+  [[ "$exit_code" -eq 0 && "$now" =~ ^[0-9]+$ ]] || return 1
+  (( now - oldest_epoch < 10#$grace_s ))
+}
+
 # sd_absolutize_path <path>
 # Prints an absolute, symlink-resolved path when possible (readlink -f preferred).
 sd_absolutize_path() {
@@ -530,6 +573,15 @@ handle_secondary_worktree() {
 
   # NOT_FOUND (or unexpected empty): optional stale cleanup, else keep.
   if [[ "$pr_state" == "NOT_FOUND" ]]; then
+    # dep-updates/* branches are machine-generated and always paired with a PR, so a new one that has not moved
+    # gets no grace period (the orphan sweep below removes the same branch without a worktree). The rules after
+    # this still apply to it: uncommitted changes, or a commit that is not on main and is under 12 hours old,
+    # keep the worktree.
+    if [[ "$current_branch" != dep-updates/* ]] && branch_is_young_and_empty "$main_repo" "$current_branch"; then
+      printf '   [+] No PR yet, but the branch is new and has not moved since it was created. Keeping worktree.\n'
+      pending_worktrees+=("$current_path|$current_branch")
+      return 0
+    fi
     if ! worktree_has_dirty_tree "$current_path"; then
       if branch_patch_already_on_main "$main_repo" "$current_branch"; then
         if [[ "$current_path" == "$this_worktree" ]]; then
@@ -805,6 +857,9 @@ while IFS= read -r branch; do
         if [[ "$branch" == dep-updates/* ]]; then
             echo "   [!] Deleting $branch (machine-generated dep-updates branch, no PR)..."
             sd_runner_git_c "$main_repo" "start-development dep-updates branch delete" -- branch -D "$branch" || true
+        # A new branch that has not moved is an ancestor of main too, but nothing was merged (#949).
+        elif branch_is_young_and_empty "$main_repo" "$branch"; then
+            echo "   [+] Keeping $branch (new branch, not moved since it was created, no remote PR)."
         # Remote branch gone; check if it's fully merged into main locally
         elif sd_runner_git_c_stdout "$main_repo" "start-development branch merged" -- branch --merged main \
           | grep -qxF "  $branch"; then
@@ -825,7 +880,23 @@ while IFS= read -r branch; do
 done <<< "$(sd_runner_git_c_stdout "$main_repo" "start-development branch list" -- branch --format='%(refname:short)')"
 
 # Update main if behind origin and restart service if updated
-sd_runner_git_c "$main_repo" "start-development fetch origin main" --timeout 20 -- fetch origin main || true
+# A failed fetch must not pass for a refresh: the callers of --refresh (the merge instructions in AGENTS.md among
+# them) rely on the exit status to know main is current (#947).
+fetch_exit=0
+sd_runner_git_c "$main_repo" "start-development fetch origin main" --timeout 20 -- fetch origin main || fetch_exit=$?
+if (( fetch_exit != 0 )); then
+    fetch_reason="failed"
+    if (( fetch_exit == 124 || fetch_exit == 137 )); then
+        fetch_reason="timeout"
+    fi
+    if [[ "$refresh" == "true" ]]; then
+        printf 'ERROR: REFRESH_FETCH_FAILED repo=%s remote=origin branch=main reason=%s exit=%s\n' \
+            "$gh_repo" "$fetch_reason" "$fetch_exit" >&2
+        exit 1
+    fi
+    printf '   [~] Fetch of origin main %s (exit %s); continuing with the local main.\n' \
+        "$fetch_reason" "$fetch_exit" >&2
+fi
 local_main="$(sd_runner_git_c_stdout "$main_repo" "start-development rev-parse main" -- rev-parse main)"
 remote_main="$(sd_runner_git_c_stdout "$main_repo" "start-development rev-parse origin/main" -- rev-parse origin/main)"
 if [[ "$local_main" != "$remote_main" ]]; then
