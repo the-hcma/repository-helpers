@@ -21,6 +21,9 @@ source "${script_dir}/../scripts/lib/dep-discovery"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+disc="${work}/disc.tsv"
+ents="${work}/ents.tsv"
+
 # classify <prefix> <path>...: the TSV rows for those paths.
 classify() {
   local prefix="$1"
@@ -86,10 +89,15 @@ rows="$(classify web web/package.json other/package.json package.json)"
 check "the selected nested npm project is scanned" "$(row_for "$rows" web/package.json)" 'npm scanned '
 check "the root package.json is scanned" "$(row_for "$rows" package.json)" 'npm scanned '
 
-rows="$(classify '' node_modules/x/Dockerfile vendor/y/Cargo.toml tests/fixtures/app/Dockerfile \
-  build/Dockerfile app/dist/package.json .worktrees/w/Dockerfile app/Dockerfile)"
-check "vendored, build and fixture directories are left out" \
-  "$(awk -F'\t' '{ print $2 }' <<<"$rows" | paste -sd, -)" 'app/Dockerfile'
+rows="$(classify '' node_modules/x/Dockerfile .worktrees/w/Dockerfile vendor/y/Cargo.toml tests/fixtures/app/Dockerfile \
+  build/Dockerfile app/dist/package.json app/Dockerfile deploy/out/compose.yml)"
+check "dependency stores and git internals give no row" \
+  "$(awk -F'\t' '{ print $2 }' <<<"$rows" | rg 'node_modules|worktrees' | wc -l | tr -d ' ')" '0'
+check "a build, vendor or fixture directory is named as excluded, never dropped silently" \
+  "$(awk -F'\t' '$3 == "excluded" { print $2 ":" $4 }' <<<"$rows" | paste -sd, -)" \
+  'vendor/y/Cargo.toml:excluded_directory_vendor,tests/fixtures/app/Dockerfile:excluded_directory_fixtures,build/Dockerfile:excluded_directory_build,app/dist/package.json:excluded_directory_dist,deploy/out/compose.yml:excluded_directory_out'
+check "an ordinary directory is not excluded" "$(row_for "$rows" app/Dockerfile)" \
+  'docker unsupported dockerfile_base_images_not_scanned'
 
 check "names that only resemble a Dockerfile give nothing" \
   "$(classify '' Dockerfile.md.bak.txt/x notes/Dockerfiles docker.txt | wc -l | tr -d ' ')" '0'
@@ -125,6 +133,32 @@ check "a manifest of an ecosystem this run excludes is skipped with a reason, no
 check "an empty enabled list skips every scanned kind" \
   "$(printf '%s\n' package.json pyproject.toml | dep_discovery_classify '' '' | awk -F'\t' '{ print $3 }' | paste -sd, -)" \
   'skipped,skipped'
+
+printf '\n=== behavioural: Dependabot directory matching ===\n'
+
+match() { if dep_discovery_dir_matches "$1" "$2"; then printf yes; else printf no; fi; }
+check "a plain directory matches itself only" "$(match /web web)$(match /web web/x)" 'yesno'
+check "the root directory matches the root" "$(match / .)$(match / web)" 'yesno'
+check "a single * matches one path segment, not several" "$(match '/tools/*' tools/a)$(match '/tools/*' tools/a/b/c)" 'yesno'
+check "** matches across segments" "$(match '/tools/**' tools/a/b/c)$(match '/**' deep/er/dir)" 'yesyes'
+check "regex characters in a directory are literal" "$(match '/a.b' a.b)$(match '/a.b' axb)" 'yesno'
+
+printf '\n=== behavioural: a workspace member is covered by its root entry ===\n'
+
+classify '' Cargo.toml crates/x/Cargo.toml crates/x/y/Cargo.toml requirements/base.txt app/requirements/dev.txt >"$disc"
+printf 'cargo\t/\npip\t/\npip\t/app\n' >"$ents"
+check "Cargo workspace members and requirements/*.txt files are covered without their own entry" \
+  "$(dep_discovery_crosscheck "$disc" "$ents" | wc -l | tr -d ' ')" '0'
+
+classify '' build/Dockerfile >"$disc"
+printf 'docker\t/build\n' >"$ents"
+check "an excluded Dockerfile is not a gap and does not make its Dependabot entry a false orphan" \
+  "$(dep_discovery_crosscheck "$disc" "$ents" | wc -l | tr -d ' ')" '0'
+
+classify '' tests/fixtures/app/Dockerfile vendor/x/pyproject.toml >"$disc"
+printf 'pip\t/\n' >"$ents"
+check "an excluded file with no Dependabot entry is not reported as a gap" \
+  "$(dep_discovery_crosscheck "$disc" "$ents" | grep -c '^gap' || true)" '0'
 
 printf '\n=== behavioural: dep_discovery_dependabot_entries reads directory and directories ===\n'
 
@@ -175,8 +209,6 @@ check "an empty file gives no entries" "$(dep_discovery_dependabot_entries <<<''
 
 printf '\n=== behavioural: dep_discovery_crosscheck reports a mismatch in either direction ===\n'
 
-disc="${work}/disc.tsv"
-ents="${work}/ents.tsv"
 classify '' .github/workflows/ci.yml builder/Dockerfile tools/skillguard/deploy/Dockerfile \
   pyproject.toml tools/skillguard/pyproject.toml >"$disc"
 printf 'pip\t/\ndocker\t/builder\ngithub-actions\t/\ndocker\t/old/removed\n' >"$ents"
@@ -321,6 +353,57 @@ mkdir -p "${work}/no-git"
 no_git_err="$(dep_updater_discover_places "${work}/no-git" worktree 2>&1 >/dev/null || true)"
 assert_contains "an unreadable file list is named, not read as an empty repository" "$no_git_err" \
   'NOTE: DEP_DISCOVERY_UNAVAILABLE reason=file_list_unreadable'
+
+printf '\n=== functional: the origin/main branch reads the committed tree ===\n'
+
+om="${work}/om"
+mkdir -p "${om}/svc" "${om}/.github"
+printf 'FROM alpine\n' >"${om}/svc/Dockerfile"
+printf '[project]\nname = "z"\n' >"${om}/pyproject.toml"
+printf 'version: 2\nupdates:\n  - package-ecosystem: pip\n    directory: "/"\n' >"${om}/.github/dependabot.yml"
+git -C "$om" init -q -b main
+git -C "$om" config user.email t@example.com
+git -C "$om" config user.name t
+git -C "$om" config commit.gpgsign false
+git -C "$om" add -A
+git -C "$om" commit -q -m fixture
+git -C "$om" update-ref refs/remotes/origin/main HEAD
+# An uncommitted Dockerfile must not appear when the committed tree is read.
+printf 'FROM scratch\n' >"${om}/svc/Dockerfile.wip"
+export has_gha=0 has_npm=0 has_rust=0 py_tool=uv
+om_err="$(dep_updater_discover_places "$om" origin/main 2>&1 >/dev/null)"
+assert_contains "the committed Dockerfile is named from the origin/main file list" "$om_err" \
+  'NOTE: DEP_PLACE_UNSUPPORTED kind=docker path=svc/Dockerfile'
+if grep -qF 'Dockerfile.wip' <<<"$om_err"; then
+  fail_case "an uncommitted file is not listed when origin/main is read"
+else
+  pass_case "an uncommitted file is not listed when origin/main is read"
+fi
+assert_contains "the Dependabot config is read from the commit and a gap is reported" "$om_err" \
+  'NOTE: DEPENDABOT_GAP ecosystem=docker path=svc/Dockerfile dependabot_dir=svc'
+# The captured call above ran in a subshell, so read the state from a call in this shell.
+dep_updater_discover_places "$om" origin/main 2>/dev/null
+check "the Dependabot state is ok when the committed file reads" "$discovery_dependabot_state" 'ok'
+
+git -C "$om" rm -q .github/dependabot.yml
+git -C "$om" commit -q -m 'drop dependabot'
+git -C "$om" update-ref refs/remotes/origin/main HEAD
+dep_updater_discover_places "$om" origin/main 2>/dev/null
+check "a committed tree without dependabot.yml is state missing" "$discovery_dependabot_state" 'missing'
+
+git -C "$om" checkout -q HEAD~1 -- .github/dependabot.yml
+git -C "$om" commit -q -m 'restore dependabot'
+git -C "$om" update-ref refs/remotes/origin/main HEAD
+# shellcheck disable=SC2317,SC2329  # replaces the sourced helper to simulate a failed git show
+dep_runner_git_c_stdout() { if [[ "$1" == 'git show dependabot.yml' ]]; then return 1; fi; local -r git_dir="$2"; shift 3; git -C "$git_dir" "$@"; }
+unreadable_err="$(dep_updater_discover_places "$om" origin/main 2>&1 >/dev/null)"
+assert_contains "a failed read of dependabot.yml is unreadable, not missing" "$unreadable_err" \
+  'NOTE: DEPENDABOT_CONFIG_UNREADABLE'
+# shellcheck disable=SC2317,SC2329  # replaces the sourced helper to simulate a failed ls-tree
+dep_runner_git_c_stdout() { return 128; }
+unavailable_err="$(dep_updater_discover_places "$om" origin/main 2>&1 >/dev/null)"
+assert_contains "a failed file list on origin/main is named, not read as an empty repository" "$unavailable_err" \
+  'NOTE: DEP_DISCOVERY_UNAVAILABLE reason=file_list_unreadable ref=origin/main exit=128'
 
 printf '\n=== static: the wiring ===\n'
 

@@ -10,10 +10,11 @@
 #   stdin: repo-relative paths, one per line. stdout: one TSV row per dependency-bearing file:
 #   kind <TAB> path <TAB> status <TAB> reason
 #   status is `scanned` (dep-updater reads it), `skipped` (it would, but this run excludes that
-#   ecosystem: reason ecosystem_not_enabled) or `unsupported` (found, not handled yet; the reason
-#   names why). <enabled-kinds> is a space-separated subset of: github-actions npm python
-#   python-requirements cargo; left out, every kind counts as enabled. Paths under vendored,
-#   build-output or fixture directories are left out.
+#   ecosystem: reason ecosystem_not_enabled), `excluded` (under a build-output, vendored or fixture
+#   directory, which is never touched: reason excluded_directory_<name>) or `unsupported` (found, not
+#   handled yet; the reason names why). <enabled-kinds> is a space-separated subset of: github-actions npm python
+#   python-requirements cargo; left out, every kind counts as enabled. Only paths under node_modules,
+#   .git and .worktrees are dropped without a row.
 #
 # dep_discovery_dependabot_entries
 #   stdin: the text of dependabot.yml. stdout: `ecosystem <TAB> directory` per configured directory,
@@ -27,7 +28,7 @@
 #   terraform, ...), is never reported as an orphan.
 
 dep_discovery_classify() {
-  local dd_path dd_base dd_parent dd_kind dd_status dd_reason dd_part dd_skip dd_token
+  local dd_path dd_base dd_parent dd_kind dd_status dd_reason dd_part dd_skip dd_token dd_excluded
   local -r dd_prefix="${1:-}"
   local -r dd_enabled=" ${2-github-actions npm python python-requirements cargo} "
   local -a dd_parts=()
@@ -39,12 +40,16 @@ dep_discovery_classify() {
       dd_parent="${dd_path%/*}"
     fi
     dd_skip=0
+    dd_excluded=""
     if [[ "$dd_parent" != "." ]]; then
       IFS=/ read -ra dd_parts <<<"$dd_parent"
       for dd_part in "${dd_parts[@]}"; do
         case "$dd_part" in
-          node_modules|vendor|dist|build|coverage|tmp|out|fixtures|__fixtures__|testdata|.git|.worktrees)
+          node_modules|.git|.worktrees)
+            # Dependency stores and git internals are never the repository's own declarations.
             dd_skip=1 ;;
+          vendor|dist|build|coverage|tmp|out|fixtures|__fixtures__|testdata)
+            if [[ -z "$dd_excluded" ]]; then dd_excluded="$dd_part"; fi ;;
         esac
       done
     fi
@@ -109,7 +114,10 @@ dep_discovery_classify() {
         esac ;;
     esac
     [[ -n "$dd_kind" ]] || continue
-    if [[ "$dd_status" == 'scanned' && "$dd_enabled" != *" ${dd_token} "* ]]; then
+    if [[ -n "$dd_excluded" ]]; then
+      dd_status="excluded"
+      dd_reason="excluded_directory_${dd_excluded}"
+    elif [[ "$dd_status" == 'scanned' && "$dd_enabled" != *" ${dd_token} "* ]]; then
       dd_status="skipped"
       dd_reason="ecosystem_not_enabled"
     fi
@@ -206,6 +214,57 @@ dep_discovery_watch_dirs() {
   fi
 }
 
+# dep_discovery_dir_matches <dependabot-directory> <repo-relative-dir>
+# Dependabot directory globs: `*` matches within one path segment, `**` matches across segments.
+dep_discovery_dir_matches() {
+  local dd_glob="${1#/}" dd_dir="$2" dd_re dd_ch dd_i
+  [[ -n "$dd_glob" ]] || dd_glob="."
+  if [[ "$dd_glob" != *'*'* ]]; then
+    [[ "$dd_dir" == "$dd_glob" ]]
+    return
+  fi
+  dd_re="^"
+  for (( dd_i = 0; dd_i < ${#dd_glob}; dd_i++ )); do
+    dd_ch="${dd_glob:dd_i:1}"
+    if [[ "$dd_ch" == '*' ]]; then
+      if [[ "${dd_glob:dd_i+1:1}" == '*' ]]; then
+        dd_re+='.*'
+        dd_i=$(( dd_i + 1 ))
+      else
+        dd_re+='[^/]*'
+      fi
+    elif [[ "$dd_ch" =~ [A-Za-z0-9_/-] ]]; then
+      dd_re+="$dd_ch"
+    else
+      dd_re+="\\${dd_ch}"
+    fi
+  done
+  dd_re+='$'
+  [[ "$dd_dir" =~ $dd_re ]]
+}
+
+# The directories a Dependabot entry may watch a discovered file from, one per line. A Cargo manifest
+# is also covered from every ancestor (a workspace member is bumped through its root), and a
+# requirements/*.txt file from the directory above `requirements`.
+dep_discovery_watch_dirs_all() {
+  local -r dd_w_kind="$1" dd_w_path="$2"
+  local dd_d
+  dep_discovery_watch_dirs "$dd_w_kind" "$dd_w_path"
+  dd_d="${dd_w_path%/*}"
+  if [[ "$dd_w_path" != */* ]]; then dd_d="."; fi
+  if [[ "$dd_w_kind" == 'cargo' ]]; then
+    while [[ "$dd_d" == */* ]]; do
+      dd_d="${dd_d%/*}"
+      printf '%s\n' "$dd_d"
+    done
+    if [[ "$dd_d" != '.' ]]; then printf '.\n'; fi
+  elif [[ "$dd_w_kind" == 'python' && "$dd_w_path" == */requirements/*.txt ]]; then
+    printf '%s\n' "${dd_w_path%/requirements/*}"
+  elif [[ "$dd_w_kind" == 'python' && "$dd_w_path" == requirements/*.txt ]]; then
+    printf '.\n'
+  fi
+}
+
 dep_discovery_crosscheck() {
   local -r dd_discovered="$1" dd_entries="$2"
   local dd_kind dd_path dd_status dd_reason dd_eco_list dd_cand dd_first dd_entry_eco dd_entry_dir
@@ -213,6 +272,7 @@ dep_discovery_crosscheck() {
 
   while IFS=$'\t' read -r dd_kind dd_path dd_status dd_reason; do
     [[ -n "$dd_kind" ]] || continue
+    [[ "$dd_status" != 'excluded' ]] || continue
     dd_eco_list="$(dep_discovery_dependabot_ecosystems "$dd_kind")"
     [[ -n "$dd_eco_list" ]] || continue
     dd_first="$(dep_discovery_watch_dirs "$dd_kind" "$dd_path" | head -n 1)"
@@ -220,14 +280,11 @@ dep_discovery_crosscheck() {
     while IFS=$'\t' read -r dd_entry_eco dd_entry_dir; do
       [[ -n "$dd_entry_eco" ]] || continue
       case " ${dd_eco_list} " in *" ${dd_entry_eco} "*) ;; *) continue ;; esac
-      dd_norm="${dd_entry_dir#/}"
-      [[ -n "$dd_norm" ]] || dd_norm="."
       while IFS= read -r dd_cand; do
-        # shellcheck disable=SC2053  # the right-hand side is a Dependabot directory glob on purpose
-        if [[ "$dd_cand" == $dd_norm ]]; then
+        if dep_discovery_dir_matches "$dd_entry_dir" "$dd_cand"; then
           dd_covered=1
         fi
-      done < <(dep_discovery_watch_dirs "$dd_kind" "$dd_path")
+      done < <(dep_discovery_watch_dirs_all "$dd_kind" "$dd_path")
       (( dd_covered == 0 )) || break
     done <"$dd_entries"
     if (( dd_covered == 0 )); then
@@ -254,7 +311,7 @@ dep_discovery_crosscheck() {
         if [[ "$dd_cand" == "$dd_norm" ]]; then
           dd_found=1
         fi
-      done < <(dep_discovery_watch_dirs "$dd_kind" "$dd_path")
+      done < <(dep_discovery_watch_dirs_all "$dd_kind" "$dd_path")
       (( dd_found == 0 )) || break
     done <"$dd_discovered"
     if (( dd_found == 0 )); then
