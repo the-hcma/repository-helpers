@@ -281,56 +281,154 @@ require_no_open_threads() {
   exit 2
 }
 
-# resolve_pr_repo_slug <pr> — resolves OWNER/NAME for <pr> using the PR's own URL first, falling back only to
-# explicit --repo / GH_REPO (never the clone origin, matching open_review_threads). Prints empty on failure.
+# resolve_pr_repo_slug <pr> — resolves OWNER/NAME and optional GitHub Enterprise host for <pr> using the PR's
+# own URL first, falling back only to explicit --repo / GH_REPO (never the clone origin, matching
+# open_review_threads). Populates resolved_pr_slug and resolved_pr_host (empty for github.com).
+resolved_pr_slug=''
+resolved_pr_host=''
 resolve_pr_repo_slug() {
   local -r target="$1"
-  local url slug=''
+  local url host='' slug=''
   local -a repo_flags=()
 
+  resolved_pr_slug=''
+  resolved_pr_host=''
   [[ -z "$repo_arg" ]] || repo_flags=(--repo "$repo_arg")
   url="$(gh_read "merge-stack gh pr url ${target}" pr view "$target" "${repo_flags[@]+"${repo_flags[@]}"}" --json url --jq .url)" || url=''
   if [[ "$url" =~ ^https?://([^/]+)/([^/]+/[^/]+)/pull/[0-9]+ ]]; then
+    host="${BASH_REMATCH[1]}"
     slug="${BASH_REMATCH[2]}"
+    if [[ "${host,,}" == 'github.com' ]]; then
+      host=''
+    fi
   else
     slug="${repo_arg:-${GH_REPO:-}}"
     if [[ "$slug" == */*/* ]]; then
+      host="${slug%%/*}"
       slug="${slug#*/}"
+      if [[ "${host,,}" == 'github.com' ]]; then
+        host=''
+      fi
     fi
   fi
   if [[ "$slug" == */* ]]; then
-    printf '%s' "$slug"
+    resolved_pr_slug="$slug"
+    resolved_pr_host="$host"
+    return 0
   fi
+  return 1
+}
+
+# reviewed_pr_heads — maps each checked PR number to the exact headRefOid that passed agent review, so
+# subsequent signed-commit and merge checks refuse if HEAD moves between the review gate and merge.
+declare -A reviewed_pr_heads=()
+agent_review_env_loaded=0
+
+# merge_stack_enabled_reviewer_outstanding <snapshot> <head> <slug> <pr> — returns 0 (outstanding) when any
+# enabled agent reviewer still has a pending review request or running check on HEAD, or when no enabled
+# reviewer has finished yet. Mirrors wait-for-agent-review's multi-reviewer gate so a single reviewer's pass
+# cannot mask another enabled reviewer that is still pending on HEAD.
+merge_stack_enabled_reviewer_outstanding() {
+  local -r snapshot="$1"
+  local -r head="$2"
+  local -r slug="$3"
+  local -r target="$4"
+  local saved_agent="${AGENT_REVIEW_AGENT:-copilot}"
+  local agent rc=1
+
+  # Check CodeRabbit running workflow if CodeRabbit is enabled.
+  if agent_review_reviewers_is_enabled coderabbit "$slug" \
+    && agent_review_named_pr_check_is_pending "$slug" "$target" 'CodeRabbit'; then
+    printf 'CodeRabbit check is still running on head %s' "${head:0:7}"
+    return 0
+  fi
+
+  for agent in copilot bugbot; do
+    if ! agent_review_reviewers_is_enabled "$agent" "$slug"; then
+      continue
+    fi
+    agent_review_use_agent "$agent"
+    if declare -F agent_review_profile_review_outstanding >/dev/null 2>&1 \
+      && agent_review_profile_review_outstanding "$snapshot" "$head" "$slug" "$target" 2>/dev/null; then
+      rc=0
+      case "$agent" in
+        copilot) printf 'Copilot review is still pending on head %s' "${head:0:7}" ;;
+        bugbot) printf 'Bugbot review is still pending on head %s' "${head:0:7}" ;;
+        *) printf '%s review is still pending on head %s' "$agent" "${head:0:7}" ;;
+      esac
+      break
+    fi
+    if declare -F agent_review_profile_head_check_running >/dev/null 2>&1 \
+      && agent_review_profile_head_check_running "$slug" "$target" "$head" 2>/dev/null; then
+      rc=0
+      case "$agent" in
+        copilot) printf 'Copilot check is still running on head %s' "${head:0:7}" ;;
+        bugbot) printf 'Bugbot check is still running on head %s' "${head:0:7}" ;;
+        *) printf '%s check is still running on head %s' "$agent" "${head:0:7}" ;;
+      esac
+      break
+    fi
+  done
+  agent_review_use_agent "$saved_agent"
+  return "$rc"
 }
 
 # require_agent_review_on_head <pr> — refuse (exit 2) when an enabled agent reviewer has not finished reviewing
 # the PR's current headRefOid (repository-helpers#967), unless:
 #   - --allow-pending-agent-review was passed (prints one NOTE: MERGE_STACK_AGENT_REVIEW_ALLOWED line),
 #   - agent review is disabled for the repository (agent-review-enabled=false or empty chain),
-#   - an enabled agent reviewer has delivered a recognized pass on HEAD, or
+#   - an enabled agent reviewer has delivered a recognized pass on HEAD and no other enabled reviewer has a
+#     pending request or running check on HEAD, or
 #   - the PR has already met AGENT_REVIEW_MAX_ROUNDS (and has zero open threads, already verified by
 #     require_no_open_threads).
 # Unreadable repository/PR snapshot state fails closed (exit 2).
 require_agent_review_on_head() {
   local -r target="$1"
   local slug owner name snapshot head max_rounds rounds wait_script loop_cmd reason='' open_threads
+  local saved_gh_host="${GH_HOST:-}" saved_gh_host_was_set=0
+  local saved_rev_cache="${AGENT_REVIEW_REVIEWERS_CACHE_DIR:-}" saved_rev_cache_was_set=0
+  local saved_max_cache="${AGENT_REVIEW_MAX_ROUNDS_CACHE_DIR:-}" saved_max_cache_was_set=0
 
   if (( allow_pending_agent_review == 1 )); then
     printf 'NOTE: MERGE_STACK_AGENT_REVIEW_ALLOWED pr=#%s reason=--allow-pending-agent-review\n' "$target"
     return 0
   fi
 
+  if (( agent_review_env_loaded == 0 )); then
+    agent_review_load_env
+    agent_review_env_loaded=1
+  fi
+
   wait_script="$(printf '%q' "$(cd "${script_dir}/.." && pwd)/wait-for-agent-review")"
   loop_cmd="${wait_script} loop --pr ${target}${repo_arg:+ --repo ${repo_arg}}"
 
-  slug="$(resolve_pr_repo_slug "$target")"
+  resolve_pr_repo_slug "$target" || true
+  slug="$resolved_pr_slug"
   if [[ "$slug" != */* ]]; then
     printf 'ERROR: merge-stack: could not resolve repository for PR #%s to verify agent review on HEAD; nothing was merged (run %s, or pass --allow-pending-agent-review)\n' \
       "$target" "$loop_cmd" >&2
     exit 2
   fi
 
+  # Scope GH_HOST and reviewer/max-rounds cache dirs when targeting a non-github.com host so enterprise repos
+  # never query github.com or collide with github.com cache entries.
+  [[ -v GH_HOST ]] && saved_gh_host_was_set=1
+  [[ -v AGENT_REVIEW_REVIEWERS_CACHE_DIR ]] && saved_rev_cache_was_set=1
+  [[ -v AGENT_REVIEW_MAX_ROUNDS_CACHE_DIR ]] && saved_max_cache_was_set=1
+  if [[ -n "${resolved_pr_host}" ]]; then
+    export GH_HOST="${resolved_pr_host}"
+    export AGENT_REVIEW_REVIEWERS_CACHE_DIR="${AGENT_REVIEW_REVIEWERS_CACHE_DIR:-${HOME}/scratch/repository-helpers/agent-reviewers}/${resolved_pr_host}"
+    export AGENT_REVIEW_MAX_ROUNDS_CACHE_DIR="${AGENT_REVIEW_MAX_ROUNDS_CACHE_DIR:-${HOME}/scratch/repository-helpers/agent-review-max-rounds}/${resolved_pr_host}"
+  fi
+
+  _restore_agent_review_host_env() {
+    if (( saved_gh_host_was_set == 1 )); then export GH_HOST="${saved_gh_host}"; else unset GH_HOST; fi
+    if (( saved_rev_cache_was_set == 1 )); then export AGENT_REVIEW_REVIEWERS_CACHE_DIR="${saved_rev_cache}"; else unset AGENT_REVIEW_REVIEWERS_CACHE_DIR; fi
+    if (( saved_max_cache_was_set == 1 )); then export AGENT_REVIEW_MAX_ROUNDS_CACHE_DIR="${saved_max_cache}"; else unset AGENT_REVIEW_MAX_ROUNDS_CACHE_DIR; fi
+  }
+
   if agent_review_reviewers_is_disabled "$slug"; then
+    _restore_agent_review_host_env
     return 0
   fi
 
@@ -338,11 +436,13 @@ require_agent_review_on_head() {
   name="${slug#*/}"
   snapshot="$(agent_review_graphql_pr_snapshot "$owner" "$name" "$target" 2>/dev/null)" || snapshot=''
   if [[ -z "$snapshot" ]]; then
+    _restore_agent_review_host_env
     printf 'ERROR: merge-stack: could not read agent review state for PR #%s; nothing was merged (run %s, or pass --allow-pending-agent-review)\n' \
       "$target" "$loop_cmd" >&2
     exit 2
   fi
   if ! ( agent_review_assert_snapshot_complete "$snapshot" ) 2>/dev/null; then
+    _restore_agent_review_host_env
     printf 'ERROR: merge-stack: PR #%s agent review snapshot is incomplete (truncated); nothing was merged (run %s, or pass --allow-pending-agent-review)\n' \
       "$target" "$loop_cmd" >&2
     exit 2
@@ -350,13 +450,23 @@ require_agent_review_on_head() {
 
   head="$(ar_runner_jq_file "merge-stack jq snapshot head" "${snapshot}" -r '.data.repository.pullRequest.headRefOid // ""' 2>/dev/null)" || head=''
   if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
+    _restore_agent_review_host_env
     printf 'ERROR: merge-stack: could not read headRefOid for PR #%s to verify agent review; nothing was merged (run %s, or pass --allow-pending-agent-review)\n' \
       "$target" "$loop_cmd" >&2
     exit 2
   fi
 
-  # A recognized pass from an enabled reviewer on HEAD satisfies the gate.
+  # A recognized pass from an enabled reviewer on HEAD satisfies the gate only when no other enabled reviewer
+  # still has an outstanding request or running check on HEAD.
   if agent_review_agent_signed_off_on_head "$snapshot" "$head" "$slug" "$target"; then
+    if reason="$(merge_stack_enabled_reviewer_outstanding "$snapshot" "$head" "$slug" "$target")"; then
+      _restore_agent_review_host_env
+      printf 'ERROR: merge-stack: PR #%s agent review on HEAD is not complete (%s); nothing was merged. Wait for review: %s (--allow-pending-agent-review merges anyway)\n' \
+        "$target" "$reason" "$loop_cmd" >&2
+      exit 2
+    fi
+    reviewed_pr_heads["$target"]="$head"
+    _restore_agent_review_host_env
     return 0
   fi
 
@@ -368,18 +478,20 @@ require_agent_review_on_head() {
     if [[ "$open_threads" == '0' ]]; then
       rounds="$(agent_review_feedback_rounds_from_snapshot "$snapshot" 2>/dev/null)" || rounds=''
       if [[ "$rounds" =~ ^[0-9]+$ ]] && (( 10#${rounds} >= 10#${max_rounds} )); then
+        reviewed_pr_heads["$target"]="$head"
+        _restore_agent_review_host_env
         return 0
       fi
     fi
   fi
 
-  # Check whether an enabled reviewer is explicitly pending in reviewRequests to give a sharper diagnostic.
-  if agent_review_reviewers_is_enabled copilot "$slug" \
-    && ar_runner_jq_file "merge-stack jq copilot pending" --probe "${snapshot}" -e 'any(.data.repository.pullRequest.reviewRequests.nodes[]?.requestedReviewer.login? // empty; ascii_downcase == "copilot" or ascii_downcase == "copilot-pull-request-reviewer")' >/dev/null 2>&1; then
-    reason="Copilot review is still pending on head ${head:0:7}"
+  # Check whether an enabled reviewer is explicitly pending to give a sharper diagnostic.
+  if reason="$(merge_stack_enabled_reviewer_outstanding "$snapshot" "$head" "$slug" "$target")"; then
+    :
   else
     reason="no enabled agent reviewer has finished reviewing head ${head:0:7} yet"
   fi
+  _restore_agent_review_host_env
   printf 'ERROR: merge-stack: PR #%s agent review on HEAD is not complete (%s); nothing was merged. Wait for review: %s (--allow-pending-agent-review merges anyway)\n' \
     "$target" "$reason" "$loop_cmd" >&2
   exit 2
@@ -556,6 +668,10 @@ require_signed_commits() {
       fi
       if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
         failed="could not read the head commit of PR #${target}"
+        break
+      fi
+      if [[ -n "${reviewed_pr_heads[$target]:-}" && "$head" != "${reviewed_pr_heads[$target]}" ]]; then
+        failed="the head of PR #${target} moved after agent review was checked (${reviewed_pr_heads[$target]:0:7} -> ${head:0:7})"
         break
       fi
       run_trusted_signed_check "$trusted_dir" "$slug" "$target" "$head" || status=$?
