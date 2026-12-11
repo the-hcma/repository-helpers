@@ -50,7 +50,7 @@ Top-level scripts (see [README.md](./README.md) for operator-oriented summaries)
 
 | Area | Script | Role |
 | --- | --- | --- |
-| Dependencies | `scripts/dep-updater` | Open one combined dependency-update PR (npm, Python, Rust, Actions); `--per-package` stacks one PR per package (#908). It also lists every dependency-bearing file in the committed tree (`scripts/lib/dep-discovery`) with a scanned or unsupported status (`NOTE: DEP_PLACE_UNSUPPORTED`, `discovery.places` in `--report-json`) and cross-checks it against `.github/dependabot.yml` (`NOTE: DEPENDABOT_GAP`, `DEPENDABOT_ORPHAN`, `DEPENDABOT_CONFIG_MISSING`), so a Dockerfile or a second project is never skipped silently (#918). |
+| Dependencies | `scripts/dep-updater` | Open one combined dependency-update PR (npm, Python, Rust, Actions); `--per-package` stacks one PR per package (#908). It also lists every dependency-bearing file in the committed tree (`scripts/lib/dep-discovery`) with a scanned, skipped or unsupported status (`NOTE: DEP_PLACE_UNSUPPORTED` / `DEP_PLACE_SKIPPED`, `discovery.places` in `--report-json`) and cross-checks it against `.github/dependabot.yml` (`NOTE: DEPENDABOT_GAP`, `DEPENDABOT_ORPHAN`, `DEPENDABOT_CONFIG_MISSING` / `UNREADABLE`), so a Dockerfile or a second project is never skipped silently (#918). |
 | Batch automation | `scripts/dep-updater-batch-run` | Daily `--batch --all` across a scan root; email report. |
 | Dep-updater CI | `scripts/dep-updater-ci-org-dry-run` | Clone org repos and `--batch --all --dry-run` for PR validation. |
 | Repo practices | `scripts/github-repo-lint` | Audit/onboard org repos (merge queue, `protect-main`, workflows). |

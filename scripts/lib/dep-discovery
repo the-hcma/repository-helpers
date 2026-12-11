@@ -3,25 +3,33 @@
 # Discovery of every place a repository declares a dependency, and a cross-check against
 # .github/dependabot.yml (repository-helpers#918). Pure functions over text on stdin or in files, so
 # the callers decide where the file list comes from (origin/main tree, work tree, find) and tests
-# need no git.
+# need no git. Every local here carries a dd_ prefix: dep-updater makes `dir`, `path` and other
+# generic names readonly before it calls in, and a `local dir` would die on the first real run.
 #
-# dep_discovery_classify <npm-project-prefix>
+# dep_discovery_classify [<npm-project-prefix> [<enabled-kinds>]]
 #   stdin: repo-relative paths, one per line. stdout: one TSV row per dependency-bearing file:
 #   kind <TAB> path <TAB> status <TAB> reason
-#   status is `scanned` (dep-updater reads it) or `unsupported` (found, not handled yet; reason names
-#   why). Paths under vendored, build-output or fixture directories are left out.
+#   status is `scanned` (dep-updater reads it), `skipped` (it would, but this run excludes that
+#   ecosystem: reason ecosystem_not_enabled) or `unsupported` (found, not handled yet; the reason
+#   names why). <enabled-kinds> is a space-separated subset of: github-actions npm python
+#   python-requirements cargo; left out, every kind counts as enabled. Paths under vendored,
+#   build-output or fixture directories are left out.
 #
 # dep_discovery_dependabot_entries
-#   stdin: the text of dependabot.yml. stdout: `ecosystem <TAB> directory` per configured directory
-#   (`directory:` and every item of `directories:`).
+#   stdin: the text of dependabot.yml. stdout: `ecosystem <TAB> directory` per configured directory,
+#   whatever the key order inside an `updates` item and whether `directories` is a block or a flow
+#   list.
 #
 # dep_discovery_crosscheck <discovery-tsv-file> <dependabot-entries-file>
 #   stdout: `gap <TAB> ecosystem <TAB> path <TAB> dir` for a manifest Dependabot does not watch and
 #   `orphan <TAB> ecosystem <TAB> dir` for a Dependabot entry whose directory holds no manifest of
-#   that ecosystem (an entry with a glob is never reported as an orphan).
+#   that ecosystem. An entry with a glob, and an ecosystem this library does not classify (gomod,
+#   terraform, ...), is never reported as an orphan.
 
 dep_discovery_classify() {
-  local dd_path dd_base dd_parent dd_kind dd_status dd_reason dd_part dd_skip
+  local dd_path dd_base dd_parent dd_kind dd_status dd_reason dd_part dd_skip dd_token
+  local -r dd_prefix="${1:-}"
+  local -r dd_enabled=" ${2-github-actions npm python python-requirements cargo} "
   local -a dd_parts=()
 
   while IFS= read -r dd_path; do
@@ -46,35 +54,47 @@ dep_discovery_classify() {
     dd_kind=""
     dd_status="unsupported"
     dd_reason=""
+    dd_token=""
     case "$dd_path" in
       .github/workflows/*.yml|.github/workflows/*.yaml)
-        dd_kind="github-actions"; dd_status="scanned" ;;
-      .github/actions/*/action.yml|.github/actions/*/action.yaml)
-        dd_kind="github-actions-composite"; dd_reason="composite_action_pins_not_scanned" ;;
+        dd_kind="github-actions"; dd_status="scanned"; dd_token="github-actions" ;;
+      */requirements/*.txt|requirements/*.txt)
+        dd_kind="python"; dd_reason="python_requirements_file_not_scanned" ;;
       *)
         case "$dd_base" in
+          action.yml|action.yaml)
+            dd_kind="github-actions-composite"; dd_reason="composite_action_pins_not_scanned" ;;
           Dockerfile|Dockerfile.*|*.Dockerfile)
             dd_kind="docker"; dd_reason="dockerfile_base_images_not_scanned" ;;
           docker-compose*.yml|docker-compose*.yaml|compose.yml|compose.yaml|compose.*.yml|compose.*.yaml)
             dd_kind="docker-compose"; dd_reason="compose_image_tags_not_scanned" ;;
           package.json)
             dd_kind="npm"
-            if [[ "$dd_parent" == "." || "$dd_parent" == "${1:-}" ]]; then
-              dd_status="scanned"
+            if [[ "$dd_parent" == "." || "$dd_parent" == "$dd_prefix" ]]; then
+              dd_status="scanned"; dd_token="npm"
             else
               dd_reason="not_the_selected_npm_project"
             fi ;;
-          pyproject.toml|Pipfile|requirements.txt)
+          pyproject.toml|Pipfile)
             dd_kind="python"
             if [[ "$dd_parent" == "." ]]; then
-              dd_status="scanned"
+              dd_status="scanned"; dd_token="python"
             else
               dd_reason="nested_python_project_not_scanned"
             fi ;;
+          requirements.txt)
+            dd_kind="python"
+            if [[ "$dd_parent" == "." ]]; then
+              dd_status="scanned"; dd_token="python-requirements"
+            else
+              dd_reason="nested_python_project_not_scanned"
+            fi ;;
+          requirements*.txt|setup.py|setup.cfg)
+            dd_kind="python"; dd_reason="python_file_not_scanned" ;;
           Cargo.toml)
             dd_kind="cargo"
             if [[ "$dd_parent" == "." ]]; then
-              dd_status="scanned"
+              dd_status="scanned"; dd_token="cargo"
             else
               dd_reason="nested_cargo_manifest_not_scanned"
             fi ;;
@@ -89,30 +109,73 @@ dep_discovery_classify() {
         esac ;;
     esac
     [[ -n "$dd_kind" ]] || continue
+    if [[ "$dd_status" == 'scanned' && "$dd_enabled" != *" ${dd_token} "* ]]; then
+      dd_status="skipped"
+      dd_reason="ecosystem_not_enabled"
+    fi
     printf '%s\t%s\t%s\t%s\n' "$dd_kind" "$dd_path" "$dd_status" "$dd_reason"
   done
 }
 
+# One `ecosystem<TAB>directory` row per configured directory. An `updates` item is collected whole
+# before it is printed, because YAML mapping keys have no required order (`- directory: /` may come
+# before `package-ecosystem:`).
 dep_discovery_dependabot_entries() {
   awk '
     function val(s) {
-      sub(/^.*:[[:space:]]*/, "", s)
-      sub(/^[[:space:]]*-[[:space:]]*/, "", s)
+      sub(/^[^:]*:[[:space:]]*/, "", s)
       gsub(/["\047[:space:]]/, "", s)
       return s
     }
+    function flush(   i) {
+      if (eco != "") {
+        for (i = 1; i <= nd; i++) print eco "\t" dirs[i]
+      }
+      eco = ""; nd = 0; in_dirs = 0
+    }
+    BEGIN { base = -1 }
     { line = $0; sub(/[[:space:]]*#.*/, "", line) }
-    line ~ /package-ecosystem:/ { eco = val(line); in_dirs = 0; next }
-    line ~ /^[[:space:]]*directory:/ { print eco "\t" val(line); in_dirs = 0; next }
-    line ~ /^[[:space:]]*directories:/ { in_dirs = 1; next }
+    line ~ /^[[:space:]]*$/ { next }
+    line ~ /^[^[:space:]-]/ {
+      flush(); started = 0; base = -1
+      updates = (line ~ /^updates:/)
+      next
+    }
+    !updates { next }
+    {
+      match(line, /^[[:space:]]*/)
+      ind = RLENGTH
+    }
+    line ~ /^[[:space:]]*-[[:space:]]/ && (base < 0 || ind == base) {
+      if (base < 0) base = ind
+      flush(); started = 1
+      sub(/^[[:space:]]*-[[:space:]]*/, "", line)
+    }
+    !started { next }
     in_dirs && line ~ /^[[:space:]]*-[[:space:]]/ {
       item = line
       sub(/^[[:space:]]*-[[:space:]]*/, "", item)
       gsub(/["\047[:space:]]/, "", item)
-      print eco "\t" item
+      dirs[++nd] = item
       next
     }
-    in_dirs && line !~ /^[[:space:]]*$/ { in_dirs = 0 }
+    line ~ /package-ecosystem:/ { eco = val(line); in_dirs = 0; next }
+    line ~ /^[[:space:]]*directory:/ { dirs[++nd] = val(line); in_dirs = 0; next }
+    line ~ /^[[:space:]]*directories:/ {
+      rest = line
+      sub(/^[^:]*:[[:space:]]*/, "", rest)
+      if (rest ~ /^\[/) {
+        gsub(/[\[\]"\047[:space:]]/, "", rest)
+        n = split(rest, parts, ",")
+        for (i = 1; i <= n; i++) if (parts[i] != "") dirs[++nd] = parts[i]
+        in_dirs = 0
+      } else {
+        in_dirs = 1
+      }
+      next
+    }
+    line ~ /^[[:space:]]*[A-Za-z_-]+:/ { in_dirs = 0 }
+    END { flush() }
   '
 }
 
@@ -130,49 +193,56 @@ dep_discovery_dependabot_ecosystems() {
   esac
 }
 
-# The Dependabot directory (no leading slash, "." for the root) that must list a discovered file.
-dep_discovery_watch_dir() {
+# The Dependabot directories (no leading slash, "." for the root), one per line, any of which lists
+# a discovered file. Workflows are watched from "/" (the documented form) or ".github/workflows".
+dep_discovery_watch_dirs() {
   local -r dd_w_kind="$1" dd_w_path="$2"
   if [[ "$dd_w_kind" == 'github-actions' ]]; then
-    printf '.'
+    printf '.\n.github/workflows\n'
   elif [[ "$dd_w_path" == */* ]]; then
-    printf '%s' "${dd_w_path%/*}"
+    printf '%s\n' "${dd_w_path%/*}"
   else
-    printf '.'
+    printf '.\n'
   fi
 }
 
 dep_discovery_crosscheck() {
   local -r dd_discovered="$1" dd_entries="$2"
-  local dd_kind dd_path dd_status dd_reason dd_eco_list dd_watch dd_entry_eco dd_entry_dir dd_norm dd_covered dd_found dd_eco
-  local -a dd_rows=()
+  local dd_kind dd_path dd_status dd_reason dd_eco_list dd_cand dd_first dd_entry_eco dd_entry_dir
+  local dd_norm dd_covered dd_found dd_eco
 
   while IFS=$'\t' read -r dd_kind dd_path dd_status dd_reason; do
     [[ -n "$dd_kind" ]] || continue
     dd_eco_list="$(dep_discovery_dependabot_ecosystems "$dd_kind")"
     [[ -n "$dd_eco_list" ]] || continue
-    dd_watch="$(dep_discovery_watch_dir "$dd_kind" "$dd_path")"
+    dd_first="$(dep_discovery_watch_dirs "$dd_kind" "$dd_path" | head -n 1)"
     dd_covered=0
     while IFS=$'\t' read -r dd_entry_eco dd_entry_dir; do
       [[ -n "$dd_entry_eco" ]] || continue
       case " ${dd_eco_list} " in *" ${dd_entry_eco} "*) ;; *) continue ;; esac
       dd_norm="${dd_entry_dir#/}"
       [[ -n "$dd_norm" ]] || dd_norm="."
-      # shellcheck disable=SC2053  # the right-hand side is a Dependabot directory glob on purpose
-      if [[ "$dd_watch" == $dd_norm ]]; then
-        dd_covered=1
-        break
-      fi
+      while IFS= read -r dd_cand; do
+        # shellcheck disable=SC2053  # the right-hand side is a Dependabot directory glob on purpose
+        if [[ "$dd_cand" == $dd_norm ]]; then
+          dd_covered=1
+        fi
+      done < <(dep_discovery_watch_dirs "$dd_kind" "$dd_path")
+      (( dd_covered == 0 )) || break
     done <"$dd_entries"
     if (( dd_covered == 0 )); then
-      read -ra dd_rows <<<"$dd_eco_list"
-      printf 'gap\t%s\t%s\t%s\n' "${dd_rows[0]}" "$dd_path" "$dd_watch"
+      read -r dd_eco _ <<<"$dd_eco_list"
+      printf 'gap\t%s\t%s\t%s\n' "$dd_eco" "$dd_path" "$dd_first"
     fi
   done <"$dd_discovered"
 
   while IFS=$'\t' read -r dd_entry_eco dd_entry_dir; do
     [[ -n "$dd_entry_eco" ]] || continue
     [[ "$dd_entry_dir" == *'*'* ]] && continue
+    case "$dd_entry_eco" in
+      github-actions|docker|docker-compose|npm|pip|uv|cargo|pre-commit) ;;
+      *) continue ;;
+    esac
     dd_norm="${dd_entry_dir#/}"
     [[ -n "$dd_norm" ]] || dd_norm="."
     dd_found=0
@@ -180,10 +250,12 @@ dep_discovery_crosscheck() {
       [[ -n "$dd_kind" ]] || continue
       dd_eco="$(dep_discovery_dependabot_ecosystems "$dd_kind")"
       case " ${dd_eco} " in *" ${dd_entry_eco} "*) ;; *) continue ;; esac
-      if [[ "$(dep_discovery_watch_dir "$dd_kind" "$dd_path")" == "$dd_norm" ]]; then
-        dd_found=1
-        break
-      fi
+      while IFS= read -r dd_cand; do
+        if [[ "$dd_cand" == "$dd_norm" ]]; then
+          dd_found=1
+        fi
+      done < <(dep_discovery_watch_dirs "$dd_kind" "$dd_path")
+      (( dd_found == 0 )) || break
     done <"$dd_discovered"
     if (( dd_found == 0 )); then
       printf 'orphan\t%s\t%s\n' "$dd_entry_eco" "$dd_norm"
