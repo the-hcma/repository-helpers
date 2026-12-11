@@ -192,6 +192,78 @@ assert_contains 'complete_ready stays false even when another reviewer signed of
 assert_contains 'human_review_requested remains true when another reviewer signed off on head' \
   "$(jq -r '.human_review_requested' <<<"${status_other_signed_off}")" 'true'
 
+# Regression: with AGENT_REVIEW_AGENT=coderabbit and both reviewers enabled, Copilot's current-head
+# "Needs a closer look" verdict must still set human_review_requested=true, preserve reviewer=copilot
+# and its summary, and keep complete_ready=false even if CodeRabbit signed off on HEAD.
+snap_cr_signed_copilot_closer="${work}/snap_cr_signed_copilot_closer.json"
+jq --arg body "$(<"${closer_no_issues}")" '{
+  data: {
+    repository: {
+      pullRequest: {
+        headRefOid: "abc1234567890",
+        reviews: {
+          nodes: [
+            {
+              databaseId: 100,
+              author: {login: "coderabbitai[bot]"},
+              state: "COMMENTED",
+              submittedAt: "2026-04-17T00:00:00Z",
+              body: "**Actionable comments posted: 0**",
+              url: "https://example/r100",
+              commit: {oid: "abc1234567890"}
+            },
+            {
+              databaseId: 101,
+              author: {login: "copilot-pull-request-reviewer"},
+              state: "COMMENTED",
+              submittedAt: "2026-04-17T00:01:00Z",
+              body: $body,
+              url: "https://example/r101",
+              commit: {oid: "abc1234567890"}
+            }
+          ]
+        },
+        reviewRequests: {nodes: []},
+        reviewThreads: {nodes: []},
+        comments: {nodes: []}
+      }
+    }
+  }
+}' <<<'{}' >"${snap_cr_signed_copilot_closer}"
+
+status_cr_active="$(bash -c "set -uo pipefail
+  source '${lib}'
+  agent_review_load_agent_profile coderabbit
+  agent_review_reviewers_is_enabled() {
+    case \"\$1\" in
+      coderabbit|copilot) return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+  agent_review_reviewers_is_disabled() { return 1; }
+  agent_review_pr_merge_json() { printf '{\"state\":\"OPEN\",\"mergeStateStatus\":\"CLEAN\",\"mergeable\":\"MERGEABLE\"}'; }
+  agent_review_ci_state_for_pr() { printf 'SUCCESS\ttrue\t[]'; }
+  agent_review_head_check_state() { printf 'true\tSUCCESS\ttrue\tfalse\tfalse\tfalse'; }
+  agent_review_pr_issue_comments_json_strict() { printf '[]'; }
+  agent_review_pr_is_on_hold() { return 1; }
+  agent_review_all_agents_quota_exhausted() { return 1; }
+  agent_review_agents_status_json() { printf '[]'; }
+  agent_review_coderabbit_rate_limit_state() { printf 'false\t\n'; }
+  agent_review_quota_probe_refresh() { :; }
+  agent_review_quota_is_exhausted() { return 1; }
+  agent_review_agent_signed_off_on_head() { return 0; }
+  snap=\"\$(cat '${snap_cr_signed_copilot_closer}')\"
+  agent_review_status_json_from_snapshot \"\${snap}\" o/r 42" 2>/dev/null)"
+assert_contains 'CodeRabbit-selected status detects Copilot human_review_requested=true' \
+  "$(jq -r '.human_review_requested' <<<"${status_cr_active}")" 'true'
+assert_contains 'CodeRabbit-selected status preserves human_review_reviewer=copilot' \
+  "$(jq -r '.human_review_reviewer' <<<"${status_cr_active}")" 'copilot'
+assert_contains 'CodeRabbit-selected status preserves Copilot summary' \
+  "$(jq -r '.human_review_summary' <<<"${status_cr_active}")" \
+  'Shell script changes touch merge gating and should be sanity-checked by a human before merge.'
+assert_contains 'CodeRabbit-selected status keeps complete_ready=false' \
+  "$(jq -r '.complete_ready' <<<"${status_cr_active}")" 'false'
+
 printf '\n=== cmd_check returns exit 16 for human_review_requested ===\n'
 out="$(STATUS="${status_json}" SNAP_FILE="${snap_closer}" AGENT_REVIEW_ISSUE_COMMENTS_PREFETCH='[]' bash -c '
   set -uo pipefail
@@ -282,14 +354,16 @@ assert_contains 'cmd_complete_idle explains refusal for human review' "$out" 're
 assert_not_contains 'cmd_complete_idle does not email complete' "$out" 'WRONG_IDLE_COMPLETE'
 
 printf '\n=== real cmd_loop + cmd_loop_nothing_outstanding exit-16 end-to-end ===\n'
-# Run the real cmd_loop and real cmd_loop_nothing_outstanding (no stub for cmd_loop_nothing_outstanding),
-# including when CodeRabbit is enabled and rate-limited without a sign-off, to prove exit 16 stops cleanly.
+# Run the real cmd_loop, real cmd_loop_nothing_outstanding, real cmd_loop_refresh_waiting_agents,
+# real agent_review_loop_wait_any, and real cmd_loop_handle_coderabbit_rate_limit with CodeRabbit in
+# cooldown and on the wait list: exit 16 must stop before entering cooldown sleep.
 out="$(STATUS="${status_json}" SNAP_FILE="${snap_closer}" bash -c '
   set -uo pipefail
   source "$1"
   export AGENT_REVIEW_NO_AGENT_GRACE_S=0
   export AGENT_REVIEW_LOOP_LOG=0
   agent_review_use_agent copilot
+  agent_review_loop_wait_add coderabbit abc1234567890
   agent_review_pr_is_merged() { return 1; }
   agent_review_pr_is_closed() { return 1; }
   agent_review_hold_flag() { printf "false"; }
@@ -308,6 +382,7 @@ out="$(STATUS="${status_json}" SNAP_FILE="${snap_closer}" bash -c '
   agent_review_reviewers_is_disabled() { return 1; }
   agent_review_agent_quota_exhausted_for_agent() { return 1; }
   agent_review_agent_quota_rate_limited_for_agent() { [[ "$1" == "coderabbit" ]]; }
+  agent_review_coderabbit_head_state() { printf "rate_limited"; }
   agent_review_named_pr_check_is_pending() { return 1; }
   cmd_loop_coderabbit_answer_outstanding() { return 1; }
   agent_review_agent_signed_off_on_head() { return 1; }
@@ -315,19 +390,19 @@ out="$(STATUS="${status_json}" SNAP_FILE="${snap_closer}" bash -c '
   cmd_loop_complete_at_max_rounds() { return 1; }
   agent_review_pr_released_within() { return 1; }
   cmd_loop_resume_paused_coderabbit() { return 1; }
-  cmd_loop_handle_coderabbit_rate_limit() { return 1; }
-  cmd_loop_maybe_request_agents_on_head() { :; }
-  cmd_loop_refresh_waiting_agents() { :; }
-  agent_review_loop_wait_any() { return 1; }
+  cmd_loop_cooldown_watchdog() { return 1; }
+  cmd_loop_observe_quota_on_pr() { :; }
+  agent_review_sync_active_probe_agent() { return 0; }
+  cmd_loop_sleep_abort_if_pending() { echo "WRONG_COOLDOWN_SLEEP"; return 0; }
   cmd_status() { printf "%s" "$STATUS"; }
-  cmd_check() { printf "%s\n" "$STATUS"; return 16; }
   rc=0
   cmd_loop o/r 42 || rc=$?
   printf "rc=%s\n" "${rc}"
   printf "reason=%s\n" "${agent_review_loop_stop_reason_code:-}"' _ "${wait_script}" 2>&1)"
-assert_contains 'real cmd_loop exits 16 with real cmd_loop_nothing_outstanding (even when CR rate-limited)' "$out" 'rc=16'
+assert_contains 'real cmd_loop exits 16 even with CodeRabbit rate-limited and on wait list' "$out" 'rc=16'
 assert_contains 'real cmd_loop emits NOTE: AGENT_REVIEW_HUMAN_REVIEW_REQUESTED' "$out" 'NOTE: AGENT_REVIEW_HUMAN_REVIEW_REQUESTED pr=#42 repo=o/r head=abc1234 reviewer=copilot reason=needs-closer-look'
 assert_contains 'real cmd_loop records HUMAN_REVIEW_REQUESTED stop reason' "$out" 'reason=HUMAN_REVIEW_REQUESTED'
+assert_not_contains 'real cmd_loop stops before CodeRabbit cooldown sleep' "$out" 'WRONG_COOLDOWN_SLEEP'
 
 printf '\n=== wait message does not blame CodeRabbit when CodeRabbit is inactive ===\n'
 assert_contains 'cmd_loop guards CodeRabbit wait message with coderabbit_active == 1' \
