@@ -65,6 +65,8 @@ readonly dep_updater_exit_missing_tooling
 source "${dep_script_dir}/lib/ci-check-rollup"
 # shellcheck disable=SC1091
 source "${dep_script_dir}/lib/tooling-path"
+# shellcheck source=scripts/lib/dep-discovery
+source "${dep_script_dir}/lib/dep-discovery"
 
 # ---------------------------------------------------------------------------
 # Script-level constants
@@ -135,6 +137,9 @@ npm_project_prefix=""
 py_tool=""
 has_rust=0
 has_gha=0
+# Set by dep_updater_discover_places: TSV rows (kind, path, status, reason) and Dependabot cross-check rows.
+discovered_places=""
+discovery_crosscheck=""
 
 # Set after create_worktree / init_state_file
 worktree_path=""
@@ -3370,6 +3375,60 @@ npm_select_nested_project() {
   fi
 }
 
+# dep_updater_discover_places <git-dir> <ref>
+# Lists every dependency-bearing file in the repository (workflows, composite actions, Dockerfiles,
+# Compose files, manifests at any depth, tool-version files, pre-commit config, deploy YAML), says
+# for each whether dep-updater scans it, and cross-checks the set against .github/dependabot.yml
+# (issue #918). Sets discovered_places and discovery_crosscheck; every unsupported place and every
+# mismatch is one NOTE line on stderr (log is off under --report-json), never a silent skip.
+dep_updater_discover_places() {
+  local -r git_dir="$1"
+  local -r ref="$2"
+  local files_text entries_text tmp_dir kind path status reason gap_kind a b c
+
+  discovered_places=""
+  discovery_crosscheck=""
+  if [[ "$ref" == 'origin/main' ]]; then
+    files_text="$(dep_runner_git_c_stdout "git ls-tree places" "$git_dir" --       -c core.quotePath=false ls-tree -r --name-only origin/main 2>/dev/null || true)"
+    entries_text="$(dep_runner_git_c_stdout "git show dependabot.yml" "$git_dir" --       show origin/main:.github/dependabot.yml 2>/dev/null || true)"
+  else
+    files_text="$(dep_runner_git_c_stdout "git ls-files places" "$git_dir" --       -c core.quotePath=false ls-files 2>/dev/null || true)"
+    entries_text=""
+    if [[ -f "${git_dir}/.github/dependabot.yml" ]]; then
+      entries_text="$(<"${git_dir}/.github/dependabot.yml")"
+    fi
+  fi
+  [[ -n "$files_text" ]] || return 0
+
+  discovered_places="$(dep_discovery_classify "${npm_project_prefix:-}" <<<"$files_text")"
+  [[ -n "$discovered_places" ]] || return 0
+
+  while IFS=$'\t' read -r kind path status reason; do
+    [[ -n "$kind" ]] || continue
+    if [[ "$status" == 'unsupported' ]]; then
+      printf 'NOTE: DEP_PLACE_UNSUPPORTED kind=%s path=%s reason=%s\n' "$kind" "$path" "$reason" >&2
+    fi
+  done <<<"$discovered_places"
+
+  if [[ -z "$entries_text" ]]; then
+    printf 'NOTE: DEPENDABOT_CONFIG_MISSING repo=%s\n' "$git_dir" >&2
+    return 0
+  fi
+  tmp_dir="$(mktemp -d)"
+  printf '%s\n' "$discovered_places" >"${tmp_dir}/discovered"
+  dep_discovery_dependabot_entries <<<"$entries_text" >"${tmp_dir}/entries"
+  discovery_crosscheck="$(dep_discovery_crosscheck "${tmp_dir}/discovered" "${tmp_dir}/entries")"
+  rm -rf "$tmp_dir"
+  while IFS=$'\t' read -r gap_kind a b c; do
+    [[ -n "$gap_kind" ]] || continue
+    if [[ "$gap_kind" == 'gap' ]]; then
+      printf 'NOTE: DEPENDABOT_GAP ecosystem=%s path=%s dependabot_dir=%s\n' "$a" "$b" "$c" >&2
+    else
+      printf 'NOTE: DEPENDABOT_ORPHAN ecosystem=%s dir=%s\n' "$a" "$b" >&2
+    fi
+  done <<<"$discovery_crosscheck"
+}
+
 detect_ecosystem() {
   has_npm=0
   npm_tool=""
@@ -3511,6 +3570,7 @@ detect_ecosystem() {
     fi
   fi
   log "Detected: ${eco_msg}"
+  dep_updater_discover_places "$dir" "$detect_ref"
 
   # Log ecosystem tool paths and versions alongside core tooling.
   log "[ecosystem tooling]"
@@ -10429,8 +10489,15 @@ _emit_report_json() {
     --arg repo "$dir" \
     --argjson cves "$cves_json" \
     --argjson updates "$updates_json" \
-    '{
+    --arg places "${discovered_places:-}" \
+    --arg crosscheck "${discovery_crosscheck:-}" \
+    'def rows($t): [$t | split("\n")[] | select(length > 0) | split("\t")];
+    {
       repo: $repo,
+      discovery: {
+        places: [rows($places)[] | {kind: .[0], path: .[1], status: .[2], reason: .[3]}],
+        dependabot: [rows($crosscheck)[] | {result: .[0], ecosystem: .[1], path_or_dir: .[2], dir: (.[3] // null)}]
+      },
       has_updates: (($updates | length) > 0),
       has_cves: (($cves | length) > 0),
       cves: $cves,

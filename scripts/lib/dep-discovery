@@ -1,0 +1,192 @@
+# shellcheck shell=bash
+#
+# Discovery of every place a repository declares a dependency, and a cross-check against
+# .github/dependabot.yml (repository-helpers#918). Pure functions over text on stdin or in files, so
+# the callers decide where the file list comes from (origin/main tree, work tree, find) and tests
+# need no git.
+#
+# dep_discovery_classify <npm-project-prefix>
+#   stdin: repo-relative paths, one per line. stdout: one TSV row per dependency-bearing file:
+#   kind <TAB> path <TAB> status <TAB> reason
+#   status is `scanned` (dep-updater reads it) or `unsupported` (found, not handled yet; reason names
+#   why). Paths under vendored, build-output or fixture directories are left out.
+#
+# dep_discovery_dependabot_entries
+#   stdin: the text of dependabot.yml. stdout: `ecosystem <TAB> directory` per configured directory
+#   (`directory:` and every item of `directories:`).
+#
+# dep_discovery_crosscheck <discovery-tsv-file> <dependabot-entries-file>
+#   stdout: `gap <TAB> ecosystem <TAB> path <TAB> dir` for a manifest Dependabot does not watch and
+#   `orphan <TAB> ecosystem <TAB> dir` for a Dependabot entry whose directory holds no manifest of
+#   that ecosystem (an entry with a glob is never reported as an orphan).
+
+dep_discovery_classify() {
+  local path base dir kind status reason part skip
+  local -a parts=()
+
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    dir="."
+    if [[ "$path" == */* ]]; then
+      dir="${path%/*}"
+    fi
+    skip=0
+    if [[ "$dir" != "." ]]; then
+      IFS=/ read -ra parts <<<"$dir"
+      for part in "${parts[@]}"; do
+        case "$part" in
+          node_modules|vendor|dist|build|coverage|tmp|out|fixtures|__fixtures__|testdata|.git|.worktrees)
+            skip=1 ;;
+        esac
+      done
+    fi
+    (( skip == 0 )) || continue
+
+    base="${path##*/}"
+    kind=""
+    status="unsupported"
+    reason=""
+    case "$path" in
+      .github/workflows/*.yml|.github/workflows/*.yaml)
+        kind="github-actions"; status="scanned" ;;
+      .github/actions/*/action.yml|.github/actions/*/action.yaml)
+        kind="github-actions-composite"; reason="composite_action_pins_not_scanned" ;;
+      *)
+        case "$base" in
+          Dockerfile|Dockerfile.*|*.Dockerfile)
+            kind="docker"; reason="dockerfile_base_images_not_scanned" ;;
+          docker-compose*.yml|docker-compose*.yaml|compose.yml|compose.yaml|compose.*.yml|compose.*.yaml)
+            kind="docker-compose"; reason="compose_image_tags_not_scanned" ;;
+          package.json)
+            kind="npm"
+            if [[ "$dir" == "." || "$dir" == "${1:-}" ]]; then
+              status="scanned"
+            else
+              reason="not_the_selected_npm_project"
+            fi ;;
+          pyproject.toml|Pipfile|requirements.txt)
+            kind="python"
+            if [[ "$dir" == "." ]]; then
+              status="scanned"
+            else
+              reason="nested_python_project_not_scanned"
+            fi ;;
+          Cargo.toml)
+            kind="cargo"
+            if [[ "$dir" == "." ]]; then
+              status="scanned"
+            else
+              reason="nested_cargo_manifest_not_scanned"
+            fi ;;
+          .tool-versions|.nvmrc|.python-version|rust-toolchain|rust-toolchain.toml)
+            kind="tool-version"; reason="tool_version_pin_not_scanned" ;;
+          .pre-commit-config.yaml|.pre-commit-config.yml)
+            kind="pre-commit"; reason="pre_commit_rev_pins_not_scanned" ;;
+          *.yml|*.yaml)
+            if [[ "$path" == deploy/* ]]; then
+              kind="deploy-yaml"; reason="image_tags_in_deploy_yaml_not_scanned"
+            fi ;;
+        esac ;;
+    esac
+    [[ -n "$kind" ]] || continue
+    printf '%s\t%s\t%s\t%s\n' "$kind" "$path" "$status" "$reason"
+  done
+}
+
+dep_discovery_dependabot_entries() {
+  awk '
+    function val(s) {
+      sub(/^.*:[[:space:]]*/, "", s)
+      sub(/^[[:space:]]*-[[:space:]]*/, "", s)
+      gsub(/["\047[:space:]]/, "", s)
+      return s
+    }
+    { line = $0; sub(/[[:space:]]*#.*/, "", line) }
+    line ~ /package-ecosystem:/ { eco = val(line); in_dirs = 0; next }
+    line ~ /^[[:space:]]*directory:/ { print eco "\t" val(line); in_dirs = 0; next }
+    line ~ /^[[:space:]]*directories:/ { in_dirs = 1; next }
+    in_dirs && line ~ /^[[:space:]]*-[[:space:]]/ {
+      item = line
+      sub(/^[[:space:]]*-[[:space:]]*/, "", item)
+      gsub(/["\047[:space:]]/, "", item)
+      print eco "\t" item
+      next
+    }
+    in_dirs && line !~ /^[[:space:]]*$/ { in_dirs = 0 }
+  '
+}
+
+# Dependabot ecosystem names that watch a discovered kind (empty: no ecosystem covers it).
+dep_discovery_dependabot_ecosystems() {
+  case "$1" in
+    github-actions|github-actions-composite) printf 'github-actions' ;;
+    docker) printf 'docker' ;;
+    docker-compose) printf 'docker-compose' ;;
+    npm) printf 'npm' ;;
+    python) printf 'pip uv' ;;
+    cargo) printf 'cargo' ;;
+    pre-commit) printf 'pre-commit' ;;
+    *) printf '' ;;
+  esac
+}
+
+# The Dependabot directory (no leading slash, "." for the root) that must list a discovered file.
+dep_discovery_watch_dir() {
+  local -r kind="$1" path="$2"
+  if [[ "$kind" == 'github-actions' ]]; then
+    printf '.'
+  elif [[ "$path" == */* ]]; then
+    printf '%s' "${path%/*}"
+  else
+    printf '.'
+  fi
+}
+
+dep_discovery_crosscheck() {
+  local -r discovered="$1" entries="$2"
+  local kind path status reason eco_list watch_dir entry_eco entry_dir norm covered found eco
+  local -a rows=()
+
+  while IFS=$'\t' read -r kind path status reason; do
+    [[ -n "$kind" ]] || continue
+    eco_list="$(dep_discovery_dependabot_ecosystems "$kind")"
+    [[ -n "$eco_list" ]] || continue
+    watch_dir="$(dep_discovery_watch_dir "$kind" "$path")"
+    covered=0
+    while IFS=$'\t' read -r entry_eco entry_dir; do
+      [[ -n "$entry_eco" ]] || continue
+      case " ${eco_list} " in *" ${entry_eco} "*) ;; *) continue ;; esac
+      norm="${entry_dir#/}"
+      [[ -n "$norm" ]] || norm="."
+      # shellcheck disable=SC2053  # the right-hand side is a Dependabot directory glob on purpose
+      if [[ "$watch_dir" == $norm ]]; then
+        covered=1
+        break
+      fi
+    done <"$entries"
+    if (( covered == 0 )); then
+      read -ra rows <<<"$eco_list"
+      printf 'gap\t%s\t%s\t%s\n' "${rows[0]}" "$path" "$watch_dir"
+    fi
+  done <"$discovered"
+
+  while IFS=$'\t' read -r entry_eco entry_dir; do
+    [[ -n "$entry_eco" ]] || continue
+    [[ "$entry_dir" == *'*'* ]] && continue
+    norm="${entry_dir#/}"
+    [[ -n "$norm" ]] || norm="."
+    found=0
+    while IFS=$'\t' read -r kind path status reason; do
+      [[ -n "$kind" ]] || continue
+      eco="$(dep_discovery_dependabot_ecosystems "$kind")"
+      case " ${eco} " in *" ${entry_eco} "*) ;; *) continue ;; esac
+      if [[ "$(dep_discovery_watch_dir "$kind" "$path")" == "$norm" ]]; then
+        found=1
+        break
+      fi
+    done <"$discovered"
+    if (( found == 0 )); then
+      printf 'orphan\t%s\t%s\n' "$entry_eco" "$norm"
+    fi
+  done <"$entries"
+}
