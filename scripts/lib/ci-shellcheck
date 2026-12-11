@@ -19,7 +19,12 @@
 #
 # Environment:
 #   SHELLCHECK_VERSION      Pin override (default: 0.11.0; skips checksum verification)
-#   CI_SHELLCHECK_BIN_DIR   Install directory (default: /usr/local/bin; no sudo when set)
+#   CI_SHELLCHECK_BIN_DIR   Install directory. Default: /usr/local/bin when CI is set (a CI runner has
+#                           passwordless sudo), ~/.cache/repository-helpers/bin otherwise (a developer host:
+#                           no sudo is ever run there). Only /usr/local/bin is installed with sudo, and
+#                           always `sudo -n`, so a missing credential fails at once with one
+#                           `ERROR: CI_SHELLCHECK_SUDO_UNAVAILABLE` line instead of prompting or tripping the
+#                           host's sudo alert (#948).
 
 set -euo pipefail
 
@@ -126,6 +131,21 @@ ci_shellcheck_verify_checksum() {
   return 0
 }
 
+# Prints the directory the pinned shellcheck is installed into (see the header). An explicit
+# CI_SHELLCHECK_BIN_DIR wins; otherwise CI gets /usr/local/bin and every other host a directory it owns.
+ci_shellcheck_bin_dir() {
+  if [[ -n "${CI_SHELLCHECK_BIN_DIR:-}" ]]; then
+    printf '%s\n' "$CI_SHELLCHECK_BIN_DIR"
+  elif [[ -n "${CI:-}" ]]; then
+    printf '%s\n' '/usr/local/bin'
+  elif [[ -n "${HOME:-}" ]]; then
+    printf '%s\n' "${HOME}/.cache/repository-helpers/bin"
+  else
+    printf 'ERROR: HOME is empty; set CI_SHELLCHECK_BIN_DIR to a shellcheck install directory\n' >&2
+    return 1
+  fi
+}
+
 ci_shellcheck_install() {
   local arch os version url tmpdir tarball member dest_dir attempt http_code
   os="$(ci_shellcheck_release_os)"
@@ -133,9 +153,9 @@ ci_shellcheck_install() {
   version="${SHELLCHECK_VERSION:-$ci_shellcheck_version}"
   url="https://github.com/koalaman/shellcheck/releases/download/v${version}/shellcheck-v${version}.${os}.${arch}.tar.xz"
   member="shellcheck-v${version}/shellcheck"
+  dest_dir="$(ci_shellcheck_bin_dir)" || return 1
   tmpdir="$(mktemp -d)"
   tarball="${tmpdir}/shellcheck.tar.xz"
-  dest_dir="${CI_SHELLCHECK_BIN_DIR:-/usr/local/bin}"
 
   for attempt in $(seq 1 "$ci_shellcheck_download_retries"); do
     http_code=''
@@ -151,10 +171,19 @@ ci_shellcheck_install() {
       if tar -tJf "$tarball" "$member" >/dev/null 2>&1; then
         tar -xJf "$tarball" -C "$tmpdir" "$member"
         if [[ "$dest_dir" == '/usr/local/bin' ]]; then
-          sudo install -m 0755 "${tmpdir}/${member}" "${dest_dir}/shellcheck"
+          if ! sudo -n install -m 0755 "${tmpdir}/${member}" "${dest_dir}/shellcheck"; then
+            rm -rf "$tmpdir"
+            printf 'ERROR: CI_SHELLCHECK_SUDO_UNAVAILABLE dir=%s reason=%s\n' "$dest_dir" \
+              'passwordless sudo failed; set CI_SHELLCHECK_BIN_DIR to a directory you own' >&2
+            return 1
+          fi
         else
-          mkdir -p "$dest_dir"
-          install -m 0755 "${tmpdir}/${member}" "${dest_dir}/shellcheck"
+          if ! mkdir -p "$dest_dir" \
+            || ! install -m 0755 "${tmpdir}/${member}" "${dest_dir}/shellcheck"; then
+            rm -rf "$tmpdir"
+            printf 'ERROR: CI_SHELLCHECK_INSTALL_FAILED dir=%s\n' "$dest_dir" >&2
+            return 1
+          fi
           PATH="${dest_dir}:${PATH}"
           export PATH
         fi
@@ -174,6 +203,20 @@ ci_shellcheck_install() {
   return 1
 }
 
+# Puts the install directory first on PATH when it already holds a shellcheck at version $1.
+# Never applies to /usr/local/bin, which is on PATH already. Returns 1 when there is nothing to reuse.
+ci_shellcheck_activate_cached() {
+  local want="$1" dir cached
+  dir="$(ci_shellcheck_bin_dir 2>/dev/null)" || return 1
+  [[ "$dir" != '/usr/local/bin' && -x "${dir}/shellcheck" ]] || return 1
+  cached="$("${dir}/shellcheck" --version 2>/dev/null | awk '/^version:/ { print $2 }')" || return 1
+  [[ "$cached" == "$want" ]] || return 1
+  PATH="${dir}:${PATH}"
+  export PATH
+  hash -r 2>/dev/null || true
+  [[ "$(ci_shellcheck_installed_version)" == "$want" ]]
+}
+
 # Ensure the pinned shellcheck is the one that WILL run. No-op when it already
 # resolves to the pinned version; installs it otherwise and re-verifies that the
 # freshly installed binary is the one on PATH (an older shellcheck earlier on
@@ -183,6 +226,11 @@ ci_shellcheck_ensure() {
   want="${SHELLCHECK_VERSION:-$ci_shellcheck_version}"
   installed="$(ci_shellcheck_installed_version)"
   if [[ "$installed" == "$want" ]]; then
+    return 0
+  fi
+  # A fresh process does not inherit the PATH prepend of an earlier install, so reuse a pinned
+  # binary already sitting in the install directory instead of downloading it again.
+  if ci_shellcheck_activate_cached "$want"; then
     return 0
   fi
   ci_shellcheck_install
