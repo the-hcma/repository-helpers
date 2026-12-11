@@ -193,6 +193,45 @@ printf 'npm\t/web/\ndocker\t/deploy/app\n' >"$ents"
 check "trailing-slash entries and a docker entry for deploy YAML are neither gaps nor orphans" \
   "$(dep_discovery_crosscheck "$disc" "$ents" | wc -l | tr -d ' ')" '0'
 
+printf '\n=== behavioural: review-driven edge cases ===\n'
+
+check "** followed by / matches zero directories" "$(match '/services/**/app' services/app)$(match '/services/**/app' services/a/b/app)$(match '/services/**/app' other/app)" 'yesyesno'
+check "? matches exactly one non-slash character" "$(match '/crates/?' crates/a)$(match '/crates/?' crates/ab)$(match '/crates/?' crates/a/b)" 'yesnono'
+
+check "single-quoted and double-quoted workspace strings are both read" "$(ws_spec "[workspace]
+members = ['crates/*', \"tools/x\"]
+exclude = ['crates/old']")" 'm:crates/*,m:tools/x,x:crates/old'
+
+entries="$(dep_discovery_dependabot_entries <<'EOF'
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: "/team tools"
+    groups:
+      grp:
+        package-ecosystem: should-not-win
+  - package-ecosystem: npm
+    directories: [
+      "/web",
+      '/api x'
+    ]
+EOF
+)"
+check "spaces inside directories are kept, nested keys are ignored and a multi-line flow list is read" \
+  "$(paste -sd, - <<<"$entries" | tr '\t' ':')" 'docker:/team tools,npm:/web,npm:/api x'
+
+printf '%s\n' '"with\ttab/Dockerfile"' 'with space/Dockerfile' | dep_discovery_classify '' >"$disc"
+check "a git-quoted path is named unknown, not mis-parsed, and an unquoted space path is classified" \
+  "$(awk -F'\t' '{ print $1 ":" $3 ":" $4 }' "$disc" | paste -sd, -)" 'unknown:unsupported:git_quoted_path,docker:unsupported:dockerfile_base_images_not_scanned'
+
+xc_rc=0
+xc_err="$(dep_discovery_crosscheck "${work}/missing.tsv" "$ents" 2>&1)" || xc_rc=$?
+if [[ "$xc_rc" -ne 0 && "$xc_err" == *'cannot read'* ]]; then
+  pass_case "an unreadable discovery file fails the cross-check instead of reading as empty"
+else
+  fail_case "an unreadable discovery file must fail the cross-check (rc=$xc_rc, out=$xc_err)"
+fi
+
 printf '\n=== behavioural: a workspace member is covered by its root entry ===\n'
 
 printf '%s\n' Cargo.toml crates/x/Cargo.toml crates/x/y/Cargo.toml requirements/base.txt app/requirements/dev.txt \
@@ -324,16 +363,20 @@ git -C "$repo" commit -q -m fixture
 script="${script_dir}/../scripts/dep-updater"
 runner_exec() { shift; if [[ "${1:-}" == --probe ]]; then shift; fi; if [[ "${1:-}" == -- ]]; then shift; fi; "$@"; }
 runner_exec_stdout() { runner_exec "$@"; }
-# shellcheck disable=SC1090
+# shellcheck disable=SC1090  # each process substitution extracts one function from scripts/dep-updater so the test loads it without running the CLI
 source <(awk '/^dep_runner_git_c_stdout\(\)/,/^}$/' "$script")
-# shellcheck disable=SC1090
+# shellcheck disable=SC1090  # each process substitution extracts one function from scripts/dep-updater so the test loads it without running the CLI
 source <(awk '/^dep_updater_discover_places\(\)/,/^}$/' "$script")
+# The real helper reads the runner capture session; the test has none, so ask git directly.
+# shellcheck disable=SC2317,SC2329  # called from the sourced dep_updater_discover_places
+dep_runner_git_rev_parse() { git -C "$2" rev-parse "$3"; }
 
 # Globals the sourced function reads and sets, as dep-updater declares them.
 export npm_project_prefix=''
 export discovered_places=''
 export discovery_crosscheck=''
 export discovery_dependabot_state=''
+export discovery_ref=''
 # What detect_ecosystem would have set for this fixture: Actions and a pip project.
 export has_gha=1 has_npm=0 has_rust=0 py_tool=uv
 discover_err="${work}/discover.err"
@@ -366,11 +409,11 @@ assert_contains "a repository with no dependabot.yml says so" "$(<"$discover_err
 
 printf '\n=== functional: the report builder emits the discovery object ===\n'
 
-# shellcheck disable=SC1090
+# shellcheck disable=SC1090  # each process substitution extracts one function from scripts/dep-updater so the test loads it without running the CLI
 source <(awk '/^dep_runner_jq_with_args\(\)/,/^}$/' "$script")
-# shellcheck disable=SC1090
+# shellcheck disable=SC1090  # each process substitution extracts one function from scripts/dep-updater so the test loads it without running the CLI
 source <(awk '/^dep_runner_jq_n\(\)/,/^}$/' "$script")
-# shellcheck disable=SC1090
+# shellcheck disable=SC1090  # each process substitution extracts one function from scripts/dep-updater so the test loads it without running the CLI
 source <(awk '/^_emit_report_json\(\)/,/^}$/' "$script")
 export dir="$repo"
 export py_tool=uv
@@ -385,6 +428,8 @@ check "the JSON report lists the Dockerfile as an unsupported place with its rea
   'unsupported:dockerfile_base_images_not_scanned'
 check "the JSON report lists the root project as scanned" \
   "$(jq -r '.discovery.places[] | select(.path == "pyproject.toml") | .status' <<<"$report")" 'scanned'
+check "the JSON gap row pairs the path with the Dependabot directory it needs" \
+  "$(jq -r '.discovery.dependabot[] | select(.result == "gap" and .path_or_dir == "builder/Dockerfile") | .dir' <<<"$report")" 'builder'
 check "the JSON report carries the Dependabot gaps with their directory" \
   "$(jq -r '[.discovery.dependabot[] | select(.result == "gap") | .path_or_dir] | sort | join(",")' <<<"$report")" \
   '.github/workflows/ci.yml,builder/Dockerfile,tools/skillguard/deploy/Dockerfile,tools/skillguard/pyproject.toml'
@@ -409,7 +454,8 @@ assert_contains "a repository with only a Dockerfile still names it before any n
   'NOTE: DEP_PLACE_UNSUPPORTED kind=docker path=Dockerfile'
 
 mkdir -p "${work}/no-git"
-no_git_err="$(dep_updater_discover_places "${work}/no-git" worktree 2>&1 >/dev/null || true)"
+# The ceiling keeps git from finding a repository above TMPDIR, which would make this a real repository.
+no_git_err="$(GIT_CEILING_DIRECTORIES="$work" dep_updater_discover_places "${work}/no-git" worktree 2>&1 >/dev/null || true)"
 assert_contains "an unreadable file list is named, not read as an empty repository" "$no_git_err" \
   'NOTE: DEP_DISCOVERY_UNAVAILABLE reason=file_list_unreadable'
 
@@ -443,6 +489,10 @@ assert_contains "the Dependabot config is read from the commit and a gap is repo
 # The captured call above ran in a subshell, so read the state from a call in this shell.
 dep_updater_discover_places "$om" origin/main 2>/dev/null
 check "the Dependabot state is ok when the committed file reads" "$discovery_dependabot_state" 'ok'
+case "$discovery_ref" in
+  origin/main@[0-9a-f]*) pass_case "the discovery names the origin/main commit it read" ;;
+  *) fail_case "the discovery names the origin/main commit it read (got [$discovery_ref])" ;;
+esac
 
 printf '[workspace]\nmembers = ["crates/m"]\n' >"${om}/Cargo.toml"
 mkdir -p "${om}/crates/m"
@@ -492,6 +542,17 @@ assert_contains "a failed file list on origin/main is named, not read as an empt
   'NOTE: DEP_DISCOVERY_UNAVAILABLE reason=file_list_unreadable ref=origin/main exit=128'
 dep_updater_discover_places "$om" origin/main 2>/dev/null
 check "a failed file list is state unavailable, distinct from a clean repository" "$discovery_dependabot_state" 'unavailable'
+
+printf '\n=== functional: a large discovery set reaches the report through files, not arguments ===\n'
+
+big="$(awk 'BEGIN { for (i = 0; i < 12000; i++) printf "docker\tsvc/app%d/Dockerfile\tunsupported\tdockerfile_base_images_not_scanned\n", i }')"
+discovered_places="$big"
+discovery_crosscheck=""
+discovery_dependabot_state="ok"
+big_rc=0
+big_report="$(_emit_report_json "" "" "" "" "" "" 2>&1)" || big_rc=$?
+check "a 1 MB discovery set is emitted without exceeding the argument limit" \
+  "$(jq -r '.discovery.places | length' <<<"$big_report" 2>/dev/null || printf 'rc=%s' "$big_rc")" '12000'
 
 printf '\n=== static: the wiring ===\n'
 
