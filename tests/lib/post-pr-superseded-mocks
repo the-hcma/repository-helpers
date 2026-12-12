@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+# Shared mocks and fixtures for tests/post-pr-submission-checks-superseded-*.test (#884, #902, #922).
+# Source after script_dir, script and test_init. Defines tmp, mock_bin, run_superseded_case and the rollups/runs
+# used by both files; the caller removes "$tmp" when it is done. Split out of one 68s file to stay under ~60s (#975).
+# shellcheck disable=SC2034  # fixtures are consumed by the files that source this one
+# shellcheck disable=SC2154  # script is defined by the file that sources this one
+tmp="$(mktemp -d)"
+mock_bin="${tmp}/bin"
+mkdir -p "$mock_bin"
+
+cat >"${mock_bin}/git" <<'MOCK_GIT'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$*" == *'rev-parse --show-toplevel'* ]]; then
+  printf '%s\n' '/mock/repo'
+  exit 0
+fi
+if [[ "$*" == *'branch --show-current'* ]]; then
+  printf '%s\n' 'my-branch'
+  exit 0
+fi
+if [[ "$*" == *'rev-parse --abbrev-ref @{u}'* ]]; then
+  printf '%s\n' 'origin/my-branch'
+  exit 0
+fi
+if [[ "$*" == *'ls-remote --heads origin my-branch'* ]]; then
+  printf '%s\trefs/heads/my-branch\n' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  exit 0
+fi
+if [[ "$*" == *'rev-parse HEAD'* ]]; then
+  printf '%s\n' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  exit 0
+fi
+printf 'unexpected git call: %s\n' "$*" >&2
+exit 1
+MOCK_GIT
+chmod +x "${mock_bin}/git"
+
+write_mock_jq_passthrough "${mock_bin}"
+
+# The rollup and the run list come from the environment, so one mock serves every case below.
+cat >"${mock_bin}/gh" <<'MOCK_GH'
+#!/usr/bin/env bash
+set -euo pipefail
+args="$*"
+if [[ "$args" == *'repo view'* && "$args" == *'nameWithOwner'* ]]; then
+  printf 'the-hcma/mock-repo\n'
+  exit 0
+fi
+if [[ "$args" == *'pr list'* ]]; then
+  printf '42\n'
+  exit 0
+fi
+if [[ "$args" == *'pr view 42'* && "$args" == *'--json state'* ]]; then
+  printf 'OPEN\n'
+  exit 0
+fi
+if [[ "$args" == *'pr view 42'* && "$args" == *'--json isDraft'* ]]; then
+  printf 'false\n'
+  exit 0
+fi
+if [[ "$args" == *'pr view 42'* && "$args" == *'--json body'* ]]; then
+  printf '%s\n' $'## Summary\n- ok\n\n## Test plan\n- ok\n'
+  exit 0
+fi
+if [[ "$args" == *'pr view 42'* && "$args" == *'headRefOid'* ]]; then
+  printf 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n'
+  exit 0
+fi
+if [[ "$args" == *'pr view 42'* && "$args" == *'headRefName'* ]]; then
+  printf 'my-branch\n'
+  exit 0
+fi
+if [[ "$args" == *'pr view 42'* && "$args" == *'statusCheckRollup'* ]]; then
+  printf '%s\n' "${MOCK_ROLLUP_JSON}"
+  exit 0
+fi
+if [[ "$args" == *'run rerun'* ]]; then
+  printf '%s\n' "$args" >>"${MOCK_RERUN_LOG:-/dev/null}"
+  exit 0
+fi
+if [[ "$args" == *'run list'* ]]; then
+  if [[ "${MOCK_RUNS_FAIL:-0}" == 1 ]]; then
+    exit 1
+  fi
+  # An older gh has no attempt or event field and fails the whole listing.
+  if [[ "${MOCK_RUNS_NO_ATTEMPT:-0}" == 1 && "$args" == *'attempt'* ]]; then
+    exit 1
+  fi
+  # The superseded-run lookup must list the runs of the head commit (--commit <sha>), not of a branch name: a busy
+  # branch name would push them out of the listing. A listing by branch (also used by the failure report, which
+  # tolerates a failed listing) gets no answer here, so the lookup cannot fall back to it unnoticed.
+  if [[ "$args" != *'--commit deadbeefdeadbeefdeadbeefdeadbeefdeadbeef'* ]]; then
+    printf 'mock: run list without --commit <head sha>: %s\n' "$args" >&2
+    exit 1
+  fi
+  # Every listing is counted (one per poll that sees a failing row). With MOCK_RUNS_AFTER_JSON set, the first listing
+  # returns MOCK_RUNS_JSON and every later one the AFTER json: the newer run finishes during the wait.
+  n=0
+  if [[ -f "${MOCK_RUNS_COUNTER}" ]]; then n="$(<"${MOCK_RUNS_COUNTER}")"; fi
+  n=$(( n + 1 ))
+  printf '%s' "$n" >"${MOCK_RUNS_COUNTER}"
+  # Only the first listing works: a later one fails, so a gate that lists again cannot see the runs it saw before.
+  if [[ "${MOCK_RUNS_FAIL_AFTER_FIRST:-0}" == 1 ]] && (( n > 1 )); then
+    exit 1
+  fi
+  if [[ -n "${MOCK_RUNS_AFTER_JSON:-}" ]] && (( n > 1 )); then
+    printf '%s\n' "${MOCK_RUNS_AFTER_JSON}"
+    exit 0
+  fi
+  printf '%s\n' "${MOCK_RUNS_JSON}"
+  exit 0
+fi
+if [[ "$args" == *'api '* && "$args" == *' repos/'* && "$args" == *'/actions/runs/'*'/attempts/'*'/jobs'* ]]; then
+  # The jobs of an attempt as the REST API returns them, run through the --jq filter the script passes, so the real
+  # filter decides. An outage is a job that never got a runner (no runner, no steps) plus an aggregate job that
+  # got one after the first gave up and failed on its dependency, next to a job that passed.
+  # MOCK_JOBS_FAIL=1 fails the call; MOCK_JOBS_CONCURRENT=1 adds a real failure that ran alongside the outage;
+  # MOCK_JOBS_LATE_REAL=1 adds a late independent real failure; MOCK_OUTAGE_ATTEMPTS (space-separated attempt
+  # numbers) makes only those attempts an outage; MOCK_NEVER_CONCLUSION (default failure) is the conclusion of the
+  # job that never got a runner and MOCK_NEVER_COMPLETED when it gave up (default 15 minutes after it started);
+  # MOCK_JOBS_CANCELLED_RAN=1 adds a cancelled job that did run; MOCK_JOBS_LATE_CANCELLED_NEVER=1 adds a runner-less
+  # cancelled job that gave up after the outage did.
+  if [[ "${MOCK_JOBS_FAIL:-0}" == 1 ]]; then exit 1; fi
+  outage=0
+  if [[ -n "${MOCK_OUTAGE_ATTEMPTS:-}" ]]; then
+    attempt_no="${args##*/attempts/}"
+    attempt_no="${attempt_no%%/*}"
+    if [[ " ${MOCK_OUTAGE_ATTEMPTS} " == *" ${attempt_no} "* ]]; then outage=1; fi
+  elif [[ "${MOCK_RUNNER_NEVER_ACQUIRED:-0}" == 1 ]]; then
+    outage=1
+  fi
+  jq_filter=""
+  prev=""
+  for arg in "$@"; do
+    if [[ "$prev" == --jq ]]; then jq_filter="$arg"; fi
+    prev="$arg"
+  done
+  jobs_json='{"jobs":['
+  if (( outage == 1 )); then
+    jobs_json+='{"conclusion":"'"${MOCK_NEVER_CONCLUSION:-failure}"'","runner_id":0,"steps":[],"started_at":"2026-11-27T10:00:00Z","completed_at":"'"${MOCK_NEVER_COMPLETED:-2026-11-27T10:15:00Z}"'"},'
+    jobs_json+='{"conclusion":"failure","runner_id":9,"steps":[{"name":"Require every part"}],"started_at":"2026-11-27T10:15:05Z","completed_at":"2026-11-27T10:15:30Z"},'
+    jobs_json+='{"conclusion":"success","runner_id":3,"steps":[{"name":"build"}],"started_at":"2026-11-27T10:00:00Z","completed_at":"2026-11-27T10:03:00Z"}'
+    if [[ "${MOCK_JOBS_CONCURRENT:-0}" == 1 ]]; then
+      jobs_json+=',{"conclusion":"failure","runner_id":4,"steps":[{"name":"test"}],"started_at":"2026-11-27T10:05:00Z","completed_at":"2026-11-27T10:06:00Z"}'
+    fi
+    if [[ "${MOCK_JOBS_LATE_REAL:-0}" == 1 ]]; then
+      jobs_json+=',{"conclusion":"failure","runner_id":5,"steps":[{"name":"test"}],"started_at":"2026-11-27T10:20:00Z","completed_at":"2026-11-27T10:21:00Z"}'
+    fi
+  else
+    jobs_json+='{"conclusion":"failure","runner_id":9,"steps":[{"name":"test"}],"started_at":"2026-11-27T10:00:00Z","completed_at":"2026-11-27T10:01:00Z"},'
+    jobs_json+='{"conclusion":"skipped","runner_id":0,"steps":[],"started_at":"2026-11-27T10:00:00Z","completed_at":"2026-11-27T10:00:01Z"}'
+  fi
+  if [[ "${MOCK_JOBS_LATE_CANCELLED_NEVER:-0}" == 1 ]]; then
+    jobs_json+=',{"conclusion":"cancelled","runner_id":0,"steps":[],"started_at":"2026-11-27T10:00:00Z","completed_at":"2026-11-27T10:25:00Z"}'
+  fi
+  if [[ "${MOCK_JOBS_CANCELLED_RAN:-0}" == 1 ]]; then
+    jobs_json+=',{"conclusion":"cancelled","runner_id":6,"steps":[{"name":"test"}],"started_at":"2026-11-27T10:00:00Z","completed_at":"2026-11-27T10:02:00Z"}'
+  fi
+  jobs_json+=']}'
+  printf '%s' "$jobs_json" | jq -c "$jq_filter"
+  exit 0
+fi
+if [[ "$args" == *'api repos/'* && "$args" == *'/actions/runs/'*'/attempts/'* ]]; then
+  # The conclusion of an earlier attempt of a rerun run (#884).
+  # MOCK_ATTEMPTS is a space-separated list of conclusions by attempt number (attempt 1 first); without it every
+  # attempt answers MOCK_ATTEMPT_CONCLUSION.
+  if [[ -n "${MOCK_ATTEMPTS:-}" ]]; then
+    read -ra attempt_list <<<"${MOCK_ATTEMPTS}"
+    attempt_no="${args##*/attempts/}"
+    attempt_no="${attempt_no%% *}"
+    printf '%s\n' "${attempt_list[$(( attempt_no - 1 ))]:-}"
+    exit 0
+  fi
+  printf '%s\n' "${MOCK_ATTEMPT_CONCLUSION:-}"
+  exit 0
+fi
+if [[ "$args" == *'run view'* ]]; then
+  printf 'https://example.invalid/run\n'
+  exit 0
+fi
+if [[ "$args" == *'api repos/'* && "$args" == *'squash_merge_commit_title'* ]]; then
+  printf '%s\n' '{"allow_squash_merge":true,"squash_merge_commit_title":"PR_TITLE","squash_merge_commit_message":"BLANK"}'
+  exit 0
+fi
+if [[ "$args" == *'pr view'* && "$args" == *'--json title'* ]]; then
+  printf '%s\n' 'feat: mock title'
+  exit 0
+fi
+printf 'unexpected gh call: %s\n' "$args" >&2
+exit 1
+MOCK_GH
+chmod +x "${mock_bin}/gh"
+
+# A logical clock for the polling cases: `date +%s` reads it and `sleep` advances it, so the number of polls depends
+# on the timeout and the poll interval and never on host speed. Any other `date` call goes to the real one.
+cat >"${mock_bin}/date" <<'MOCK_DATE'
+#!/usr/bin/env bash
+if [[ "$*" == '+%s' && -f "${MOCK_CLOCK:-}" ]]; then
+  cat "${MOCK_CLOCK}"
+  exit 0
+fi
+exec "${MOCK_REAL_DATE}" "$@"
+MOCK_DATE
+cat >"${mock_bin}/sleep" <<'MOCK_SLEEP'
+#!/usr/bin/env bash
+if [[ -f "${MOCK_CLOCK:-}" ]]; then
+  now="$(<"${MOCK_CLOCK}")"
+  add=$(( ${1%%.*} ))
+  if [[ "$1" == *.* ]]; then add=$(( add + 1 )); fi  # a fractional sleep still moves the clock forward
+  printf '%s' "$(( now + add ))" >"${MOCK_CLOCK}"
+  exit 0
+fi
+exec "${MOCK_REAL_SLEEP}" "$@"
+MOCK_SLEEP
+chmod +x "${mock_bin}/date" "${mock_bin}/sleep"
+
+head_sha='deadbeefdeadbeefdeadbeefdeadbeefdeadbeef'
+# assert_rc_is <label> <output> <status> and assert_rc_is_not: the output has a line that is exactly rc=<status>
+# (a needle that starts with a newline would make grep -F match every line).
+assert_rc_is() {
+  if grep -qx -- "rc=$3" <<<"$2"; then pass_case "$1"; else printf '  expected rc=%s, got:\n%s\n' "$3" "$2" >&2; fail_case "$1"; fi
+}
+assert_rc_is_not() {
+  if grep -qx -- "rc=$3" <<<"$2"; then printf '  unexpected rc=%s in:\n%s\n' "$3" "$2" >&2; fail_case "$1"; else pass_case "$1"; fi
+}
+# run_superseded_case <rollup-json> <runs-json> [runs-fail]: runs the gate against the mock; prints the output
+# and then "rc=<status>".
+run_superseded_case() {
+  local out rc=0 real_date real_sleep
+  # Absolute paths of the real tools, taken before the mock directory goes first: the mocks fall back to them.
+  real_date="$(command -v date)"
+  real_sleep="$(command -v sleep)"
+  rm -f "${tmp}/runs-counter"
+  printf '1000' >"${tmp}/clock"
+  out="$(PATH="${mock_bin}:${PATH}" GITHUB_API_PACING=0 MOCK_REAL_DATE="${real_date}" MOCK_REAL_SLEEP="${real_sleep}" MOCK_CLOCK="${tmp}/clock" MOCK_ROLLUP_JSON="$1" MOCK_RUNS_JSON="$2" MOCK_RUNS_FAIL="${3:-0}" \
+    MOCK_RUNS_AFTER_JSON="${4:-}" MOCK_RUNS_COUNTER="${tmp}/runs-counter" \
+    POST_PR_CHECKS_TIMEOUT="${POST_PR_TIMEOUT:-1s}" POST_PR_CHECKS_POLL_SECS=1 bash "$script" 2>&1)" || rc=$?
+  printf '%s\nrc=%s\n' "$out" "$rc"
+}
+# The #882 shape: an aggregate job failed inside a run GitHub marked cancelled, and a newer run of the same
+# workflow on the head succeeded.
+shape_rollup='[
+  {"name":"shellcheck + tests","conclusion":"FAILURE","startedAt":"2026-11-18T16:18:23Z","detailsUrl":"https://github.com/o/r/actions/runs/200/job/1"},
+  {"name":"actionlint","conclusion":"SUCCESS","startedAt":"2026-11-18T16:22:04Z","detailsUrl":"https://github.com/o/r/actions/runs/300/job/2"}
+]'
+runs_superseded='[
+  {"databaseId":300,"headSha":"'"${head_sha}"'","conclusion":"success","status":"completed","workflowDatabaseId":7},
+  {"databaseId":200,"headSha":"'"${head_sha}"'","conclusion":"cancelled","status":"completed","workflowDatabaseId":7}
+]'
+green_rollup='[
+  {"name":"shellcheck + tests","conclusion":"SUCCESS","startedAt":"2026-11-18T16:22:04Z","detailsUrl":"https://github.com/o/r/actions/runs/300/job/2"}
+]'
+runs_rerun_after_failure='[
+  {"databaseId":300,"headSha":"'"${head_sha}"'","conclusion":"success","status":"completed","workflowDatabaseId":7,"attempt":2}
+]'
+runs_failed_then_passed='[
+  {"databaseId":300,"headSha":"'"${head_sha}"'","conclusion":"success","status":"completed","workflowDatabaseId":7,"attempt":1,"event":"pull_request"},
+  {"databaseId":200,"headSha":"'"${head_sha}"'","conclusion":"failure","status":"completed","workflowDatabaseId":7,"attempt":1,"event":"pull_request"}
+]'
