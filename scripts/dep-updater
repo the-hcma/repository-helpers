@@ -1826,7 +1826,7 @@ gha_release_published_epoch() {
   fi
 
   published_iso="$(dep_runner_gh_api_jq "gha release time ${action}@${ref}" --probe \
-    "repos/${action}/releases/tags/${ref}" '.published_at // empty' || true)"
+    "repos/$(_gha_repo_slug "$action")/releases/tags/${ref}" '.published_at // empty' || true)"
   if [[ -n "$published_iso" && "$published_iso" != 'null' ]]; then
     published_epoch="$(npm_parse_iso8601_to_epoch "$published_iso" 2>/dev/null || true)"
     if [[ -n "$published_epoch" ]]; then
@@ -1836,12 +1836,12 @@ gha_release_published_epoch() {
   fi
 
   commit_sha="$(dep_runner_gh_api_jq "gha tag ref ${action}@${ref}" --probe \
-    "repos/${action}/git/ref/tags/${ref}" '.object.sha // empty' || true)"
+    "repos/$(_gha_repo_slug "$action")/git/ref/tags/${ref}" '.object.sha // empty' || true)"
   if [[ -z "$commit_sha" || "$commit_sha" == 'null' ]]; then
     return 1
   fi
   published_iso="$(dep_runner_gh_api_jq "gha commit time ${action}@${commit_sha}" --probe \
-    "repos/${action}/git/commits/${commit_sha}" '.committer.date // .author.date // empty' || true)"
+    "repos/$(_gha_repo_slug "$action")/git/commits/${commit_sha}" '.committer.date // .author.date // empty' || true)"
   if [[ -z "$published_iso" || "$published_iso" == 'null' ]]; then
     return 1
   fi
@@ -7881,15 +7881,51 @@ _gha_ref_sortable_version() {
   fi
 }
 
+# _gha_composite_action_files <root>
+# Prints every action.yml / action.yaml under root, skipping VCS and dependency directories.
+_gha_composite_action_files() {
+  local -r root="$1"
+
+  find "$root" \( -name .git -o -name node_modules -o -name .venv -o -name vendor \) -prune -o \
+    -type f \( -name action.yml -o -name action.yaml \) -print 2>/dev/null | sort
+}
+
+# _gha_stage_composite_changes <worktree>
+# Stages the modified composite action files (git add errors on a pathspec that matches nothing, so
+# the changed ones are listed first).
+_gha_stage_composite_changes() {
+  local -r wt="$1"
+  local changed
+
+  while IFS= read -r -d '' changed; do
+    case "${changed##*/}" in
+      action.yml|action.yaml) run_command "git worktree" git -C "$wt" add -- "$changed" ;;
+      *) ;;
+    esac
+  done < <(git -C "$wt" diff --name-only -z)
+}
+
+# _gha_repo_slug <action>
+# Prints owner/repo for a `uses:` target: a composite action or reusable workflow in a sub-path
+# (`owner/repo/sub/dir`, `owner/repo/.github/workflows/x.yml`) is released with its repository.
+_gha_repo_slug() {
+  local -r target="$1"
+  local owner rest
+
+  owner="${target%%/*}"
+  rest="${target#*/}"
+  printf '%s/%s' "$owner" "${rest%%/*}"
+}
+
 # _gha_semver_release_tags_desc <action>
 # Prints semver release/tag names newest-first (v-prefix preserved when present).
 _gha_semver_release_tags_desc() {
   local -r action="$1"
   local releases tags
 
-  releases="$(dep_runner_gh_stdout "gh api" -- api "repos/${action}/releases?per_page=100" \
+  releases="$(dep_runner_gh_stdout "gh api" -- api "repos/$(_gha_repo_slug "$action")/releases?per_page=100" \
     --jq '.[].tag_name' 2>/dev/null || true)"
-  tags="$(dep_runner_gh_stdout "gh api" -- api "repos/${action}/tags?per_page=100" \
+  tags="$(dep_runner_gh_stdout "gh api" -- api "repos/$(_gha_repo_slug "$action")/tags?per_page=100" \
     --jq '.[].name' 2>/dev/null || true)"
   printf '%s\n%s\n' "$releases" "$tags" \
     | awk '/^v?[0-9]+([.][0-9]+){0,3}([-.].*)?$/ {print}' \
@@ -7943,14 +7979,14 @@ _gha_resolve_tag_commit_sha() {
   local obj_sha obj_type
 
   obj_sha="$(dep_runner_gh_api_jq "gha resolve tag sha ${action}@${tag}" --probe \
-    "repos/${action}/git/ref/tags/${tag}" '.object.sha // empty' 2>/dev/null || true)"
+    "repos/$(_gha_repo_slug "$action")/git/ref/tags/${tag}" '.object.sha // empty' 2>/dev/null || true)"
   [[ -n "$obj_sha" ]] || return 1
   obj_type="$(dep_runner_gh_api_jq "gha resolve tag type ${action}@${tag}" --probe \
-    "repos/${action}/git/ref/tags/${tag}" '.object.type // empty' 2>/dev/null || true)"
+    "repos/$(_gha_repo_slug "$action")/git/ref/tags/${tag}" '.object.type // empty' 2>/dev/null || true)"
 
   if [[ "$obj_type" == 'tag' ]]; then
     obj_sha="$(dep_runner_gh_api_jq "gha annotated tag commit ${action}@${tag}" --probe \
-      "repos/${action}/git/tags/${obj_sha}" '.object.sha // empty' 2>/dev/null || true)"
+      "repos/$(_gha_repo_slug "$action")/git/tags/${obj_sha}" '.object.sha // empty' 2>/dev/null || true)"
     [[ -n "$obj_sha" ]] || return 1
   fi
   printf '%s' "$obj_sha"
@@ -7987,6 +8023,13 @@ gha_outdated() {
   local -A oldest_sha_by_action=()
   local line action action_verbatim ref pin_comment is_sha_pin sha_candidate new_ref new_sha
   local oldest_ref sortable_ref sortable_oldest
+  local -a composite_files=()
+
+  # Composite actions (action.yml / action.yaml anywhere in the repository) pin their steps' actions
+  # the same way workflows do, and Dependabot bumps them, so they are scanned too (#918).
+  while IFS= read -r line; do
+    composite_files+=("$line")
+  done < <(_gha_composite_action_files "$scan_root")
 
   while IFS= read -r line; do
     # Extract the value after `uses:`, strip surrounding quotes/whitespace.
@@ -8075,7 +8118,7 @@ gha_outdated() {
       fi
     fi
   done < <(grep -rh --include='*.yml' --include='*.yaml' \
-    'uses:' "${scan_root}/.github/workflows/" 2>/dev/null)
+    'uses:' "${scan_root}/.github/workflows/" "${composite_files[@]}" 2>/dev/null)
 
   for action in "${action_order[@]}"; do
     oldest_ref="${oldest_ref_by_action[$action]}"
@@ -8226,7 +8269,7 @@ _gha_tag_pin_sibling_sed_expr() {
     "$(_gha_ere_escape "$action")" "$version_re" "$(_gha_sed_rhs_escape "$new_ver")" "$suffix_group"
 }
 
-# gha_patch_workflow_pins <workflows_dir> <action> <cur_ref> <new_ref>
+# gha_patch_workflow_pins <workflows_dir> <action> <cur_ref> <new_ref> [<repo_root>]
 # Rewrites `uses: <action>@<cur_ref>` to `@<new_ref>` in every workflow file under
 # workflows_dir, then moves tag pins of the same version along with a SHA pin
 # (_gha_tag_pin_sibling_sed_expr). Shared by the single-action and batch update paths.
@@ -8235,7 +8278,8 @@ gha_patch_workflow_pins() {
   local -r action="$2"
   local -r cur_ref="$3"
   local -r new_ref="$4"
-  local gnu_sed_bin pin_expr sibling_expr
+  local -r repo_root="${5:-}"
+  local gnu_sed_bin pin_expr sibling_expr composite_file
 
   gnu_sed_bin="$(tooling_prereq_gnu_sed_path)"
   pin_expr="$(_gha_pin_sed_expr "$action" "$cur_ref" "$new_ref")"
@@ -8243,6 +8287,15 @@ gha_patch_workflow_pins() {
   run_command "gha pin rewrite ${action}" find "$workflows_dir" -maxdepth 1 \
     \( -name '*.yml' -o -name '*.yaml' \) \
     -exec "$gnu_sed_bin" -i -E -e "$pin_expr" {} +
+  # Composite actions elsewhere in the repository (the optional repository root) pin their steps too.
+  if [[ -n "$repo_root" ]]; then
+    while IFS= read -r composite_file; do
+      "$gnu_sed_bin" -i -E -e "$pin_expr" "$composite_file"
+      if [[ -n "$sibling_expr" ]]; then
+        "$gnu_sed_bin" -i -E -e "$sibling_expr" "$composite_file"
+      fi
+    done < <(_gha_composite_action_files "$repo_root")
+  fi
   if [[ -n "$sibling_expr" ]]; then
     run_command "gha tag pin rewrite ${action}" find "$workflows_dir" -maxdepth 1 \
       \( -name '*.yml' -o -name '*.yaml' \) \
@@ -8285,9 +8338,11 @@ gha_update_one() {
 
   # Patch all workflow files: replace `uses: action@current_ref` with
   # `uses: action@new_ref` (and the tag pins that go with a SHA pin).
-  gha_patch_workflow_pins "${worktree_path}/.github/workflows" "$action" "$current_ref" "$new_ref"
+  gha_patch_workflow_pins "${worktree_path}/.github/workflows" "$action" "$current_ref" "$new_ref" \
+    "$worktree_path"
 
   run_command "git worktree" git -C "$worktree_path" add .github/workflows/
+  _gha_stage_composite_changes "$worktree_path"
 
   if git -C "$worktree_path" diff --cached --quiet; then
     log "[github-actions] ${action}: no file changes — already at latest. Skipping PR."
@@ -8991,10 +9046,12 @@ batch_update_all() {
     while IFS=$'\t' read -r action cur_ref new_ref; do
       [[ -z "$action" ]] && continue
       log "[github-actions] Batch update: ${action} ${cur_ref} → ${new_ref}"
-      gha_patch_workflow_pins "${worktree_path}/.github/workflows" "$action" "$cur_ref" "$new_ref"
+      gha_patch_workflow_pins "${worktree_path}/.github/workflows" "$action" "$cur_ref" "$new_ref" \
+        "$worktree_path"
     done <<< "$gha_lines_arg"
     run_command "git worktree" git -C "$worktree_path" add .github/workflows/ 2>/dev/null || true
-    if ! git -C "$worktree_path" diff --cached --quiet -- .github/; then
+    _gha_stage_composite_changes "$worktree_path"
+    if ! git -C "$worktree_path" diff --cached --quiet -- .github/ ':(glob)**/action.yml' ':(glob)**/action.yaml'; then
       any_gha=1
     fi
   fi
