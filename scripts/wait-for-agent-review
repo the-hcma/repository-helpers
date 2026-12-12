@@ -177,6 +177,10 @@ Exit codes:
      asked until `release`; complete_ready stays false while held (check, wait, loop; no operator email)
  15  CI is not progressing (loop): a check is shown as pending although its job is done (ERROR: CI_STUCK, with the job
      id and the rerun command), or CI stayed pending past AGENT_REVIEW_CI_PENDING_TIMEOUT_S (ERROR: CI_PENDING_TIMEOUT)
+ 16  the reviewer hands the head to a human (check, loop): Copilot "Needs a closer look" verdict with "No open issues",
+     CI green, nothing unanswered, mergeable. Never an approval: status human_review_requested=true and
+     human_review_summary quotes the reviewer; loop prints NOTE: AGENT_REVIEW_HUMAN_REVIEW_REQUESTED and the summary,
+     then stops (HUMAN_REVIEW_REQUESTED; operator emailed + PR comment). A human reviews; merging stays theirs
 
 Non-success loop exits email AGENT_REVIEW_REPORT_TO and post a PR comment when the loop
 command exits, except exit 3 (pending feedback) and exit 10 (CI failed): those are
@@ -472,6 +476,10 @@ agent_review_loop_default_stop_for_exit() {
     15)
       agent_review_loop_set_stop 'CI_STUCK' \
         'CI is not progressing (a check is stuck pending, or CI stayed pending past its cap).'
+      ;;
+    16)
+      agent_review_loop_set_stop 'HUMAN_REVIEW_REQUESTED' \
+        'The reviewer asks for a human review of the head (not an approval); CI is green and nothing is unanswered.'
       ;;
     *)
       agent_review_loop_set_stop 'LOOP_STOPPED' \
@@ -1131,6 +1139,14 @@ cmd_check() {
       return 11
       ;;
   esac
+  # A review that hands the PR to a human (#968) is a stop of its own, never a pass (#956): every gate above held (CI
+  # green, nothing unanswered, mergeable) and the reviewer will not review the same head again.
+  if [[ "$(wait_ar_jq_status "$status" '.human_review_requested // false')" == 'true' ]]; then
+    printf '%s\n' "${status}"
+    printf 'wait-for-agent-review: %s asks for a human review of head %s (not an approval)\n' \
+      "${AGENT_REVIEW_AGENT:-copilot}" "${head:0:7}" >&2
+    return 16
+  fi
   if [[ "${agent_empty}" != 'true' ]]; then
     printf '%s\n' "${status}"
     printf 'wait-for-agent-review: %s reviewed head but did not report "no new comments" yet\n' \
@@ -1736,6 +1752,10 @@ cmd_loop_track_outstanding_agent_reviews() {
 
 # True when feedback/CI/merge are green and no agent wait remains for this head
 # (requested Copilot/Bugbot, or expected CodeRabbit auto-review).
+# Optional arg 6 (allow_unsigned=1): used by silent-reviewer completion (#934) and human-review stop (#968).
+# Optional arg 7 (allow_rate_limited_coderabbit=1): used only by the human-review stop (#968) so a
+# rate-limited CodeRabbit does not block a Copilot human-review handoff while silent-reviewer completion (#934)
+# still waits when CodeRabbit is rate-limited without a sign-off.
 cmd_loop_nothing_outstanding() {
   local -r repo="$1"
   local -r pr="$2"
@@ -1743,6 +1763,7 @@ cmd_loop_nothing_outstanding() {
   local -r snapshot="$4"
   local -r head="$5"
   local -r allow_unsigned="${6:-0}"
+  local -r allow_rate_limited_coderabbit="${7:-0}"
   local saved_agent agent
 
   if ! cmd_loop_ready_for_idle_wait "${status}"; then
@@ -1762,13 +1783,14 @@ cmd_loop_nothing_outstanding() {
     && agent_review_named_pr_check_is_pending "${repo}" "${pr}" 'CodeRabbit'; then
     return 1
   fi
-  if agent_review_reviewers_is_enabled coderabbit "${repo}" \
+  if [[ "${allow_rate_limited_coderabbit}" != 1 ]] \
+    && agent_review_reviewers_is_enabled coderabbit "${repo}" \
     && agent_review_agent_quota_rate_limited_for_agent 'coderabbit' \
     && ! agent_review_agent_signed_off_on_head "${snapshot}" "${head}" "${repo}" "${pr}"; then
     return 1
   fi
   if agent_review_reviewers_is_enabled coderabbit "${repo}" \
-    && cmd_loop_coderabbit_answer_outstanding "${repo}" "${pr}" "${head}"; then
+    && cmd_loop_coderabbit_answer_outstanding "${repo}" "${pr}" "${head}" "${allow_rate_limited_coderabbit}"; then
     return 1
   fi
   saved_agent="${AGENT_REVIEW_AGENT:-copilot}"
@@ -1790,6 +1812,18 @@ cmd_loop_nothing_outstanding() {
   done
   agent_review_use_agent "${saved_agent}"
   cmd_loop_refresh_waiting_agents "${repo}" "${pr}" "${head}" "${snapshot}"
+  if [[ "${allow_rate_limited_coderabbit}" == 1 ]]; then
+    # Exempt a rate-limit-only CodeRabbit wait-list entry when stopping for a human-review handoff (#968),
+    # while still blocking on any other waiting agent or a genuinely running CodeRabbit check (checked above).
+    local w
+    for w in ${agent_review_loop_wait_agents}; do
+      if [[ "${w}" == 'coderabbit' ]] && agent_review_agent_quota_rate_limited_for_agent 'coderabbit'; then
+        continue
+      fi
+      return 1
+    done
+    return 0
+  fi
   if agent_review_loop_wait_any; then
     return 1
   fi
@@ -1834,6 +1868,7 @@ cmd_loop_coderabbit_answer_outstanding() {
   local -r repo="$1"
   local -r pr="$2"
   local -r head="$3"
+  local -r allow_rate_limited="${4:-0}"
   local comments_json line ask_status attempts ready_epoch asked_epoch
   local state now outstanding=1
 
@@ -1847,9 +1882,15 @@ cmd_loop_coderabbit_answer_outstanding() {
       # An ask older than four pending TTLs (an hour by default) no longer holds the gate, so a
       # status that never turns to "Review completed" cannot keep the loop here for good.
       case "${ask_status}" in
-        pending | accepted | rate_limited)
+        pending | accepted)
           # shellcheck disable=SC2154  # agent_review_default_* constants are assigned in scripts/lib/agent-review
           if (( now - ${asked_epoch:-0} < agent_review_default_coderabbit_full_review_pending_ttl_s * 4 )); then
+            outstanding=0
+          fi
+          ;;
+        rate_limited)
+          if [[ "${allow_rate_limited}" != 1 ]] \
+            && (( now - ${asked_epoch:-0} < agent_review_default_coderabbit_full_review_pending_ttl_s * 4 )); then
             outstanding=0
           fi
           ;;
@@ -2859,6 +2900,11 @@ cmd_complete_idle() {
     printf 'wait-for-agent-review: refusing idle complete - PR #%s is on hold or its hold state is unknown\n' "${pr}" >&2
     return 2
   fi
+  # A human-review handoff (#968) is never an automatic completion, even if another reviewer signed off.
+  if [[ "$(wait_ar_jq_status "$status" '.human_review_requested // false')" == 'true' ]]; then
+    printf 'wait-for-agent-review: refusing idle complete - reviewer asks for a human review on PR #%s\n' "${pr}" >&2
+    return 2
+  fi
   if [[ "${mode}" == 'early' ]] \
     && ! cmd_loop_nothing_outstanding "${repo}" "${pr}" "${status}" "${snapshot}" "${head}"; then
     printf 'wait-for-agent-review: refusing early complete — agent review still outstanding on PR #%s\n' \
@@ -3138,6 +3184,12 @@ cmd_loop_complete_at_max_rounds() {
       "${pr}" "${rounds}" "${max_rounds}" >&2
     return 2
   fi
+  # A reviewer that explicitly handed the head to a human (#968) must reach the HUMAN_REVIEW_REQUESTED stop
+  # (exit 16) rather than completing as max-rounds (exit 0) and dropping the reviewer's summary. Checked after
+  # the BEHIND branch above so a capped PR that is behind its base can still be restacked first.
+  if [[ "$(wait_ar_jq_status "$status" '.human_review_requested // false')" == 'true' ]]; then
+    return 1
+  fi
   if [[ "${status_head}" != "${head}" || "${ci_ready}" != 'true' || "${merge_ready}" != 'true' ]] \
     || (( pending > 0 )); then
     printf 'wait-for-agent-review: PR #%s is at its round cap (%s of %s) but is not ready to complete' \
@@ -3260,6 +3312,56 @@ cmd_loop_abort_if_no_agent_configured() {
   return 13
 }
 
+# cmd_loop_stop_for_human_review <repo> <pr> <head> <snapshot> <status json> — the loop's stop for a reviewer that
+# hands the head to a human (cmd_check exit 16, #968; Copilot "Needs a closer look" with no open issues). The
+# reviewer will not review the same head again, so waiting only runs into the PR cap. It is never an approval (#956):
+# nothing is completed, the operator is told (exit 16 notifies like other stops) and the merge decision stays theirs.
+# Returns 16 after printing NOTE: AGENT_REVIEW_HUMAN_REVIEW_REQUESTED and the reviewer's own summary, or 1 to carry
+# on while another configured reviewer is still outstanding on the head.
+cmd_loop_stop_for_human_review() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local -r head="$3"
+  local -r snapshot="$4"
+  local -r status="$5"
+  local reviewer summary status_head
+
+  status_head="$(wait_ar_jq_status "${status}" '.head_sha // ""')"
+  if [[ -n "${status_head}" && "${status_head}" != "${head}" ]]; then
+    return 1
+  fi
+  if [[ "$(wait_ar_jq_status "${status}" '.on_hold // false')" == 'true' ]] \
+    || [[ "$(wait_ar_jq_status "${status}" '.hold_unknown // false')" == 'true' ]]; then
+    return 1
+  fi
+  if [[ "$(wait_ar_jq_status "${status}" '.head_check_findings // false')" == 'true' ]] \
+    || [[ "$(wait_ar_jq_status "${status}" '.head_check_error // false')" == 'true' ]]; then
+    return 1
+  fi
+  cmd_loop_track_outstanding_agent_reviews "${repo}" "${pr}" "${head}" "${snapshot}"
+  cmd_loop_refresh_waiting_agents "${repo}" "${pr}" "${head}" "${snapshot}"
+  if ! cmd_loop_nothing_outstanding "${repo}" "${pr}" "${status}" "${snapshot}" "${head}" 1 1; then
+    printf 'wait-for-agent-review loop: head %s: a human review is asked for, but another reviewer is still outstanding\n' \
+      "${head:0:7}" >&2
+    return 1
+  fi
+  reviewer="$(wait_ar_jq_status "${status}" '.human_review_reviewer // .agent // ""')"
+  reviewer="${reviewer:-${AGENT_REVIEW_AGENT:-copilot}}"
+  summary="$(wait_ar_jq_status "${status}" '.human_review_summary // ""')"
+  printf 'NOTE: AGENT_REVIEW_HUMAN_REVIEW_REQUESTED pr=#%s repo=%s head=%s reviewer=%s reason=needs-closer-look\n' \
+    "${pr}" "${repo}" "${head:0:7}" "${reviewer}" >&2
+  if [[ -n "${summary}" ]]; then
+    printf '%s summary: > %s\n' "${reviewer}" "${summary}" >&2
+  fi
+  printf 'PR #%s review loop stopped: %s asks for a human review of head %s (CI green, nothing unanswered; ' \
+    "${pr}" "${reviewer}" "${head:0:7}" >&2
+  printf 'not an approval, the merge decision is the operator'"'"'s)\n' >&2
+  agent_review_loop_set_stop 'HUMAN_REVIEW_REQUESTED' \
+    "${reviewer} asks for a human review of head ${head:0:7} (not an approval): ${summary:-no summary given}"
+  return 16
+}
+
+
 # cmd_loop_stop_if_held <repo> <pr>: exit 0 (after printing the notice and recording the stop) when the PR is on
 # hold, 1 otherwise. A PR on hold (#865) has CodeRabbit paused, so a push is not reviewed and there is no sign-off
 # to wait for or to ask for: the loop stops at once instead of blocking on a review that cannot come, and
@@ -3282,7 +3384,7 @@ cmd_loop() {
   local pr_cap cycle_cap check_exit ci_exit stall_exit pending_exit rate_exit status
   local owner name snapshot complete_exit status_pending check_stdout check_stdout_file
   local transient_retries transient_max transient_sleep restack_exit
-  local coderabbit_active cap_exit hold_state
+  local coderabbit_active cap_exit hold_state stop_exit
 
   repo="$(agent_review_resolve_repo "${1:-}")"
   pr="$(agent_review_resolve_pr "${2:-}" "${repo}")"
@@ -3523,6 +3625,19 @@ cmd_loop() {
       fi
       continue
     fi
+    # If an enabled reviewer has already handed HEAD to a human (e.g., Copilot "Needs a closer look" with no
+    # open issues, #968), stop before entering a CodeRabbit cooldown wait so a rate-limited CodeRabbit cannot
+    # stall the handoff. Still defer if another reviewer is actively running or requested on HEAD.
+    if agent_review_human_review_by_any_agent "${snapshot}" "${head}" "${repo}" "${pr}" >/dev/null 2>&1; then
+      status="$(cmd_status "${repo}" "${pr}" 2>/dev/null || true)"
+      if [[ -n "${status}" ]] && [[ "$(wait_ar_jq_status "${status}" '.human_review_requested // false')" == 'true' ]]; then
+        stop_exit=0
+        cmd_loop_stop_for_human_review "${repo}" "${pr}" "${head}" "${snapshot}" "${status}" || stop_exit=$?
+        if (( stop_exit != 1 )); then
+          return "${stop_exit}"
+        fi
+      fi
+    fi
     rate_exit=1
     if (( coderabbit_active == 1 )); then
       rate_exit=0
@@ -3637,6 +3752,14 @@ cmd_loop() {
           "${agent_review_loop_last_error:-Permanent merge block — human intervention required.}"
         return 11
         ;;
+      16)
+        stop_exit=0
+        cmd_loop_stop_for_human_review "${repo}" "${pr}" "${head}" "${snapshot}" "${check_stdout}" \
+          || stop_exit=$?
+        if (( stop_exit != 1 )); then
+          return "${stop_exit}"
+        fi
+        ;;
       5)
         # Fresh review without "no new comments". Threads that landed after the
         # start-of-loop abort (or while cmd_check ran) must exit 3 rather than
@@ -3703,9 +3826,13 @@ cmd_loop() {
       if agent_review_loop_wait_any; then
         printf 'wait-for-agent-review loop: waiting on agent review(s) [%s] for head %s on PR #%s…\n' \
           "${agent_review_loop_wait_agents}" "${head:0:7}" "${pr}" >&2
-      else
+      elif (( coderabbit_active == 1 )); then
         printf 'wait-for-agent-review loop: waiting for CodeRabbit workflow on PR #%s…\n' \
           "${pr}" >&2
+      else
+        # No CodeRabbit on this repository (#968): say what is actually missing instead of naming it.
+        printf 'wait-for-agent-review loop: waiting for a sign-off from the configured reviewer(s) on head %s of PR #%s…\n' \
+          "${head:0:7}" "${pr}" >&2
       fi
     else
       printf 'wait-for-agent-review loop: waiting for reviews (agents with quota + humans) on PR #%s…\n' \

@@ -548,7 +548,9 @@ agent_review_load_agent_profile() {
     agent_review_profile_text_quota_default_retry_after_iso \
     agent_review_profile_request_already_sent \
     agent_review_profile_review_has_actionable_feedback \
-    agent_review_profile_review_has_inline_actionable_feedback; do
+    agent_review_profile_review_has_inline_actionable_feedback \
+    agent_review_profile_review_human_summary \
+    agent_review_profile_review_needs_human; do
     if declare -F "${fn}" >/dev/null 2>&1; then
       unset -f "${fn}"
     fi
@@ -895,6 +897,59 @@ agent_review_head_review_is_clean() {
 # reviewer is reported. Prints nothing when no agent has reviewed. The status agent is the quota-chain
 # pick, which is not necessarily the agent that reviewed: CodeRabbit can have reviewed a head while the
 # chain, with its quota exhausted, selected Copilot.
+# agent_review_human_review_by_any_agent <snapshot> <head> <repo> [pr] — inspects fresh current-head reviews
+# from every enabled reviewer in the repository (#968), independent of AGENT_REVIEW_AGENT. Disabled reviewers
+# (including the saved profile when agent review is disabled via agent-review-enabled=false or
+# AGENT_REVIEW_QUOTA_FALLBACK_CHAIN=none) are skipped so the disable switch is preserved.
+# Prints "<agent>\t<summary>" on stdout and returns 0 when any enabled reviewer's current-head review requests
+# human review (e.g., Copilot's "### 🔵 Needs a closer look" + "No open issues"); returns 1 otherwise.
+agent_review_human_review_by_any_agent() {
+  local -r snapshot="$1"
+  local -r head="$2"
+  local -r repo="$3"
+  local -r pr="${4:-}"
+  local saved_agent agent review_body summary
+  local -A seen=()
+
+  if agent_review_reviewers_is_disabled "${repo}"; then
+    return 1
+  fi
+  saved_agent="${AGENT_REVIEW_AGENT:-copilot}"
+  for agent in "${saved_agent}" copilot bugbot coderabbit; do
+    if [[ -n "${seen[${agent}]:-}" ]]; then
+      continue
+    fi
+    seen["${agent}"]=1
+    if ! agent_review_reviewers_is_enabled "${agent}" "${repo}"; then
+      continue
+    fi
+    agent_review_use_agent "${agent}"
+    if ! declare -F agent_review_profile_review_needs_human >/dev/null 2>&1; then
+      continue
+    fi
+    if ! agent_review_fresh_agent_review_on_head "${snapshot}" "${head}"; then
+      continue
+    fi
+    review_body=''
+    if declare -F agent_review_profile_latest_review_body_on_head >/dev/null 2>&1; then
+      review_body="$(agent_review_profile_latest_review_body_on_head "${snapshot}" "${head}" "${repo}" "${pr}")"
+    else
+      review_body="$(agent_review_latest_agent_review_body_on_head "${snapshot}" "${head}")"
+    fi
+    if agent_review_profile_review_needs_human "${review_body}"; then
+      summary=''
+      if declare -F agent_review_profile_review_human_summary >/dev/null 2>&1; then
+        summary="$(agent_review_profile_review_human_summary "${review_body}")"
+      fi
+      agent_review_use_agent "${saved_agent}"
+      printf '%s\t%s\n' "${agent}" "${summary}"
+      return 0
+    fi
+  done
+  agent_review_use_agent "${saved_agent}"
+  return 1
+}
+
 agent_review_head_review_by_any_agent() {
   local -r snapshot="$1"
   local -r head="$2"
@@ -1776,7 +1831,7 @@ agent_review_status_json_from_snapshot() {
   local threads_json human_open_json human_threads_json head_check_complete_json
   local request_visible wait_reason agents_json
   local coderabbit_rate_limited coderabbit_retry_after last_reviewed_sha head_reviewed head_review_clean
-  local head_reviewed_by reviewer_line
+  local head_reviewed_by reviewer_line human_review_requested human_review_summary
 
   agent_review_assert_reviews_complete "${snapshot}"
   head="$(ar_runner_jq_file "agent-review status head sha" "${snapshot}" -r '.data.repository.pullRequest.headRefOid')"
@@ -1875,6 +1930,18 @@ agent_review_status_json_from_snapshot() {
   else
     agent_review_empty=false
   fi
+  # A fresh review that hands the PR to a human (Copilot "Needs a closer look" with no open issues, #968) is never a
+  # pass (#956): inspect current-head reviews from all enabled reviewers independently of AGENT_REVIEW_AGENT so a
+  # CodeRabbit sign-off with AGENT_REVIEW_AGENT=coderabbit cannot hide Copilot's human-review handoff.
+  human_review_requested=false
+  human_review_reviewer=''
+  human_review_summary=''
+  local human_review_line=''
+  if human_review_line="$(agent_review_human_review_by_any_agent "${snapshot}" "${head}" "${repo}" "${pr}")" \
+    && [[ -n "${human_review_line}" ]]; then
+    IFS=$'\t' read -r human_review_reviewer human_review_summary <<<"${human_review_line}"
+    human_review_requested=true
+  fi
   if [[ "${fresh}" == 'true' ]] \
     && agent_review_profile_review_is_quota_exhausted "${review_body}"; then
     agent_quota_exhausted=true
@@ -1912,7 +1979,8 @@ agent_review_status_json_from_snapshot() {
     wait_reason="no_fresh_agent_review_on_head"
   fi
   if [[ "${pr_merged}" == 'true' ]] \
-    || { { agent_review_reviewers_is_disabled "${repo}" \
+    || { [[ "${human_review_requested}" != 'true' ]] \
+      && { agent_review_reviewers_is_disabled "${repo}" \
         || agent_review_agent_signed_off_on_head "${snapshot}" "${head}" "${repo}" "${pr}"; } \
       && [[ "${ci_ready}" == 'true' ]] \
       && [[ "${pending_all}" -eq 0 ]] \
@@ -1944,6 +2012,9 @@ agent_review_status_json_from_snapshot() {
     --argjson head_reviewed "${head_reviewed}" \
     --arg head_reviewed_by "${head_reviewed_by}" \
     --argjson head_review_clean "${head_review_clean}" \
+    --argjson human_review_requested "${human_review_requested}" \
+    --arg human_review_reviewer "${human_review_reviewer}" \
+    --arg human_review_summary "${human_review_summary}" \
     --argjson agent_quota_exhausted "${agent_quota_exhausted}" \
     --argjson open_agent_threads "${open}" \
     --argjson unaddressed_agent_threads "${unaddressed}" \
@@ -1983,6 +2054,9 @@ agent_review_status_json_from_snapshot() {
       head_reviewed: $head_reviewed,
       head_reviewed_by: (if $head_reviewed_by == "" then null else $head_reviewed_by end),
       head_review_clean: $head_review_clean,
+      human_review_requested: $human_review_requested,
+      human_review_reviewer: (if $human_review_reviewer == "" then null else $human_review_reviewer end),
+      human_review_summary: (if $human_review_summary == "" then null else $human_review_summary end),
       agent_quota_exhausted: $agent_quota_exhausted,
       open_agent_threads: $open_agent_threads,
       unaddressed_agent_threads: $unaddressed_agent_threads,
