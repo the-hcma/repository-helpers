@@ -65,6 +65,8 @@ readonly dep_updater_exit_missing_tooling
 source "${dep_script_dir}/lib/ci-check-rollup"
 # shellcheck disable=SC1091
 source "${dep_script_dir}/lib/tooling-path"
+# shellcheck source=scripts/lib/dep-discovery
+source "${dep_script_dir}/lib/dep-discovery"
 
 # ---------------------------------------------------------------------------
 # Script-level constants
@@ -135,6 +137,11 @@ npm_project_prefix=""
 py_tool=""
 has_rust=0
 has_gha=0
+# Set by dep_updater_discover_places: TSV rows (kind, path, status, reason) and Dependabot cross-check rows.
+discovered_places=""
+discovery_crosscheck=""
+discovery_dependabot_state="ok"
+discovery_ref=""
 
 # Set after create_worktree / init_state_file
 worktree_path=""
@@ -3370,6 +3377,139 @@ npm_select_nested_project() {
   fi
 }
 
+# dep_updater_discover_places <git-dir> <ref>
+# Lists every dependency-bearing file in the repository (workflows, composite actions, Dockerfiles,
+# Compose files, manifests at any depth, tool-version files, pre-commit config, deploy YAML), says
+# for each whether this run scans it (`scanned`), would but the run excludes that ecosystem
+# (`skipped`) or cannot yet (`unsupported`), and cross-checks the set against .github/dependabot.yml
+# (issue #918). Sets discovered_places, discovery_crosscheck and discovery_dependabot_state
+# (`ok`, `missing`, `unreadable` or `unavailable`); every unsupported place and every mismatch is one NOTE line on
+# stderr (log is off under --report-json), never a silent skip. A failed read of the file list or of
+# dependabot.yml is one NOTE of its own and never reads as "nothing found" or "no config".
+dep_updater_discover_places() {
+  local -r git_dir="$1"
+  local -r ref="$2"
+  local files_text entries_text tmp_dir dd_kind dd_path dd_status dd_reason gap_kind a b c
+  local enabled probe_exit dependabot_name cargo_text workspace_spec
+
+  discovered_places=""
+  discovery_crosscheck=""
+  discovery_dependabot_state="ok"
+  discovery_ref="$ref"
+  entries_text=""
+  probe_exit=0
+  if [[ "$ref" == 'origin/main' ]]; then
+    # The report scan fetches again when it builds its worktree, so origin/main can have moved since
+    # this read; naming the commit makes that visible instead of silent.
+    discovery_ref="origin/main@$(dep_runner_git_rev_parse "git rev-parse origin/main" "$git_dir" "origin/main" 2>/dev/null || printf unknown)"
+    files_text="$(dep_runner_git_c_stdout "git ls-tree places" "$git_dir" -- \
+      -c core.quotePath=false ls-tree -r --name-only origin/main)" || probe_exit=$?
+    if (( probe_exit != 0 )); then
+      discovery_dependabot_state="unavailable"
+      printf 'NOTE: DEP_DISCOVERY_UNAVAILABLE reason=file_list_unreadable ref=%s exit=%s\n' "$ref" "$probe_exit" >&2
+      return 0
+    fi
+    discovery_dependabot_state="missing"
+    for dependabot_name in dependabot.yml dependabot.yaml; do
+      if runner_exec "git probe ${dependabot_name}" --probe \
+          -- git -C "$git_dir" cat-file -e "origin/main:.github/${dependabot_name}" >/dev/null 2>&1; then
+        discovery_dependabot_state="ok"
+        entries_text="$(dep_runner_git_c_stdout "git show dependabot.yml" "$git_dir" -- \
+          show "origin/main:.github/${dependabot_name}")" || discovery_dependabot_state="unreadable"
+        break
+      fi
+    done
+  else
+    files_text="$(dep_runner_git_c_stdout "git ls-files places" "$git_dir" -- \
+      -c core.quotePath=false ls-files)" || probe_exit=$?
+    if (( probe_exit != 0 )); then
+      discovery_dependabot_state="unavailable"
+      printf 'NOTE: DEP_DISCOVERY_UNAVAILABLE reason=file_list_unreadable ref=%s exit=%s\n' "$ref" "$probe_exit" >&2
+      return 0
+    fi
+    discovery_dependabot_state="missing"
+    for dependabot_name in dependabot.yml dependabot.yaml; do
+      if grep -qxF ".github/${dependabot_name}" <<<"$files_text" && [[ -f "${git_dir}/.github/${dependabot_name}" ]]; then
+        discovery_dependabot_state="ok"
+        entries_text="$(<"${git_dir}/.github/${dependabot_name}")" || discovery_dependabot_state="unreadable"
+        break
+      fi
+    done
+  fi
+
+  enabled=""
+  if [[ "$has_gha" == '1' ]]; then enabled="${enabled} github-actions"; fi
+  if [[ "$has_npm" == '1' ]]; then enabled="${enabled} npm"; fi
+  # Each Python tool reads its own files: uv and poetry pyproject.toml, pipenv Pipfile, and pip only
+  # requirements.txt (its update path runs pip freeze into requirements.txt and never edits
+  # pyproject.toml, even though a lone pyproject.toml selects pip).
+  case "$py_tool" in
+    uv|poetry) enabled="${enabled} python-pyproject" ;;
+    pipenv) enabled="${enabled} python-pipfile" ;;
+    pip) enabled="${enabled} python-requirements" ;;
+  esac
+  # A workspace declares its members in the root Cargo.toml: read it from the same ref the file list
+  # came from, whatever --ecosystem says, so a member is never called unsupported by accident.
+  workspace_spec=""
+  if [[ "$ref" == 'origin/main' ]]; then
+    cargo_text=""
+    # Read it only when the tree lists it, so a repository with no root Cargo.toml never records a
+    # failed command in the runner's diagnostics.
+    if grep -qxF 'Cargo.toml' <<<"$files_text"; then
+      # A failed read is not an empty workspace: the members would be called unsupported and the
+      # cross-check would report gaps that are not real, so the discovery says it is unavailable.
+      cargo_text="$(dep_runner_git_c_stdout "git show Cargo.toml" "$git_dir" -- show origin/main:Cargo.toml 2>/dev/null)" || {
+        cargo_text=""
+        discovery_dependabot_state="unavailable"
+        printf 'NOTE: DEP_DISCOVERY_UNAVAILABLE reason=cargo_manifest_unreadable ref=%s\n' "$ref" >&2
+      }
+    fi
+  elif [[ -f "${git_dir}/Cargo.toml" ]]; then
+    cargo_text="$(<"${git_dir}/Cargo.toml")"
+  else
+    cargo_text=""
+  fi
+  if [[ -n "$cargo_text" ]]; then
+    workspace_spec="$(dep_discovery_cargo_workspace_spec <<<"$cargo_text")"
+  fi
+  if [[ "$has_rust" == '1' ]]; then enabled="${enabled} cargo"; fi
+
+  discovered_places="$(dep_discovery_classify "${npm_project_prefix:-}" "$enabled" "$workspace_spec" <<<"$files_text")"
+  while IFS=$'\t' read -r dd_kind dd_path dd_status dd_reason; do
+    [[ -n "$dd_kind" ]] || continue
+    if [[ "$dd_status" != 'scanned' ]]; then
+      printf 'NOTE: DEP_PLACE_%s kind=%s path=%s reason=%s\n' "${dd_status^^}" "$dd_kind" "$dd_path" "$dd_reason" >&2
+    fi
+  done <<<"$discovered_places"
+
+  case "$discovery_dependabot_state" in
+    missing)
+      printf 'NOTE: DEPENDABOT_CONFIG_MISSING repo=%s\n' "$git_dir" >&2
+      return 0 ;;
+    unreadable)
+      printf 'NOTE: DEPENDABOT_CONFIG_UNREADABLE repo=%s\n' "$git_dir" >&2
+      return 0 ;;
+    unavailable) return 0 ;;
+  esac
+  tmp_dir="$(mktemp -d)"
+  printf '%s\n' "$discovered_places" >"${tmp_dir}/discovered"
+  dep_discovery_dependabot_entries <<<"$entries_text" >"${tmp_dir}/entries"
+  discovery_crosscheck="$(dep_discovery_crosscheck "${tmp_dir}/discovered" "${tmp_dir}/entries")" || {
+    discovery_crosscheck=""
+    discovery_dependabot_state="unavailable"
+    printf 'NOTE: DEP_DISCOVERY_UNAVAILABLE reason=crosscheck_failed ref=%s\n' "$ref" >&2
+  }
+  rm -rf "$tmp_dir"
+  while IFS=$'\t' read -r gap_kind a b c; do
+    [[ -n "$gap_kind" ]] || continue
+    if [[ "$gap_kind" == 'gap' ]]; then
+      printf 'NOTE: DEPENDABOT_GAP ecosystem=%s path=%s dependabot_dir=%s\n' "$a" "$b" "$c" >&2
+    else
+      printf 'NOTE: DEPENDABOT_ORPHAN ecosystem=%s dir=%s\n' "$a" "$b" >&2
+    fi
+  done <<<"$discovery_crosscheck"
+}
+
 detect_ecosystem() {
   has_npm=0
   npm_tool=""
@@ -3474,6 +3614,9 @@ detect_ecosystem() {
   fi
 
   unset -f _repo_file_exists _lockfile_present
+
+  # Before the "nothing to update" exit, so a repository with only a Dockerfile still reports it.
+  dep_updater_discover_places "$dir" "$detect_ref"
 
   if [[ "$has_npm" == '0' && -z "$py_tool" && "$has_rust" == '0' && "$has_gha" == '0' ]]; then
     if [[ "$dry_run" == '1' ]]; then
@@ -10424,18 +10567,37 @@ _emit_report_json() {
     done <<< "$rust_lines"
   fi
 
+  # The discovery rows can be large; jq reads them from files, not argv, so a big repository cannot
+  # exceed the external-command argument limit.
+  local report_tmp
+  report_tmp="$(mktemp -d)"
+  printf '%s\n' "${discovered_places:-}" >"${report_tmp}/places"
+  printf '%s\n' "${discovery_crosscheck:-}" >"${report_tmp}/crosscheck"
+
   # shellcheck disable=SC2016  # jq -n emit object uses jq variables, not shell expansion
   dep_runner_jq_n "dep-updater report-json emit" \
     --arg repo "$dir" \
     --argjson cves "$cves_json" \
     --argjson updates "$updates_json" \
-    '{
+    --rawfile places "${report_tmp}/places" \
+    --rawfile crosscheck "${report_tmp}/crosscheck" \
+    --arg dstate "${discovery_dependabot_state:-ok}" \
+    --arg dref "${discovery_ref:-}" \
+    'def rows($t): [$t | split("\n")[] | select(length > 0) | split("\t")];
+    {
       repo: $repo,
+      discovery: {
+        places: [rows($places)[] | {kind: .[0], path: .[1], status: .[2], reason: .[3]}],
+        ref: $dref,
+        dependabot_config: $dstate,
+        dependabot: [rows($crosscheck)[] | {result: .[0], ecosystem: .[1], path_or_dir: .[2], dir: (.[3] // null)}]
+      },
       has_updates: (($updates | length) > 0),
       has_cves: (($cves | length) > 0),
       cves: $cves,
       updates: $updates
     }'
+  rm -rf "$report_tmp"
 }
 
 # Print a columnar table of ecosystem|package|from|to rows.
