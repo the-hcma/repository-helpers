@@ -1826,7 +1826,7 @@ gha_release_published_epoch() {
   fi
 
   published_iso="$(dep_runner_gh_api_jq "gha release time ${action}@${ref}" --probe \
-    "repos/${action}/releases/tags/${ref}" '.published_at // empty' || true)"
+    "repos/$(_gha_repo_slug "$action")/releases/tags/${ref}" '.published_at // empty' || true)"
   if [[ -n "$published_iso" && "$published_iso" != 'null' ]]; then
     published_epoch="$(npm_parse_iso8601_to_epoch "$published_iso" 2>/dev/null || true)"
     if [[ -n "$published_epoch" ]]; then
@@ -1836,12 +1836,12 @@ gha_release_published_epoch() {
   fi
 
   commit_sha="$(dep_runner_gh_api_jq "gha tag ref ${action}@${ref}" --probe \
-    "repos/${action}/git/ref/tags/${ref}" '.object.sha // empty' || true)"
+    "repos/$(_gha_repo_slug "$action")/git/ref/tags/${ref}" '.object.sha // empty' || true)"
   if [[ -z "$commit_sha" || "$commit_sha" == 'null' ]]; then
     return 1
   fi
   published_iso="$(dep_runner_gh_api_jq "gha commit time ${action}@${commit_sha}" --probe \
-    "repos/${action}/git/commits/${commit_sha}" '.committer.date // .author.date // empty' || true)"
+    "repos/$(_gha_repo_slug "$action")/git/commits/${commit_sha}" '.committer.date // .author.date // empty' || true)"
   if [[ -z "$published_iso" || "$published_iso" == 'null' ]]; then
     return 1
   fi
@@ -3604,12 +3604,21 @@ detect_ecosystem() {
 
   if [[ "$ecosystem" == 'gha' || "$ecosystem" == 'auto' ]]; then
     if [[ "$detect_ref" == "origin/main" ]]; then
-      if git -C "$dir" grep -q 'uses:' origin/main -- .github/workflows/ 2>/dev/null; then
+      if git -C "$dir" grep -q 'uses:' origin/main -- .github/workflows/ \
+          ':(glob)**/action.yml' ':(glob)**/action.yaml' 2>/dev/null; then
         has_gha=1
       fi
     elif grep -rql --include='*.yml' --include='*.yaml' 'uses:' \
         "${dir}/.github/workflows/" 2>/dev/null; then
       has_gha=1
+    else
+      local gha_composite_probe
+      while IFS= read -r gha_composite_probe; do
+        if grep -qF 'uses:' "$gha_composite_probe" 2>/dev/null; then
+          has_gha=1
+          break
+        fi
+      done < <(_gha_composite_action_files "$dir")
     fi
   fi
 
@@ -7881,15 +7890,118 @@ _gha_ref_sortable_version() {
   fi
 }
 
+# _gha_uses_lines [--numbers] <file>...
+# Prints the `uses:` step lines of the given files (with --numbers: their line numbers, one file only), leaving out comments and the contents of YAML block
+# scalars (`run: |`, `script: >-`): a heredoc in a run block that writes `uses: owner/repo@v1` is data,
+# not a step, and patching it would change generated text.
+_gha_uses_lines() {
+  local numbers=0
+  local program
+  if [[ "${1:-}" == '--numbers' ]]; then
+    numbers=1
+    shift
+  fi
+  # No files would make awk read standard input.
+  (( $# > 0 )) || return 0
+  program="$(_gha_uses_awk_program)"
+  awk -v numbers="$numbers" "$program" "$@"
+}
+
+# _gha_uses_awk_program
+# Prints the awk program _gha_uses_lines runs, so the dry-run plan can print the very same scanner.
+_gha_uses_awk_program() {
+  cat <<'AWK_PROGRAM'
+    FNR == 1 { block = 0 }
+    {
+      # A CRLF file keeps its carriage return in the record, which would defeat every end-anchored
+      # pattern below. Classify and print without it; line numbers address the original file.
+      line = $0
+      sub(/\r$/, "", line)
+      match(line, /^[ \t]*/)
+      indent = RLENGTH
+      if (block) {
+        if (line ~ /^[ \t]*$/ || indent > block_indent) next
+        block = 0
+      }
+      if (line ~ /^[ \t]*#/) next
+      if (line ~ /^[ \t]*-?[ \t]*uses:[ \t]*[^ \t#]/) print (numbers ? FNR : line)
+      # A block scalar starts at a `key: |` / `key: >-` (also after `- ` markers, and after an anchor
+      # or tag such as `&script` / `!!str`) or a bare `- |` item. The key part holds no `#` or `:`,
+      # so a comment such as `jobs: # note: |` never matches. Its content is indented deeper than the
+      # key column, which counts the `- ` markers.
+      if (match(line, /^[ \t]*(-[ \t]+)*[^#:[:space:]-][^#:]*:[ \t]+([&!][^ \t]*[ \t]+)*[|>][-+0-9]*[ \t]*(#.*)?$/)) {
+        match(line, /^[ \t]*(-[ \t]+)*/)
+        block = 1
+        block_indent = RLENGTH
+      } else if (line ~ /^[ \t]*-[ \t]+([&!][^ \t]*[ \t]+)*[|>][-+0-9]*[ \t]*(#.*)?$/) {
+        block = 1
+        block_indent = indent
+      }
+    }
+AWK_PROGRAM
+}
+
+# _gha_composite_prune_args
+# The `find` primaries (one per line) that name the directories a composite scan never enters; the
+# dry-run plan prints the same ones.
+_gha_composite_prune_args() {
+  local name first=1
+  for name in .git .worktrees node_modules vendor dist build coverage tmp out fixtures __fixtures__ testdata; do
+    if (( first )); then first=0; else printf '%s\n' '-o'; fi
+    printf '%s\n%s\n' '-name' "$name"
+  done
+}
+
+# _gha_composite_action_files <root>
+# Prints every action.yml / action.yaml under root, skipping the directories dep_discovery_classify
+# skips or excludes (VCS, worktrees, dependency stores, build output, fixtures), so the two agree.
+_gha_composite_action_files() {
+  local -r root="$1"
+  local -a prune_args
+  mapfile -t prune_args < <(_gha_composite_prune_args)
+
+  # -mindepth 1: the root's own name (a repository called `build` or `tmp`) must not be tested.
+  # -H: a repository root given as a symlink (--dir) is followed; children are not.
+  find -H "$root" -mindepth 1 \( "${prune_args[@]}" \) -prune -o \
+    -type f \( -name action.yml -o -name action.yaml \) -print 2>/dev/null | sort
+}
+
+# _gha_stage_composite_changes <worktree>
+# Stages the modified composite action files (git add errors on a pathspec that matches nothing, so
+# the changed ones are listed first).
+_gha_stage_composite_changes() {
+  local -r wt="$1"
+  local changed
+
+  while IFS= read -r -d '' changed; do
+    case "${changed##*/}" in
+      action.yml|action.yaml) run_command "git worktree" git -C "$wt" add -- "$changed" ;;
+      *) ;;
+    esac
+  done < <(git -C "$wt" diff --name-only -z)
+}
+
+# _gha_repo_slug <action>
+# Prints owner/repo for a `uses:` target: a composite action or reusable workflow in a sub-path
+# (`owner/repo/sub/dir`, `owner/repo/.github/workflows/x.yml`) is released with its repository.
+_gha_repo_slug() {
+  local -r target="$1"
+  local owner rest
+
+  owner="${target%%/*}"
+  rest="${target#*/}"
+  printf '%s/%s' "$owner" "${rest%%/*}"
+}
+
 # _gha_semver_release_tags_desc <action>
 # Prints semver release/tag names newest-first (v-prefix preserved when present).
 _gha_semver_release_tags_desc() {
   local -r action="$1"
   local releases tags
 
-  releases="$(dep_runner_gh_stdout "gh api" -- api "repos/${action}/releases?per_page=100" \
+  releases="$(dep_runner_gh_stdout "gh api" -- api "repos/$(_gha_repo_slug "$action")/releases?per_page=100" \
     --jq '.[].tag_name' 2>/dev/null || true)"
-  tags="$(dep_runner_gh_stdout "gh api" -- api "repos/${action}/tags?per_page=100" \
+  tags="$(dep_runner_gh_stdout "gh api" -- api "repos/$(_gha_repo_slug "$action")/tags?per_page=100" \
     --jq '.[].name' 2>/dev/null || true)"
   printf '%s\n%s\n' "$releases" "$tags" \
     | awk '/^v?[0-9]+([.][0-9]+){0,3}([-.].*)?$/ {print}' \
@@ -7943,14 +8055,14 @@ _gha_resolve_tag_commit_sha() {
   local obj_sha obj_type
 
   obj_sha="$(dep_runner_gh_api_jq "gha resolve tag sha ${action}@${tag}" --probe \
-    "repos/${action}/git/ref/tags/${tag}" '.object.sha // empty' 2>/dev/null || true)"
+    "repos/$(_gha_repo_slug "$action")/git/ref/tags/${tag}" '.object.sha // empty' 2>/dev/null || true)"
   [[ -n "$obj_sha" ]] || return 1
   obj_type="$(dep_runner_gh_api_jq "gha resolve tag type ${action}@${tag}" --probe \
-    "repos/${action}/git/ref/tags/${tag}" '.object.type // empty' 2>/dev/null || true)"
+    "repos/$(_gha_repo_slug "$action")/git/ref/tags/${tag}" '.object.type // empty' 2>/dev/null || true)"
 
   if [[ "$obj_type" == 'tag' ]]; then
     obj_sha="$(dep_runner_gh_api_jq "gha annotated tag commit ${action}@${tag}" --probe \
-      "repos/${action}/git/tags/${obj_sha}" '.object.sha // empty' 2>/dev/null || true)"
+      "repos/$(_gha_repo_slug "$action")/git/tags/${obj_sha}" '.object.sha // empty' 2>/dev/null || true)"
     [[ -n "$obj_sha" ]] || return 1
   fi
   printf '%s' "$obj_sha"
@@ -7987,8 +8099,21 @@ gha_outdated() {
   local -A oldest_sha_by_action=()
   local line action action_verbatim ref pin_comment is_sha_pin sha_candidate new_ref new_sha
   local oldest_ref sortable_ref sortable_oldest
+  local -a composite_files=() workflow_files=()
+
+  # Composite actions (action.yml / action.yaml anywhere in the repository) pin their steps' actions
+  # the same way workflows do, and Dependabot bumps them, so they are scanned too (#918).
+  while IFS= read -r line; do
+    composite_files+=("$line")
+  done < <(_gha_composite_action_files "$scan_root")
+  while IFS= read -r line; do
+    workflow_files+=("$line")
+  done < <(find "${scan_root}/.github/workflows" -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) 2>/dev/null | sort)
 
   while IFS= read -r line; do
+    # Only a `uses:` step counts: a comment that mentions `uses:` (the header of a composite action
+    # showing how to call it, `# Nested uses: ...`) is not a pin and its text is not an action name.
+    [[ "$line" =~ ^[[:space:]]*-?[[:space:]]*uses:[[:space:]]*[^[:space:]#] ]] || continue
     # Extract the value after `uses:`, strip surrounding quotes/whitespace.
     action="$(printf '%s' "$line" \
       | sed -E 's/^[[:space:]]*-?[[:space:]]*uses:[[:space:]]*//' \
@@ -7997,6 +8122,8 @@ gha_outdated() {
     [[ "$action" == ./* ]] && continue
     # Skip entries without an @ ref.
     [[ "$action" != *@* ]] && continue
+    # Skip anything that is not owner/repo[/path] (a placeholder or prose is never an action).
+    [[ "$action" =~ ^[A-Za-z0-9_.-]+/[^[:space:]@]+@ ]] || continue
 
     # Split off a trailing YAML inline comment (e.g. "# v7.0.1") before parsing
     # the ref. Without this, a SHA-pinned action's ref includes the comment
@@ -8074,8 +8201,7 @@ gha_outdated() {
         unset 'oldest_sha_by_action[$action]'
       fi
     fi
-  done < <(grep -rh --include='*.yml' --include='*.yaml' \
-    'uses:' "${scan_root}/.github/workflows/" 2>/dev/null)
+  done < <(_gha_uses_lines "${workflow_files[@]}" "${composite_files[@]}" 2>/dev/null)
 
   for action in "${action_order[@]}"; do
     oldest_ref="${oldest_ref_by_action[$action]}"
@@ -8226,7 +8352,7 @@ _gha_tag_pin_sibling_sed_expr() {
     "$(_gha_ere_escape "$action")" "$version_re" "$(_gha_sed_rhs_escape "$new_ver")" "$suffix_group"
 }
 
-# gha_patch_workflow_pins <workflows_dir> <action> <cur_ref> <new_ref>
+# gha_patch_workflow_pins <workflows_dir> <action> <cur_ref> <new_ref> [<repo_root>]
 # Rewrites `uses: <action>@<cur_ref>` to `@<new_ref>` in every workflow file under
 # workflows_dir, then moves tag pins of the same version along with a SHA pin
 # (_gha_tag_pin_sibling_sed_expr). Shared by the single-action and batch update paths.
@@ -8235,19 +8361,38 @@ gha_patch_workflow_pins() {
   local -r action="$2"
   local -r cur_ref="$3"
   local -r new_ref="$4"
-  local gnu_sed_bin pin_expr sibling_expr
+  local -r repo_root="${5:-}"
+  local gnu_sed_bin pin_expr sibling_expr composite_file sed_script line_no
 
   gnu_sed_bin="$(tooling_prereq_gnu_sed_path)"
   pin_expr="$(_gha_pin_sed_expr "$action" "$cur_ref" "$new_ref")"
   sibling_expr="$(_gha_tag_pin_sibling_sed_expr "$action" "$cur_ref" "$new_ref")"
-  run_command "gha pin rewrite ${action}" find "$workflows_dir" -maxdepth 1 \
-    \( -name '*.yml' -o -name '*.yaml' \) \
-    -exec "$gnu_sed_bin" -i -E -e "$pin_expr" {} +
-  if [[ -n "$sibling_expr" ]]; then
-    run_command "gha tag pin rewrite ${action}" find "$workflows_dir" -maxdepth 1 \
-      \( -name '*.yml' -o -name '*.yaml' \) \
-      -exec "$gnu_sed_bin" -i -E -e "$sibling_expr" {} +
+  # Only `uses:` step lines are rewritten (never a heredoc inside a `run:` block that happens to
+  # contain one), so the files are patched by the line numbers _gha_uses_lines found.
+  local -a patch_files=()
+  if [[ -d "$workflows_dir" ]]; then
+    while IFS= read -r composite_file; do
+      patch_files+=("$composite_file")
+    done < <(find "$workflows_dir" -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
   fi
+  # Composite actions elsewhere in the repository (the optional repository root) pin their steps too.
+  if [[ -n "$repo_root" ]]; then
+    while IFS= read -r composite_file; do
+      patch_files+=("$composite_file")
+    done < <(_gha_composite_action_files "$repo_root")
+  fi
+  for composite_file in "${patch_files[@]}"; do
+    sed_script=""
+    while IFS= read -r line_no; do
+      sed_script+="${line_no}${pin_expr}"$'\n'
+      if [[ -n "$sibling_expr" ]]; then
+        sed_script+="${line_no}${sibling_expr}"$'\n'
+      fi
+    done < <(_gha_uses_lines --numbers "$composite_file")
+    [[ -n "$sed_script" ]] || continue
+    run_command "gha pin rewrite ${action} in ${composite_file}" \
+      "$gnu_sed_bin" -i -E -e "$sed_script" "$composite_file"
+  done
 }
 
 # Update a single GitHub Actions action across all workflow files in the
@@ -8285,9 +8430,13 @@ gha_update_one() {
 
   # Patch all workflow files: replace `uses: action@current_ref` with
   # `uses: action@new_ref` (and the tag pins that go with a SHA pin).
-  gha_patch_workflow_pins "${worktree_path}/.github/workflows" "$action" "$current_ref" "$new_ref"
+  gha_patch_workflow_pins "${worktree_path}/.github/workflows" "$action" "$current_ref" "$new_ref" \
+    "$worktree_path"
 
-  run_command "git worktree" git -C "$worktree_path" add .github/workflows/
+  if [[ -d "${worktree_path}/.github/workflows" ]]; then
+    run_command "git worktree" git -C "$worktree_path" add .github/workflows/
+  fi
+  _gha_stage_composite_changes "$worktree_path"
 
   if git -C "$worktree_path" diff --cached --quiet; then
     log "[github-actions] ${action}: no file changes — already at latest. Skipping PR."
@@ -8310,7 +8459,7 @@ gha_update_one() {
   local gha_body_file
   gha_body_file="$(mktemp)"
   write_pr_body "$action" "$current_ref" "$new_ref" \
-    "github-actions" ".github/workflows/" "" "$gha_body_file"
+    "github-actions" ".github/workflows/ and composite action.yml / action.yaml files" "" "$gha_body_file"
   dep_runner_gh_stdout "gh pr" -- pr edit "$pr_num" \
     --repo "${repo_owner}/${repo_name}" \
     --title "$commit_msg" \
@@ -8991,10 +9140,12 @@ batch_update_all() {
     while IFS=$'\t' read -r action cur_ref new_ref; do
       [[ -z "$action" ]] && continue
       log "[github-actions] Batch update: ${action} ${cur_ref} → ${new_ref}"
-      gha_patch_workflow_pins "${worktree_path}/.github/workflows" "$action" "$cur_ref" "$new_ref"
+      gha_patch_workflow_pins "${worktree_path}/.github/workflows" "$action" "$cur_ref" "$new_ref" \
+        "$worktree_path"
     done <<< "$gha_lines_arg"
     run_command "git worktree" git -C "$worktree_path" add .github/workflows/ 2>/dev/null || true
-    if ! git -C "$worktree_path" diff --cached --quiet -- .github/; then
+    _gha_stage_composite_changes "$worktree_path"
+    if ! git -C "$worktree_path" diff --cached --quiet -- .github/ ':(glob)**/action.yml' ':(glob)**/action.yaml'; then
       any_gha=1
     fi
   fi
@@ -12225,28 +12376,44 @@ if [[ "$dry_run" == '1' ]]; then
     fi
 
     if [[ -n "$gha_lines" ]]; then
-      local safe_gha gha_branch gha_commit gha_sed_plan gha_sibling_expr gha_find_prefix gha_gnu_sed
+      local safe_gha gha_branch gha_commit gha_sed_plan gha_sibling_expr gha_find_prefix gha_gnu_sed gha_composite_plan gha_pin_expr gha_uses_program
       gha_find_prefix="find .github/workflows -maxdepth 1 \\( -name '*.yml' -o -name '*.yaml' \\)"
+      # The same traversal the update runs for composite actions (same excluded directories). The real
+      # update also restricts the rewrite to `uses:` step lines, which a one-line preview cannot show.
+      gha_composite_plan="find -H . -mindepth 1 \\( $(_gha_composite_prune_args | paste -sd' ' -) \\) -prune -o"
+      gha_composite_plan+=" -type f \\( -name action.yml -o -name action.yaml \\)"
+      gha_uses_program="$(_gha_uses_awk_program)"
       gha_gnu_sed="$(tooling_prereq_gnu_sed_path)"
       while IFS=$'\t' read -r action cur_ref new_ref; do
         [[ -z "$action" ]] && continue
         safe_gha="$(sanitize_branch_name "$action")"
         gha_branch="dep-updates/gha-${safe_gha}"
         gha_commit="chore(deps): bump ${action} from ${cur_ref} to ${new_ref}"
+        gha_pin_expr="$(_gha_pin_sed_expr "$action" "$cur_ref" "$new_ref")"
         gha_sed_plan="${gha_find_prefix} -exec $(printf '%q' "$gha_gnu_sed") -i -E -e"
-        gha_sed_plan+=" $(printf '%q' "$(_gha_pin_sed_expr "$action" "$cur_ref" "$new_ref")") {} +"
+        gha_sed_plan+=" $(printf '%q' "$gha_pin_expr") {} +"
         gha_sibling_expr="$(_gha_tag_pin_sibling_sed_expr "$action" "$cur_ref" "$new_ref")"
         if [[ -n "$gha_sibling_expr" ]]; then
           gha_sed_plan+=" && ${gha_find_prefix} -exec $(printf '%q' "$gha_gnu_sed") -i -E -e"
           gha_sed_plan+=" $(printf '%q' "$gha_sibling_expr") {} +"
         fi
+        # Composite actions: the same traversal, the same uses:-line scanner (the update rewrites only
+        # the lines it finds) and both expressions, printed as one runnable snippet.
+        gha_sed_plan="if [ -d .github/workflows ]; then ${gha_sed_plan}; fi;"
+        gha_sed_plan+=" ${gha_composite_plan} -print0 | while IFS= read -r -d '' f; do"
+        gha_sed_plan+=" s=\$(awk -v numbers=1 $(printf '%q' "$gha_uses_program") \"\$f\" | while read -r n; do"
+        gha_sed_plan+=" printf '%s%s\\n' \"\$n\" $(printf '%q' "$gha_pin_expr");"
+        if [[ -n "$gha_sibling_expr" ]]; then
+          gha_sed_plan+=" printf '%s%s\\n' \"\$n\" $(printf '%q' "$gha_sibling_expr");"
+        fi
+        gha_sed_plan+=" done); [ -z \"\$s\" ] || $(printf '%q' "$gha_gnu_sed") -i -E -e \"\$s\" \"\$f\"; done"
         pr_index=$(( pr_index + 1 ))
         print_dry_run_pr_plan \
           "$pr_index" \
           "github-actions/${action}" \
           "$gha_branch" \
           "$gha_commit" \
-          ".github/workflows/" \
+          ".github/workflows/ and composite action files" \
           "${action} ${cur_ref} ${new_ref}" \
           "$gha_sed_plan"
       done <<< "$gha_lines"
