@@ -305,6 +305,10 @@ rp_apply_only_count=0
 rp_apply_skip_count=0
 declare -A rp_apply_only_set=()
 declare -A rp_apply_skip_set=()
+# slug|group → 1. checked: the audit read a result. touched: a write landed (or would).
+# failed: a write was attempted and did not land. A group in none of these was not judged.
+declare -A rp_apply_group_checked=()
+declare -A rp_apply_group_failed=()
 declare -A rp_apply_group_touched=()
 # Closed set of --apply-fix groups, ASCII-sorted (repository-helpers#980).
 rp_apply_groups=(
@@ -422,9 +426,12 @@ A group named in both --only and --skip is an error.
 Groups: actions, agent-review-properties, candidate-files, classic-protection, codeowners,
 labels, ruleset, security, settings.
 A group that is not selected is not changed. After each repo, one NOTE: APPLY_GROUP line
-per group reports status=applied, status=skipped-by-selection or status=already-compliant,
-with mode=apply, dry-run or print. Under --dry-run and --print, status=applied means the
-change would be made.
+per group reports status=applied, status=failed, status=already-compliant,
+status=skipped-by-selection or status=not-checked, with mode=apply, dry-run or print.
+Under --dry-run and --print, status=applied means the change would be made.
+status=failed means the write was attempted and did not happen (under --dry-run or
+--print, it would not happen). status=not-checked means this run did not read a result
+it could judge. status=already-compliant means it did, and the group already matched.
 --print: with --apply-fix, write nothing. Exact gh api commands and rendered candidate
 files (placeholders already substituted) go to stdout; the audit stays on stderr.
 A leading --print without --apply-fix is the enforcer sample report.
@@ -5470,7 +5477,6 @@ rp_queue_candidate_file_fix() {
   rp_candidate_fix_paths[$key]="$path"
   rp_candidate_fix_contents[$key]="$content"
   rp_candidate_fix_messages[$key]="$message"
-  rp_apply_group_note_applied "$slug" candidate-files
 }
 
 # Queue the deletion of PATH (only an existing file is removed; an absent one is a no-op). The marker
@@ -6360,26 +6366,31 @@ rp_apply_candidate_fix_stack() {
     rp_apply_print_queued_candidate_files "$slug"
   fi
   if (( rp_dry_run || rp_apply_print )); then
-    if (( rp_dry_run )); then
-      # Without a local clone the real run takes the API path, which only writes API-eligible files, so
-      # the preview names what it cannot do and counts only what it would.
-      have_clone=0
-      apply_count=0
-      if rp_resolve_local_repo_dir "$slug" >/dev/null 2>&1; then
-        have_clone=1
-      fi
-      for path in "${paths[@]}"; do
-        verb="$(rp_candidate_fix_verb "$slug" "$path")"
-        if (( have_clone == 0 )) && ! rp_candidate_fix_path_is_api_eligible "$path"; then
+    # Without a local clone the real run takes the API path, which only writes API-eligible files, so
+    # the preview names what it cannot do and counts only what it would. --print counts the same way
+    # and stays quiet unless --dry-run is also set.
+    have_clone=0
+    apply_count=0
+    if rp_resolve_local_repo_dir "$slug" >/dev/null 2>&1; then
+      have_clone=1
+    fi
+    for path in "${paths[@]}"; do
+      verb="$(rp_candidate_fix_verb "$slug" "$path")"
+      if (( have_clone == 0 )) && ! rp_candidate_fix_path_is_api_eligible "$path"; then
+        if (( rp_dry_run )); then
           detail="[dry-run] ${slug}: cannot ${verb} ${path}"
           detail+=" without a local clone (run --apply-fix from the clone)"
           rp_log_warn "$detail"
-        else
+        fi
+      else
+        if (( rp_dry_run )); then
           detail="[dry-run] ${slug}: would ${verb} ${path} in ${rp_candidate_batch_branch}"
           rp_log_warn "$detail"
-          apply_count=$(( apply_count + 1 ))
         fi
-      done
+        apply_count=$(( apply_count + 1 ))
+      fi
+    done
+    if (( rp_dry_run )); then
       if (( apply_count == 0 )); then
         detail="[dry-run] ${slug}: no candidate PR would open"
         detail+=" (every queued fix needs a local clone)"
@@ -6390,14 +6401,21 @@ rp_apply_candidate_fix_stack() {
         rp_log_warn "$detail"
       fi
     fi
+    if (( apply_count > 0 )); then
+      rp_apply_group_note_applied "$slug" candidate-files
+    else
+      rp_apply_group_note_failed "$slug" candidate-files
+    fi
     return 0
   fi
 
   created_any=0
   if ! repo_dir="$(rp_resolve_local_repo_dir "$slug")"; then
     if rp_apply_candidate_fixes_via_api "$slug"; then
+      rp_apply_group_note_applied "$slug" candidate-files
       return 0
     fi
+    rp_apply_group_note_failed "$slug" candidate-files
     rp_log_warn "${slug}: not every candidate fix could be applied without a local clone; run --apply-fix from the clone"
     return 0
   fi
@@ -6411,10 +6429,12 @@ rp_apply_candidate_fix_stack() {
     || open_pr_exit_code=$?
   open_pr_url="${open_pr_url//$'\n'/}"
   if (( open_pr_exit_code != 0 )); then
+    rp_apply_group_note_failed "$slug" candidate-files
     rp_log_warn "${slug}: could not check for an open PR on ${rp_candidate_batch_branch}; skipping candidate fixes"
     return 0
   fi
   if [[ -n "$open_pr_url" ]]; then
+    rp_apply_group_note_failed "$slug" candidate-files
     rp_log_warn "${slug}: candidate fixes PR already exists: ${open_pr_url}; not adding ${paths[*]} (merge or close it, then re-run --apply-fix)"
     return 0
   fi
@@ -6512,6 +6532,11 @@ rp_apply_candidate_fix_stack() {
     fi
     rp_log_warn "${slug}: submitted candidate fixes PR from ${worktree_path}"
   fi
+  if (( created_any == 1 )); then
+    rp_apply_group_note_applied "$slug" candidate-files
+  else
+    rp_apply_group_note_checked "$slug" candidate-files
+  fi
 
   # The PR lives on the remote now: drop the scratch worktree and local branch so the consumer
   # clone is left as it was found.
@@ -6541,6 +6566,7 @@ rp_apply_codeowners_pr() {
     if (( rp_dry_run )); then
       rp_log_warn "[dry-run] ${slug}: would open a PR adding CODEOWNERS"
     fi
+    rp_apply_group_note_applied "$slug" codeowners
     return 0
   fi
   local login default_branch base_sha branch_name existing_sha content encoded_content pr_url
@@ -6564,6 +6590,7 @@ rp_apply_codeowners_pr() {
   fi
   if [[ -n "$pr_url" ]]; then
     rp_log_warn "${slug}: CODEOWNERS remediation PR already exists: ${pr_url}"
+    rp_apply_group_note_applied "$slug" codeowners
     return 0
   fi
 
@@ -6601,7 +6628,14 @@ rp_apply_codeowners_pr() {
   if [[ -n "$existing_sha" ]]; then
     put_args+=(-f "sha=${existing_sha}")
   fi
-  rp_runner_gh_api_stream "repo-practices gh put codeowners" "${put_args[@]}" >/dev/null
+  local put_exit_code=0
+  local pr_create_exit_code=0
+  rp_runner_gh_api_stream "repo-practices gh put codeowners" "${put_args[@]}" >/dev/null \
+    || put_exit_code=$?
+  if (( put_exit_code != 0 )); then
+    rp_apply_group_note_failed "$slug" codeowners
+    return 1
+  fi
 
   pr_url="$(github_api_exec_with_rate_limit_retry "repo-practices gh pr create codeowners" \
     -- gh pr create \
@@ -6616,8 +6650,13 @@ rp_apply_codeowners_pr() {
 ## Test plan
 - Repository-practices remediation only.
 EOF
-)")"
+)")" || pr_create_exit_code=$?
+  if (( pr_create_exit_code != 0 )); then
+    rp_apply_group_note_failed "$slug" codeowners
+    return 1
+  fi
   pr_url="${pr_url//$'\n'/}"
+  rp_apply_group_note_applied "$slug" codeowners
   rp_log_warn "${slug}: created CODEOWNERS remediation PR: ${pr_url}"
 }
 
@@ -7005,7 +7044,8 @@ rp_apply_create_label() {
   rp_log_warn "${slug}: creating label '${name}'"
   rp_runner_gh_api_input "repo-practices gh create label ${name}" "$payload" \
     --method POST "repos/${slug}/labels" || post_exit_code=$?
-  (( post_exit_code == 0 ))
+  rp_apply_group_note_result "$slug" labels "$post_exit_code"
+  return "$post_exit_code"
 }
 
 rp_apply_protect_main_create() {
@@ -7017,7 +7057,8 @@ rp_apply_protect_main_create() {
   local post_exit_code=0
   rp_runner_gh_api_input "repo-practices gh create protect-main ruleset" "$payload" \
     --method POST "repos/${slug}/rulesets" || post_exit_code=$?
-  (( post_exit_code == 0 ))
+  rp_apply_group_note_result "$slug" ruleset "$post_exit_code"
+  return "$post_exit_code"
 }
 
 rp_repo_has_dependabot() {
@@ -7372,6 +7413,7 @@ rp_apply_classic_main_protection() {
   discovered_contexts="$(rp_discover_ci_status_contexts "$slug")" || contexts_ec=$?
   if (( contexts_ec == 2 )); then
     rp_log_gh_api_fail "$slug" 'could not read .github/workflows/ci.yml; not changing branch protection'
+    rp_apply_group_note_failed "$slug" classic-protection
     return 1
   fi
   while IFS= read -r ctx; do
@@ -7382,12 +7424,14 @@ rp_apply_classic_main_protection() {
   bypass_apps_json="$(rp_classic_protection_bypass_apps_json "$slug")" || bypass_ec=$?
   if (( bypass_ec == 2 )); then
     rp_log_gh_api_fail "$slug" 'could not read .github/dependabot.yml; not changing branch protection'
+    rp_apply_group_note_failed "$slug" classic-protection
     return 1
   fi
   mq_exit=0
   rp_repo_uses_github_merge_queue "$slug" || mq_exit=$?
   if (( mq_exit == 2 )); then
     rp_log_gh_api_fail "$slug" 'could not read protect-main ruleset'
+    rp_apply_group_note_failed "$slug" classic-protection
     return 1
   fi
   # Org default is GitHub MQ: never restrict pushes to graphite-app.
@@ -7446,8 +7490,11 @@ rp_apply_classic_main_protection() {
   fi
 
   rp_log_warn "${slug}: applying classic main branch protection (GitHub merge queue; no push restrictions)"
+  local put_exit_code=0
   rp_runner_gh_api_input "repo-practices gh put classic protection" "$payload" \
-    -X PUT "repos/${slug}/branches/main/protection"
+    -X PUT "repos/${slug}/branches/main/protection" || put_exit_code=$?
+  rp_apply_group_note_result "$slug" classic-protection "$put_exit_code"
+  return "$put_exit_code"
 }
 
 # Prints every Dependabot auto-merge workflow path that exists, one per line (both supported file
@@ -8577,6 +8624,41 @@ rp_apply_group_note_applied() {
   rp_apply_group_touched["${slug}|${group}"]=1
 }
 
+# rp_apply_group_note_checked <slug> <group>
+# The audit read this group and found it already in the desired state.
+rp_apply_group_note_checked() {
+  local slug="$1"
+  local group="$2"
+
+  [[ -n "$slug" && -n "$group" ]] || return 0
+  rp_apply_group_checked["${slug}|${group}"]=1
+}
+
+# rp_apply_group_note_failed <slug> <group>
+rp_apply_group_note_failed() {
+  local slug="$1"
+  local group="$2"
+
+  [[ -n "$slug" && -n "$group" ]] || return 0
+  rp_apply_group_failed["${slug}|${group}"]=1
+}
+
+# rp_apply_group_note_result <slug> <group> <exit-code>
+# 0: the write happened, or --dry-run / --print would make it. Anything else: it did not.
+# Apply helpers return that status too. A caller that keeps auditing appends `|| true`, so one
+# failed write still reaches the per-group report.
+rp_apply_group_note_result() {
+  local slug="$1"
+  local group="$2"
+  local exit_code="$3"
+
+  if [[ "$exit_code" -eq 0 ]]; then
+    rp_apply_group_note_applied "$slug" "$group"
+  else
+    rp_apply_group_note_failed "$slug" "$group"
+  fi
+}
+
 # rp_apply_print_ensure_fd — duplicate stdout before a helper redirects gh to /dev/null.
 rp_apply_print_ensure_fd() {
   if [[ -z "$rp_apply_print_fd" ]]; then
@@ -8584,14 +8666,13 @@ rp_apply_print_ensure_fd() {
   fi
 }
 
-# rp_apply_group_begin <slug> <group> — record that this run acts on GROUP and set the print label.
+# rp_apply_group_begin <slug> <group> — set the print label. Applied is recorded after the write.
 rp_apply_group_begin() {
   local slug="$1"
   local group="$2"
 
   rp_apply_active_group="$group"
   rp_apply_active_slug="$slug"
-  rp_apply_group_note_applied "$slug" "$group"
   if (( rp_apply_print )); then
     rp_apply_print_ensure_fd
   fi
@@ -8736,10 +8817,10 @@ rp_apply_reject_group_overlap() {
 }
 
 # rp_apply_report_groups <slug>
-# One line per group: applied, skipped-by-selection, or already-compliant.
+# One line per group. A write that landed wins over a failed attempt and over a clean read.
 rp_apply_report_groups() {
   local slug="$1"
-  local group status mode
+  local group status mode key
 
   if (( rp_apply_print )); then
     mode=print
@@ -8749,12 +8830,17 @@ rp_apply_report_groups() {
     mode=apply
   fi
   for group in "${rp_apply_groups[@]}"; do
+    key="${slug}|${group}"
     if ! rp_apply_group_wanted "$group"; then
       status=skipped-by-selection
-    elif [[ -n "${rp_apply_group_touched[${slug}|${group}]:-}" ]]; then
+    elif [[ -n "${rp_apply_group_failed[$key]:-}" && -z "${rp_apply_group_touched[$key]:-}" ]]; then
+      status=failed
+    elif [[ -n "${rp_apply_group_touched[$key]:-}" ]]; then
       status=applied
-    else
+    elif [[ -n "${rp_apply_group_checked[$key]:-}" ]]; then
       status=already-compliant
+    else
+      status=not-checked
     fi
     printf 'NOTE: APPLY_GROUP repo=%s group=%s status=%s mode=%s\n' \
       "$slug" "$group" "$status" "$mode" >&2
@@ -9195,6 +9281,8 @@ rp_validate_workflow_file_extensions() {
 
 rp_apply_repo_settings() {
   local slug="$1"
+  local exit_code=0
+
   rp_apply_group_begin "$slug" settings
   rp_log_warn "${slug}: applying squash-only repository settings"
   rp_runner_gh_api_stream "repo-practices gh patch repo settings" -X PATCH "repos/${slug}" \
@@ -9202,7 +9290,9 @@ rp_apply_repo_settings() {
     -f allow_rebase_merge=false \
     -f allow_squash_merge=true \
     -f squash_merge_commit_message=BLANK \
-    -f squash_merge_commit_title=PR_TITLE >/dev/null
+    -f squash_merge_commit_title=PR_TITLE >/dev/null || exit_code=$?
+  rp_apply_group_note_result "$slug" settings "$exit_code"
+  return "$exit_code"
 }
 
 rp_apply_protect_main_squash_methods() {
@@ -9221,7 +9311,7 @@ rp_apply_protect_main_squash_methods() {
   ruleset_id="${ruleset_id_raw//$'\n'/}"
   ruleset_id="$(printf '%s' "$ruleset_id" | head -n1)"
   if (( ruleset_exit_code != 0 )) || [[ -z "$ruleset_id" ]]; then
-    rp_apply_protect_main_create "$slug"
+    rp_apply_protect_main_create "$slug" || true
     return 0
   fi
 
@@ -9248,8 +9338,11 @@ rp_apply_protect_main_squash_methods() {
   ')"
 
   rp_log_warn "${slug}: patching protect-main ruleset ${ruleset_id} (squash-only)"
+  local put_exit_code=0
   rp_runner_gh_api_input "repo-practices gh put protect-main ruleset" "$payload" \
-    -X PUT "repos/${owner}/${name}/rulesets/${ruleset_id}"
+    -X PUT "repos/${owner}/${name}/rulesets/${ruleset_id}" || put_exit_code=$?
+  rp_apply_group_note_result "$slug" ruleset "$put_exit_code"
+  return "$put_exit_code"
 }
 
 # rp_apply_protect_main_github_mq_shape <slug>
@@ -9270,7 +9363,7 @@ rp_apply_protect_main_github_mq_shape() {
   ruleset_id="${ruleset_id_raw//$'\n'/}"
   ruleset_id="$(printf '%s' "$ruleset_id" | head -n1)"
   if (( ruleset_exit_code != 0 )) || [[ -z "$ruleset_id" ]]; then
-    rp_apply_protect_main_create "$slug"
+    rp_apply_protect_main_create "$slug" || true
     return 0
   fi
 
@@ -9348,8 +9441,11 @@ rp_apply_protect_main_github_mq_shape() {
   ')"
 
   rp_log_warn "${slug}: patching protect-main ruleset ${ruleset_id} (squash-only + GitHub merge queue)"
+  local put_exit_code=0
   rp_runner_gh_api_input "repo-practices gh put protect-main github-mq" "$payload" \
-    -X PUT "repos/${owner}/${name}/rulesets/${ruleset_id}"
+    -X PUT "repos/${owner}/${name}/rulesets/${ruleset_id}" || put_exit_code=$?
+  rp_apply_group_note_result "$slug" ruleset "$put_exit_code"
+  return "$put_exit_code"
 }
 
 rp_check_release_please() {
@@ -9374,7 +9470,7 @@ rp_check_release_please() {
 
   if rp_apply_selected settings; then
     if ! rp_validate_repo_settings_json "$slug" "$settings_json"; then
-      rp_apply_repo_settings "$slug"
+      rp_apply_repo_settings "$slug" || true
       settings_json="$(rp_fetch_repo_settings "$slug")"
     fi
   fi
@@ -9384,6 +9480,7 @@ rp_check_release_please() {
   fi
 
   if [[ "$repo_fail" -eq 0 ]]; then
+    rp_apply_group_note_checked "$slug" settings
     rp_log_check_ok "$slug" 'release-please merge settings' \
       "$(rp_github_url "$slug" '/settings')"
   else
@@ -9438,7 +9535,7 @@ rp_check_protect_main_ruleset() {
 
   if rp_apply_selected ruleset; then
     if [[ -z "$ruleset_json" ]]; then
-      rp_apply_protect_main_create "$slug"
+      rp_apply_protect_main_create "$slug" || true
       set +e
       ruleset_json="$(rp_fetch_protect_main_ruleset "$slug")"
       fetch_exit=$?
@@ -9451,7 +9548,7 @@ rp_check_protect_main_ruleset() {
         methods_json="$(rp_fetch_protect_main_merge_methods "$ruleset_json")"
       fi
     elif ! rp_validate_ruleset_methods_json "$slug" "$methods_json"; then
-      rp_apply_protect_main_squash_methods "$slug"
+      rp_apply_protect_main_squash_methods "$slug" || true
       set +e
       ruleset_json="$(rp_fetch_protect_main_ruleset "$slug")"
       fetch_exit=$?
@@ -9465,7 +9562,7 @@ rp_check_protect_main_ruleset() {
       fi
     fi
     if [[ -n "$ruleset_json" ]] && ! rp_github_mq_ruleset_org_compliant "$ruleset_json"; then
-      rp_apply_protect_main_github_mq_shape "$slug"
+      rp_apply_protect_main_github_mq_shape "$slug" || true
       set +e
       ruleset_json="$(rp_fetch_protect_main_ruleset "$slug")"
       fetch_exit=$?
@@ -9497,6 +9594,7 @@ rp_check_protect_main_ruleset() {
   fi
 
   if [[ "$repo_fail" -eq 0 ]]; then
+    rp_apply_group_note_checked "$slug" ruleset
     rp_log_check_ok "$slug" 'protect-main ruleset (squash-only + GitHub merge queue)' \
       "$(rp_github_url "$slug" '/settings/rules')"
   else
@@ -9549,7 +9647,7 @@ rp_check_classic_main_protection() {
       rp_log_suggest "${slug}: enable classic protection on main or run --apply-fix"
     fi
     if rp_apply_selected classic-protection; then
-      rp_apply_classic_main_protection "$slug"
+      rp_apply_classic_main_protection "$slug" || true
       set +e
       protection_json="$(rp_fetch_classic_main_protection_json "$slug")"
       fetch_exit=$?
@@ -9563,7 +9661,7 @@ rp_check_classic_main_protection() {
     fi
   elif rp_apply_selected classic-protection; then
     if ! rp_validate_classic_main_protection_json "$slug" "$protection_json"; then
-      rp_apply_classic_main_protection "$slug"
+      rp_apply_classic_main_protection "$slug" || true
       set +e
       protection_json="$(rp_fetch_classic_main_protection_json "$slug")"
       fetch_exit=$?
@@ -9585,6 +9683,7 @@ rp_check_classic_main_protection() {
   fi
 
   if [[ "$repo_fail" -eq 0 ]]; then
+    rp_apply_group_note_checked "$slug" classic-protection
     rp_log_check_ok "$slug" 'classic main branch protection' \
       "$(rp_github_url "$slug" '/settings/branches')"
   else
@@ -9739,7 +9838,9 @@ rp_check_github_merge_queue() {
           "$ci_fixed" \
           'add-ci-merge-group' \
           'fix(ci): trigger CI on merge_group for GitHub MQ'
-        rp_compact_record_fix "$slug" "${slug}: candidate PR: add merge_group trigger to ci.yml"
+        if rp_apply_group_wanted candidate-files; then
+          rp_compact_record_fix "$slug" "${slug}: candidate PR: add merge_group trigger to ci.yml"
+        fi
       fi
       repo_fail=1
     fi
@@ -9896,6 +9997,7 @@ rp_check_license_metadata() {
     codeowners_path="${codeowners_blob%%$'\n'*}"
     codeowners_text="${codeowners_blob#*$'\n'}"
     if rp_codeowners_has_global_owner_rule "$codeowners_text"; then
+      rp_apply_group_note_checked "$slug" codeowners
       rp_log_check_ok "$slug" "CODEOWNERS (${codeowners_path})" \
         "$(rp_github_url "$slug" "/blob/main/${codeowners_path}")"
     else
@@ -9903,7 +10005,7 @@ rp_check_license_metadata() {
       rp_log_check_fail "$slug" 'CODEOWNERS must include a repository-wide "* @owner" rule' \
         "$(rp_github_url "$slug" "/blob/main/${codeowners_path}")"
       if rp_apply_selected codeowners; then
-        rp_apply_codeowners_pr "$slug"
+        rp_apply_codeowners_pr "$slug" || true
       elif [[ "$rp_suggest" -eq 1 ]]; then
         rp_log_suggest "${slug}: add '* @OWNER' to CODEOWNERS so CODEOWNER review covers all files"
       fi
@@ -9913,7 +10015,7 @@ rp_check_license_metadata() {
     rp_log_check_fail "$slug" 'CODEOWNERS (add .github/CODEOWNERS)' \
       "$(rp_github_url "$slug" '/new/main?filename=.github/CODEOWNERS')"
     if rp_apply_selected codeowners; then
-      rp_apply_codeowners_pr "$slug"
+      rp_apply_codeowners_pr "$slug" || true
     elif [[ "$rp_suggest" -eq 1 ]]; then
       rp_log_suggest "${slug}: run scripts/github-repo-lint --repo ${slug} --apply-fix to open a CODEOWNERS PR"
     fi
@@ -9952,7 +10054,7 @@ rp_check_standard_labels() {
     rp_log_fail "${slug}: missing standard label '${name}'"
     if rp_apply_selected labels; then
       rp_apply_create_label "$slug" "$name" \
-        "${rp_STANDARD_LABEL_COLORS[$name]}" "${rp_STANDARD_LABEL_DESCRIPTIONS[$name]}"
+        "${rp_STANDARD_LABEL_COLORS[$name]}" "${rp_STANDARD_LABEL_DESCRIPTIONS[$name]}" || true
     elif [[ "$rp_suggest" -eq 1 ]]; then
       rp_log_suggest \
         "${slug}: run scripts/github-repo-lint --repo ${slug} --apply-fix to create the '${name}' label"
@@ -9960,6 +10062,7 @@ rp_check_standard_labels() {
   done
 
   if [[ "$repo_fail" -eq 0 ]]; then
+    rp_apply_group_note_checked "$slug" labels
     rp_log_check_ok "$slug" 'standard labels (dep-updater, security)' \
       "$(rp_github_url "$slug" '/labels')"
   else
@@ -10157,7 +10260,8 @@ rp_apply_repo_put_toggle() {
   rp_log_warn "${slug}: enabling ${label}"
   rp_runner_gh_api_stream "repo-practices gh put ${path}" -X PUT "repos/${slug}/${path}" \
     >/dev/null || exit_code=$?
-  (( exit_code == 0 ))
+  rp_apply_group_note_result "$slug" security "$exit_code"
+  return "$exit_code"
 }
 
 rp_apply_enable_secret_scanning() {
@@ -10169,7 +10273,8 @@ rp_apply_enable_secret_scanning() {
   rp_log_warn "${slug}: enabling secret scanning + push protection"
   rp_runner_gh_api_input "repo-practices gh patch secret scanning" "$payload" \
     -X PATCH "repos/${slug}" >/dev/null || exit_code=$?
-  (( exit_code == 0 ))
+  rp_apply_group_note_result "$slug" security "$exit_code"
+  return "$exit_code"
 }
 
 rp_check_github_security_settings() {
@@ -10207,7 +10312,7 @@ rp_check_github_security_settings() {
         rp_log_suggest "${slug}: enable secret scanning (Settings → Code security)"
       fi
       if rp_apply_selected security; then
-        rp_apply_enable_secret_scanning "$slug"
+        rp_apply_enable_secret_scanning "$slug" || true
       fi
     elif [[ "$rp_suggest" -eq 1 ]]; then
       rp_log_suggest \
@@ -10221,7 +10326,7 @@ rp_check_github_security_settings() {
       rp_log_suggest "${slug}: enable secret scanning push protection"
     fi
     if rp_apply_selected security; then
-      rp_apply_enable_secret_scanning "$slug"
+      rp_apply_enable_secret_scanning "$slug" || true
     fi
   fi
 
@@ -10237,7 +10342,7 @@ rp_check_github_security_settings() {
       rp_log_suggest "${slug}: enable Dependabot alerts (Settings → Code security)"
     fi
     if rp_apply_selected security; then
-      rp_apply_repo_put_toggle "$slug" 'vulnerability-alerts' 'Dependabot alerts'
+      rp_apply_repo_put_toggle "$slug" 'vulnerability-alerts' 'Dependabot alerts' || true
     fi
   fi
 
@@ -10253,7 +10358,7 @@ rp_check_github_security_settings() {
       rp_log_suggest "${slug}: enable Dependabot security updates"
     fi
     if rp_apply_selected security; then
-      rp_apply_repo_put_toggle "$slug" 'automated-security-fixes' 'Dependabot security updates'
+      rp_apply_repo_put_toggle "$slug" 'automated-security-fixes' 'Dependabot security updates' || true
     fi
   fi
 
@@ -10271,7 +10376,7 @@ rp_check_github_security_settings() {
       fi
       if rp_apply_selected security; then
         rp_apply_repo_put_toggle "$slug" 'private-vulnerability-reporting' \
-          'private vulnerability reporting'
+          'private vulnerability reporting' || true
       fi
     elif [[ "$rp_suggest" -eq 1 ]]; then
       # Verified live (repository-helpers#591 review): the endpoint 404s for
@@ -10284,6 +10389,7 @@ rp_check_github_security_settings() {
   fi
 
   if [[ "$repo_fail" -eq 0 ]]; then
+    rp_apply_group_note_checked "$slug" security
     rp_log_check_ok "$slug" 'GitHub-native security settings' \
       "$(rp_github_url "$slug" '/settings/security_analysis')"
   else
@@ -10330,6 +10436,7 @@ rp_apply_actions_sha_pinning_required() {
   perms_json="$(rp_fetch_actions_permissions "$slug")" || fetch_ec=$?
   if (( fetch_ec != 0 )); then
     rp_log_gh_api_fail "$slug" 'could not read Actions permissions before sha_pinning_required apply'
+    rp_apply_group_note_failed "$slug" actions
     return 1
   fi
   payload="$(rp_runner_jq_file 'repo-practices actions sha_pinning_required payload' \
@@ -10342,7 +10449,8 @@ rp_apply_actions_sha_pinning_required() {
   rp_log_warn "${slug}: setting Actions sha_pinning_required=true"
   rp_runner_gh_api_input "repo-practices gh put actions permissions sha_pinning" "$payload" \
     -X PUT "repos/${slug}/actions/permissions" >/dev/null || exit_code=$?
-  (( exit_code == 0 ))
+  rp_apply_group_note_result "$slug" actions "$exit_code"
+  return "$exit_code"
 }
 
 rp_apply_actions_workflow_permissions() {
@@ -10355,7 +10463,8 @@ rp_apply_actions_workflow_permissions() {
     "${slug}: setting Actions default_workflow_permissions=read, can_approve_pull_request_reviews=false"
   rp_runner_gh_api_input "repo-practices gh put actions permissions workflow" "$payload" \
     -X PUT "repos/${slug}/actions/permissions/workflow" >/dev/null || exit_code=$?
-  (( exit_code == 0 ))
+  rp_apply_group_note_result "$slug" actions "$exit_code"
+  return "$exit_code"
 }
 
 rp_check_actions_hardening() {
@@ -10417,7 +10526,7 @@ rp_check_actions_hardening() {
   fi
   if rp_apply_selected actions \
     && { [[ "$can_approve" == 'true' ]] || [[ "$default_perms" != 'read' ]]; }; then
-    rp_apply_actions_workflow_permissions "$slug"
+    rp_apply_actions_workflow_permissions "$slug" || true
   fi
 
   if [[ "$allowed_actions" == 'all' && "$rp_suggest" -eq 1 ]]; then
@@ -10453,7 +10562,7 @@ rp_check_actions_hardening() {
           rp_log_suggest "${slug}: consider requiring SHA pinning for Actions (sha_pinning_required)"
         fi
         if rp_apply_selected actions; then
-          rp_apply_actions_sha_pinning_required "$slug"
+          rp_apply_actions_sha_pinning_required "$slug" || true
         fi
       fi
     else
@@ -10466,6 +10575,7 @@ rp_check_actions_hardening() {
   fi
 
   if [[ "$repo_fail" -eq 0 ]]; then
+    rp_apply_group_note_checked "$slug" actions
     rp_log_check_ok "$slug" 'Actions hardening' "$(rp_github_url "$slug" '/settings/actions')"
   else
     rp_log_check_fail "$slug" 'Actions hardening (fix with --apply-fix)' \
@@ -11112,9 +11222,11 @@ rp_apply_agent_reviewers_schema() {
   # 0: not tried, 1: defined, 2: tried and failed. A failed try is not repeated (no retry
   # storm across repos) but still reports failure, so every repo gets the settings suggestion.
   if (( rp_agent_reviewers_schema_applied == 1 )); then
+    rp_apply_group_note_applied "$rp_current_slug" agent-review-properties
     return 0
   fi
   if (( rp_agent_reviewers_schema_applied == 2 )); then
+    rp_apply_group_note_failed "$rp_current_slug" agent-review-properties
     return 1
   fi
   rp_apply_group_begin "$rp_current_slug" agent-review-properties
@@ -11145,9 +11257,11 @@ rp_apply_agent_reviewers_schema() {
   if (( put_exit_code != 0 )); then
     rp_log_warn "${org}: could not define the agent review custom properties (the gh token needs the admin:org scope); define them in the org settings instead"
     rp_agent_reviewers_schema_applied=2
+    rp_apply_group_note_failed "$rp_current_slug" agent-review-properties
     return 1
   fi
   rp_agent_reviewers_schema_applied=1
+  rp_apply_group_note_applied "$rp_current_slug" agent-review-properties
   return 0
 }
 
@@ -11268,12 +11382,14 @@ rp_check_agent_reviewers_property() {
     if (( value_invalid != 0 )); then
       return 1
     fi
+    rp_apply_group_note_checked "$slug" agent-review-properties
     rp_log_check_ok "$slug" 'agent review properties (not defined; defaults apply)' "$url"
     return 0
   fi
   if (( value_invalid != 0 )); then
     return 1
   fi
+  rp_apply_group_note_checked "$slug" agent-review-properties
   rp_log_check_ok "$slug" 'agent reviewers property' "$url"
   return 0
 }
@@ -11397,7 +11513,9 @@ rp_check_ci_push_trigger() {
       rp_queue_candidate_file_fix "$slug" "$path" "$ci_fixed" 'remove-ci-push-trigger' \
         'fix(ci): run CI on pull_request and merge_group only, not on push'
     fi
-    rp_compact_record_fix "$slug" "${slug}: candidate PR: remove the ci.yml push trigger"
+    if rp_apply_group_wanted candidate-files; then
+      rp_compact_record_fix "$slug" "${slug}: candidate PR: remove the ci.yml push trigger"
+    fi
   fi
   return 0
 }
@@ -11449,7 +11567,9 @@ rp_check_ci_coderabbit_edit_skip() {
       rp_queue_candidate_file_fix "$slug" "$path" "$ci_fixed" 'remove-ci-coderabbit-edit-skip' \
         'fix(ci): do not skip CI on CodeRabbit description edits'
     fi
-    rp_compact_record_fix "$slug" "${slug}: candidate PR: remove the CodeRabbit-edit CI skip"
+    if rp_apply_group_wanted candidate-files; then
+      rp_compact_record_fix "$slug" "${slug}: candidate PR: remove the CodeRabbit-edit CI skip"
+    fi
   fi
   return 0
 }
@@ -11598,6 +11718,7 @@ rp_check_one_repo() {
     rp_check_ci_coderabbit_edit_skip "$slug"
     rp_check_ci_push_trigger "$slug"
     rp_check_merged_pr_closer_retired "$slug"
+    rp_apply_group_note_checked "$slug" candidate-files
   fi
   rp_apply_candidate_fix_stack "$slug"
   if [[ "$rp_apply_fix" -eq 1 ]]; then
