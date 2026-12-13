@@ -118,6 +118,9 @@ rp_log_gh_api_fail() {
     detail='gh api request failed'
   fi
   rp_log_fail "${slug}: ${context} (GitHub API: ${detail})"
+  if (( rp_apply_candidate_audit_open == 1 )); then
+    rp_apply_candidate_reads_failed=1
+  fi
 }
 
 # rp_last_api_error_is_plan_limit
@@ -306,10 +309,15 @@ rp_apply_skip_count=0
 declare -A rp_apply_only_set=()
 declare -A rp_apply_skip_set=()
 # slug|group → 1. checked: the audit read a result. touched: a write landed (or would).
-# failed: a write was attempted and did not land. A group in none of these was not judged.
+# failed: a write was attempted and did not land. It wins over touched. A group in none of
+# these was not judged.
 declare -A rp_apply_group_checked=()
 declare -A rp_apply_group_failed=()
 declare -A rp_apply_group_touched=()
+# 1 while the file audit (the part that queues candidate files) is running. An API failure
+# in that window means the candidate-files group was not fully judged.
+rp_apply_candidate_audit_open=0
+rp_apply_candidate_reads_failed=0
 # Closed set of --apply-fix groups, ASCII-sorted (repository-helpers#980).
 rp_apply_groups=(
   actions
@@ -429,9 +437,10 @@ A group that is not selected is not changed. After each repo, one NOTE: APPLY_GR
 per group reports status=applied, status=failed, status=already-compliant,
 status=skipped-by-selection or status=not-checked, with mode=apply, dry-run or print.
 Under --dry-run and --print, status=applied means the change would be made.
-status=failed means the write was attempted and did not happen (under --dry-run or
---print, it would not happen). status=not-checked means this run did not read a result
-it could judge. status=already-compliant means it did, and the group already matched.
+status=failed means a selected write did not happen, including when another write
+in that group did (under --dry-run or --print, it would not happen).
+status=not-checked means this run did not read a result it could judge.
+status=already-compliant means it did, and the group already matched.
 --print: with --apply-fix, write nothing. Exact gh api commands and rendered candidate
 files (placeholders already substituted) go to stdout; the audit stays on stderr.
 A leading --print without --apply-fix is the enforcer sample report.
@@ -5748,7 +5757,7 @@ rp_apply_file_pr_via_api() {
     # Every queued file shares this branch, so files queued after the PR opened are not added to it:
     # say so (and which) instead of reporting success silently.
     rp_log_warn "${slug}: candidate fixes PR already exists: ${pr_url}; not adding ${rp_file_pr_paths[*]} (merge or close it, then re-run --apply-fix)"
-    return 0
+    return 2
   fi
 
   ref_exit_code=0
@@ -5924,6 +5933,9 @@ rp_apply_candidate_fixes_via_api() {
   body="$(rp_candidate_batch_body "$rp_candidate_batch_branch" "${paths[@]}")"
   rp_apply_file_pr_via_api "$slug" "$rp_candidate_batch_branch" "$message" "$title" "$body" \
     || apply_exit_code=$?
+  if (( apply_exit_code == 2 )); then
+    return 2
+  fi
   if (( apply_exit_code == 0 && skipped_ineligible == 0 )); then
     return 0
   fi
@@ -6342,7 +6354,8 @@ rp_candidate_pr_rollout_notice() {
 rp_apply_candidate_fix_stack() {
   local slug="$1"
   local repo_dir default_branch worktree_path key key_slug path message single_message
-  local branch created_any status have_clone apply_count verb detail
+  local branch created_any status have_clone apply_count verb detail blocked
+  local apply_exit_code
   local show_ref_exit_code diff_exit_code quoted_wt
   local pr_number pr_list_exit_code pr_edit_exit_code pr_body
   local pr_body_file mktemp_exit_code open_pr_url open_pr_exit_code
@@ -6371,12 +6384,14 @@ rp_apply_candidate_fix_stack() {
     # and stays quiet unless --dry-run is also set.
     have_clone=0
     apply_count=0
+    blocked=0
     if rp_resolve_local_repo_dir "$slug" >/dev/null 2>&1; then
       have_clone=1
     fi
     for path in "${paths[@]}"; do
       verb="$(rp_candidate_fix_verb "$slug" "$path")"
       if (( have_clone == 0 )) && ! rp_candidate_fix_path_is_api_eligible "$path"; then
+        blocked=1
         if (( rp_dry_run )); then
           detail="[dry-run] ${slug}: cannot ${verb} ${path}"
           detail+=" without a local clone (run --apply-fix from the clone)"
@@ -6401,22 +6416,28 @@ rp_apply_candidate_fix_stack() {
         rp_log_warn "$detail"
       fi
     fi
-    if (( apply_count > 0 )); then
-      rp_apply_group_note_applied "$slug" candidate-files
-    else
+    if (( blocked == 1 || apply_count == 0 )); then
       rp_apply_group_note_failed "$slug" candidate-files
+    else
+      rp_apply_group_note_applied "$slug" candidate-files
     fi
     return 0
   fi
 
   created_any=0
   if ! repo_dir="$(rp_resolve_local_repo_dir "$slug")"; then
-    if rp_apply_candidate_fixes_via_api "$slug"; then
+    apply_exit_code=0
+    rp_apply_candidate_fixes_via_api "$slug" || apply_exit_code=$?
+    if (( apply_exit_code == 0 )); then
       rp_apply_group_note_applied "$slug" candidate-files
       return 0
     fi
     rp_apply_group_note_failed "$slug" candidate-files
-    rp_log_warn "${slug}: not every candidate fix could be applied without a local clone; run --apply-fix from the clone"
+    if (( apply_exit_code != 2 )); then
+      detail="${slug}: not every candidate fix could be applied without a local clone;"
+      detail+=" run --apply-fix from the clone"
+      rp_log_warn "$detail"
+    fi
     return 0
   fi
 
@@ -8659,6 +8680,15 @@ rp_apply_group_note_result() {
   fi
 }
 
+# rp_apply_note_candidate_files_audited <slug>
+# An empty candidate queue is already-compliant only when every file-audit read succeeded.
+# A failed read leaves the group not-checked (repository-helpers#980).
+rp_apply_note_candidate_files_audited() {
+  if (( rp_apply_candidate_reads_failed == 0 )); then
+    rp_apply_group_note_checked "$1" candidate-files
+  fi
+}
+
 # rp_apply_print_ensure_fd — duplicate stdout before a helper redirects gh to /dev/null.
 rp_apply_print_ensure_fd() {
   if [[ -z "$rp_apply_print_fd" ]]; then
@@ -8817,7 +8847,9 @@ rp_apply_reject_group_overlap() {
 }
 
 # rp_apply_report_groups <slug>
-# One line per group. A write that landed wins over a failed attempt and over a clean read.
+# One line per group. A failed write wins over one that landed, so a partial repair is not
+# reported as applied. A clean read is already-compliant only when nothing was written and
+# nothing failed.
 rp_apply_report_groups() {
   local slug="$1"
   local group status mode key
@@ -8833,7 +8865,7 @@ rp_apply_report_groups() {
     key="${slug}|${group}"
     if ! rp_apply_group_wanted "$group"; then
       status=skipped-by-selection
-    elif [[ -n "${rp_apply_group_failed[$key]:-}" && -z "${rp_apply_group_touched[$key]:-}" ]]; then
+    elif [[ -n "${rp_apply_group_failed[$key]:-}" ]]; then
       status=failed
     elif [[ -n "${rp_apply_group_touched[$key]:-}" ]]; then
       status=applied
@@ -11609,6 +11641,8 @@ rp_check_one_repo() {
     total_fail=$(( total_fail + 1 ))
   fi
   if [[ "$rp_merge_only" -eq 0 ]]; then
+    rp_apply_candidate_audit_open=1
+    rp_apply_candidate_reads_failed=0
     if ! rp_check_workflow_file_extensions "$slug"; then
       total_fail=$(( total_fail + 1 ))
     fi
@@ -11718,7 +11752,8 @@ rp_check_one_repo() {
     rp_check_ci_coderabbit_edit_skip "$slug"
     rp_check_ci_push_trigger "$slug"
     rp_check_merged_pr_closer_retired "$slug"
-    rp_apply_group_note_checked "$slug" candidate-files
+    rp_apply_candidate_audit_open=0
+    rp_apply_note_candidate_files_audited "$slug"
   fi
   rp_apply_candidate_fix_stack "$slug"
   if [[ "$rp_apply_fix" -eq 1 ]]; then
