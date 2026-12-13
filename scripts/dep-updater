@@ -111,6 +111,8 @@ batch_all_jobs=""
 # Past this the shared GitHub pacing gate, not the workers, is the bottleneck.
 readonly batch_all_jobs_auto_cap=4
 include_private=0
+# 1 (--include-tests or DEP_UPDATER_INCLUDE_TESTS=1): test fixture paths are scanned and may change (#919).
+include_tests="${DEP_UPDATER_INCLUDE_TESTS:-0}"
 scan_roots_csv=""
 dir_explicit=0
 # Exceeds protect-main's 15m check_response_timeout_minutes (+ queue-eviction lag) so a timed-out
@@ -142,6 +144,8 @@ discovered_places=""
 discovery_crosscheck=""
 discovery_dependabot_state="ok"
 discovery_ref=""
+# Set by dep_updater_load_exclude_rules: `x:<glob>` / `i:<glob>` lines and `T:include` (#919).
+dep_exclude_rules=""
 
 # Set after create_worktree / init_state_file
 worktree_path=""
@@ -356,6 +360,23 @@ merge_queue_removed_error() {
   log "ERROR: MERGE_QUEUE_REMOVED $*"
 }
 
+# dep_updater_guard_excluded_paths
+# Refuses to commit a staged file that discovery excludes: a path under a test fixture directory
+# (unless --include-tests or an include-paths rule) or one an exclude-paths rule names (#919).
+dep_updater_guard_excluded_paths() {
+  local staged
+  local -a blocked=()
+  while IFS= read -r -d '' staged; do
+    if dep_discovery_path_excluded "${dep_exclude_rules:-}" "$staged"; then
+      blocked+=("$staged")
+    fi
+  done < <(git -C "$worktree_path" diff --cached --name-only -z)
+  (( ${#blocked[@]} == 0 )) && return 0
+  local joined
+  joined="$(IFS=,; printf '%s' "${blocked[*]}")"
+  die "EXCLUDED_PATH_CHANGED paths=${joined} (a dependency file under a test path or excluded by .github/dep-updater.yml; pass --include-tests to allow a test path)"
+}
+
 # Commit in the worktree, inheriting the signing config (gpg/ssh) from the
 # source repo's effective config.  Without this, commits made in the worktree
 # may be unsigned even when the user has commit.gpgsign=true in their repo or
@@ -365,6 +386,7 @@ _worktree_commit() {
   local -r msg="$1"
   local -a sign_flags=()
   local gpg_sign gpg_format sign_key
+  dep_updater_guard_excluded_paths
   gpg_sign="$(dep_runner_git_c_stdout "git repo" "$dir" --probe -- config --bool commit.gpgsign 2>/dev/null || echo 'false')"
   if [[ "$gpg_sign" == 'true' ]]; then
     sign_flags+=('-c' 'commit.gpgsign=true')
@@ -936,6 +958,11 @@ Options:
   --include-private Include private GitHub repositories in --batch --all discovery
                     (default: skip private repos; explicit --dir is always processed).
                     Override via DEP_UPDATER_INCLUDE_PRIVATE=1.
+  --include-tests   Scan and bump manifests under tests, test, corpus and examples
+                    directories, which are skipped by default and refused at commit time
+                    (fixtures, testdata and build-output directories stay skipped). Override via DEP_UPDATER_INCLUDE_TESTS=1.
+                    Per-repo rules live in .github/dep-updater.yml (exclude-paths with a
+                    reason, include-paths) and in dependabot.yml exclude-paths (#919).
   --jobs <n>        With --all: process up to n repositories concurrently
                     (default: host cores capped at 4; override via DEP_UPDATER_JOBS;
                     --jobs 1 is serial). Output is buffered per repo and replayed in
@@ -1014,6 +1041,9 @@ parse_args() {
         ;;
       --include-private)
         include_private=1
+        ;;
+      --include-tests)
+        include_tests=1
         ;;
       --jobs)
         shift
@@ -1174,6 +1204,11 @@ parse_args() {
   if [[ "${DEP_UPDATER_INCLUDE_PRIVATE:-0}" == '1' ]]; then
     include_private=1
   fi
+  # A value like `true` would silently keep the default test-path skip on, so it is an error (#919).
+  case "${include_tests:-0}" in
+    0|1) ;;
+    *) die "DEP_UPDATER_INCLUDE_TESTS must be 0 or 1 (got: '${include_tests}')" ;;
+  esac
 
   # shellcheck disable=SC2034  # cleanup_mode, rebase_mode, merge_timeout_min used in main() dispatch
   readonly dry_run cleanup_mode rebase_mode dir ecosystem semver_only no_wait_ci no_wait_merge security_only batch batch_all include_private merge_timeout_min merge_via wt_tmpdir quiet report_json scan_roots_csv log_tz
@@ -3304,6 +3339,10 @@ npm_nested_manifest_dirs() {
           skip=1 ;;
       esac
     done
+    # Test paths (tests, test, corpus, examples) and exclude-paths rules apply here too (#919).
+    if dep_discovery_path_excluded "${dep_exclude_rules:-}" "${parent}/package.json"; then
+      skip=1
+    fi
     if (( skip == 0 )); then
       found+=("$parent")
     fi
@@ -3375,6 +3414,120 @@ npm_select_nested_project() {
     printf 'NOTE: NPM_MANIFESTS_SKIPPED reason=multiple_projects count=%s paths=%s\n' \
       "${#nested_dirs[@]}" "$nested_list" >&2
   fi
+}
+
+# dep_updater_load_exclude_rules <git-dir> <ref> <dependabot-entries-text>
+# Builds dep_exclude_rules (#919): `x:<glob>` from .github/dep-updater.yml exclude-paths and from
+# dependabot.yml exclude-paths (relative to the entry's directory), `i:<glob>` from include-paths, and
+# `T:include` under --include-tests. An exclude item with no reason is still applied and reported.
+dep_updater_load_exclude_rules() {
+  local -r git_dir="$1"
+  local -r ref="$2"
+  local -r dependabot_text="$3"
+  local config_text="" rule_kind rule_glob rule_reason ex_dir ex_glob
+
+  dep_exclude_rules=""
+  if [[ "$include_tests" == '1' ]]; then dep_exclude_rules+=$'T:include\n'; fi
+  if [[ "$ref" == 'origin/main' ]]; then
+    if runner_exec "git probe dep-updater.yml" --probe \
+        -- git -C "$git_dir" cat-file -e "origin/main:.github/dep-updater.yml" >/dev/null 2>&1; then
+      config_text="$(dep_runner_git_c_stdout "git show dep-updater.yml" "$git_dir" -- \
+        show "origin/main:.github/dep-updater.yml")" || {
+        printf 'NOTE: DEP_UPDATER_CONFIG_UNREADABLE repo=%s\n' "$git_dir" >&2
+        config_text=""
+      }
+    fi
+  elif [[ -f "${git_dir}/.github/dep-updater.yml" ]]; then
+    config_text="$(<"${git_dir}/.github/dep-updater.yml")" || config_text=""
+  fi
+  while IFS=$'\t' read -r rule_kind rule_glob rule_reason; do
+    [[ -n "$rule_kind" && -n "$rule_glob" ]] || continue
+    rule_glob="${rule_glob#/}"
+    dep_exclude_rules+="${rule_kind}:${rule_glob}"$'\n'
+    if [[ "$rule_kind" == 'x' ]]; then
+      if [[ -n "$rule_reason" ]]; then
+        printf 'NOTE: DEP_UPDATER_EXCLUDE_RULE glob=%s reason=%s\n' "$rule_glob" "$rule_reason" >&2
+      else
+        printf 'NOTE: DEP_UPDATER_EXCLUDE_REASON_MISSING glob=%s (still applied; add a reason)\n' "$rule_glob" >&2
+      fi
+    fi
+  done < <(dep_discovery_config_rules <<<"$config_text")
+  while IFS=$'\t' read -r ex_dir ex_glob; do
+    [[ -n "$ex_glob" ]] || continue
+    ex_dir="$(dep_discovery_norm_dir "$ex_dir")"
+    ex_glob="${ex_glob#/}"
+    if [[ "$ex_dir" == '.' ]]; then
+      dep_exclude_rules+="x:${ex_glob}"$'\n'
+    else
+      dep_exclude_rules+="x:${ex_dir}/${ex_glob}"$'\n'
+    fi
+  done < <(dep_discovery_dependabot_entries excludes <<<"$dependabot_text")
+}
+
+# dep_updater_drop_excluded_ecosystems
+# An ecosystem whose project manifest or lockfile an exclude rule names is not updated: its edit would
+# be refused at commit time and abort the other ecosystems' run, so it is dropped here, with one NOTE
+# (#919). Only the project's own root files are checked: a rule that matches a file the ecosystem
+# edits elsewhere (a Cargo workspace member) is not caught here and fails loudly at commit time with
+# EXCLUDED_PATH_CHANGED, so name whole projects in exclude-paths.
+dep_updater_drop_excluded_ecosystems() {
+  local prefix="" candidate hit
+  if [[ -n "${npm_project_prefix:-}" ]]; then prefix="${npm_project_prefix}/"; fi
+  hit=""
+  if [[ "$has_npm" == '1' ]]; then
+    for candidate in package.json package-lock.json pnpm-lock.yaml yarn.lock; do
+      if dep_discovery_path_excluded "${dep_exclude_rules:-}" "${prefix}${candidate}"; then hit="${prefix}${candidate}"; fi
+    done
+    if [[ -n "$hit" ]]; then
+      has_npm=0
+      printf 'NOTE: DEP_UPDATER_ECOSYSTEM_EXCLUDED ecosystem=npm path=%s\n' "$hit" >&2
+    fi
+  fi
+  hit=""
+  if [[ -n "$py_tool" ]]; then
+    for candidate in pyproject.toml requirements.txt Pipfile Pipfile.lock uv.lock poetry.lock; do
+      if dep_discovery_path_excluded "${dep_exclude_rules:-}" "$candidate"; then hit="$candidate"; fi
+    done
+    if [[ -n "$hit" ]]; then
+      py_tool=""
+      printf 'NOTE: DEP_UPDATER_ECOSYSTEM_EXCLUDED ecosystem=python path=%s\n' "$hit" >&2
+    fi
+  fi
+  hit=""
+  if [[ "$has_rust" == '1' ]]; then
+    for candidate in Cargo.toml Cargo.lock; do
+      if dep_discovery_path_excluded "${dep_exclude_rules:-}" "$candidate"; then hit="$candidate"; fi
+    done
+    if [[ -n "$hit" ]]; then
+      has_rust=0
+      printf 'NOTE: DEP_UPDATER_ECOSYSTEM_EXCLUDED ecosystem=rust path=%s\n' "$hit" >&2
+    fi
+  fi
+}
+
+# dep_updater_load_exclude_rules_for_repo <git-dir> <ref>
+# Reads dependabot.yml from the same ref as the file list, then builds dep_exclude_rules from it and
+# .github/dep-updater.yml. It runs at the top of detect_ecosystem, before any scanner, so the npm
+# nested-project selection, the composite-action probe and the guard all see the same rules.
+dep_updater_load_exclude_rules_for_repo() {
+  local -r git_dir="$1"
+  local -r ref="$2"
+  local dependabot_name dependabot_text=""
+
+  for dependabot_name in dependabot.yml dependabot.yaml; do
+    if [[ "$ref" == 'origin/main' ]]; then
+      if runner_exec "git probe ${dependabot_name}" --probe \
+          -- git -C "$git_dir" cat-file -e "origin/main:.github/${dependabot_name}" >/dev/null 2>&1; then
+        dependabot_text="$(dep_runner_git_c_stdout "git show dependabot.yml" "$git_dir" -- \
+          show "origin/main:.github/${dependabot_name}")" || dependabot_text=""
+        break
+      fi
+    elif [[ -f "${git_dir}/.github/${dependabot_name}" ]]; then
+      dependabot_text="$(<"${git_dir}/.github/${dependabot_name}")" || dependabot_text=""
+      break
+    fi
+  done
+  dep_updater_load_exclude_rules "$git_dir" "$ref" "$dependabot_text"
 }
 
 # dep_updater_discover_places <git-dir> <ref>
@@ -3474,7 +3627,7 @@ dep_updater_discover_places() {
   fi
   if [[ "$has_rust" == '1' ]]; then enabled="${enabled} cargo"; fi
 
-  discovered_places="$(dep_discovery_classify "${npm_project_prefix:-}" "$enabled" "$workspace_spec" <<<"$files_text")"
+  discovered_places="$(dep_discovery_classify "${npm_project_prefix:-}" "$enabled" "$workspace_spec" "${dep_exclude_rules:-}" <<<"$files_text")"
   while IFS=$'\t' read -r dd_kind dd_path dd_status dd_reason; do
     [[ -n "$dd_kind" ]] || continue
     if [[ "$dd_status" != 'scanned' ]]; then
@@ -3525,6 +3678,8 @@ detect_ecosystem() {
   if git -C "$dir" rev-parse origin/main >/dev/null 2>&1; then
     detect_ref="origin/main"
   fi
+  # Before any scanner, so every one of them (and the commit guard) sees the same rules (#919).
+  dep_updater_load_exclude_rules_for_repo "$dir" "$detect_ref"
 
   _repo_file_exists() {
     local rel="$1"
@@ -3604,10 +3759,17 @@ detect_ecosystem() {
 
   if [[ "$ecosystem" == 'gha' || "$ecosystem" == 'auto' ]]; then
     if [[ "$detect_ref" == "origin/main" ]]; then
-      if git -C "$dir" grep -q 'uses:' origin/main -- .github/workflows/ \
-          ':(glob)**/action.yml' ':(glob)**/action.yaml' 2>/dev/null; then
-        has_gha=1
-      fi
+      # Name the files, not just whether one matches, so a `uses:` that lives only in an excluded or
+      # test-path composite action does not enable the ecosystem (#919).
+      local gha_origin_file
+      while IFS= read -r gha_origin_file; do
+        gha_origin_file="${gha_origin_file#origin/main:}"
+        if ! dep_discovery_path_excluded "${dep_exclude_rules:-}" "$gha_origin_file"; then
+          has_gha=1
+          break
+        fi
+      done < <(git -C "$dir" grep -l 'uses:' origin/main -- .github/workflows/ \
+          ':(glob)**/action.yml' ':(glob)**/action.yaml' 2>/dev/null || true)
     elif grep -rql --include='*.yml' --include='*.yaml' 'uses:' \
         "${dir}/.github/workflows/" 2>/dev/null; then
       has_gha=1
@@ -3623,6 +3785,8 @@ detect_ecosystem() {
   fi
 
   unset -f _repo_file_exists _lockfile_present
+
+  dep_updater_drop_excluded_ecosystems
 
   # Before the "nothing to update" exit, so a repository with only a Dockerfile still reports it.
   dep_updater_discover_places "$dir" "$detect_ref"
@@ -7941,6 +8105,16 @@ _gha_uses_awk_program() {
 AWK_PROGRAM
 }
 
+# _gha_drop_excluded_workflows
+# Filter (stdin to stdout) that drops a workflow file an exclude-paths rule names (#919).
+_gha_drop_excluded_workflows() {
+  local workflow_found
+  while IFS= read -r workflow_found; do
+    if dep_discovery_path_excluded "${dep_exclude_rules:-}" ".github/workflows/${workflow_found##*/}"; then continue; fi
+    printf '%s\n' "$workflow_found"
+  done
+}
+
 # _gha_composite_prune_args
 # The `find` primaries (one per line) that name the directories a composite scan never enters; the
 # dry-run plan prints the same ones.
@@ -7958,12 +8132,18 @@ _gha_composite_prune_args() {
 _gha_composite_action_files() {
   local -r root="$1"
   local -a prune_args
+  local composite_found rel
   mapfile -t prune_args < <(_gha_composite_prune_args)
 
   # -mindepth 1: the root's own name (a repository called `build` or `tmp`) must not be tested.
   # -H: a repository root given as a symlink (--dir) is followed; children are not.
-  find -H "$root" -mindepth 1 \( "${prune_args[@]}" \) -prune -o \
-    -type f \( -name action.yml -o -name action.yaml \) -print 2>/dev/null | sort
+  # A composite action under a test path, or one an exclude rule names, is left out (#919).
+  while IFS= read -r composite_found; do
+    rel="${composite_found#"${root%/}"/}"
+    if dep_discovery_path_excluded "${dep_exclude_rules:-}" "$rel"; then continue; fi
+    printf '%s\n' "$composite_found"
+  done < <(find -H "$root" -mindepth 1 \( "${prune_args[@]}" \) -prune -o \
+    -type f \( -name action.yml -o -name action.yaml \) -print 2>/dev/null | sort)
 }
 
 # _gha_stage_composite_changes <worktree>
@@ -8108,7 +8288,7 @@ gha_outdated() {
   done < <(_gha_composite_action_files "$scan_root")
   while IFS= read -r line; do
     workflow_files+=("$line")
-  done < <(find "${scan_root}/.github/workflows" -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) 2>/dev/null | sort)
+  done < <(find "${scan_root}/.github/workflows" -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) 2>/dev/null | sort | _gha_drop_excluded_workflows)
 
   while IFS= read -r line; do
     # Only a `uses:` step counts: a comment that mentions `uses:` (the header of a composite action
@@ -8373,7 +8553,7 @@ gha_patch_workflow_pins() {
   if [[ -d "$workflows_dir" ]]; then
     while IFS= read -r composite_file; do
       patch_files+=("$composite_file")
-    done < <(find "$workflows_dir" -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
+    done < <(find "$workflows_dir" -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) | sort | _gha_drop_excluded_workflows)
   fi
   # Composite actions elsewhere in the repository (the optional repository root) pin their steps too.
   if [[ -n "$repo_root" ]]; then
@@ -11318,6 +11498,7 @@ batch_all_process_repo() {
   [[ "$no_wait_ci" == '1' ]] && child_args+=(--no-wait-ci)
   [[ "$no_wait_merge" == '1' ]] && child_args+=(--no-wait-merge)
   [[ "$security_only" == '1' ]] && child_args+=(--security-only)
+  [[ "$include_tests" == '1' ]] && child_args+=(--include-tests)
   [[ -n "$wt_tmpdir" ]] && child_args+=(--tmpdir "$wt_tmpdir")
   child_args+=(--merge-timeout "$merge_timeout_min")
   child_args+=(--merge-via "$merge_via")
