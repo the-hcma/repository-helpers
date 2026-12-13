@@ -313,6 +313,451 @@ else
 fi
 rm -rf "$mock_dir"
 
+printf '\n=== functional: --only, --skip and --print select apply-fix groups (#980) ===\n'
+# These die in argument parsing, before any GitHub call. A leading --print without --apply-fix
+# stays the enforcer sample, which rejects the apply-fix flags before it discovers repositories.
+expect_apply_reject() {
+  local label="$1"
+  local needle="$2"
+  shift 2
+  local output exit_code
+  set +e
+  output="$(timeout 20 "$@" 2>&1)"
+  exit_code=$?
+  set -e
+  if [[ "$exit_code" -ne 0 && "$exit_code" -ne 124 ]] && grep -qF -- "$needle" <<<"$output"; then
+    printf '[PASS] %s\n' "$label"
+    pass=$(( pass + 1 ))
+  else
+    printf '[FAIL] %s (exit=%s)\n%s\n' "$label" "$exit_code" "$output"
+    fail=$(( fail + 1 ))
+  fi
+}
+expect_apply_reject \
+  '--only without --apply-fix is rejected' \
+  '--only and --skip require --apply-fix' \
+  "$checker" --only settings --repo o/r
+expect_apply_reject \
+  '--skip without --apply-fix is rejected' \
+  '--only and --skip require --apply-fix' \
+  "$checker" --skip ruleset --repo o/r
+expect_apply_reject \
+  '--print after other flags without --apply-fix is rejected' \
+  '--print only previews --apply-fix' \
+  "$checker" --repo o/r --print
+expect_apply_reject \
+  'an unknown --only group is rejected with the known list' \
+  "unknown --only group 'not-a-group'" \
+  "$checker" --apply-fix --only not-a-group --repo o/r
+expect_apply_reject \
+  'a group in both --only and --skip is rejected' \
+  "apply group 'settings' is in both --only and --skip" \
+  "$checker" --apply-fix --only settings --skip settings --repo o/r
+expect_apply_reject \
+  'an empty --only group name is rejected' \
+  '--only has an empty group name' \
+  "$checker" --apply-fix --only 'settings,' --repo o/r
+expect_apply_reject \
+  'leading --print without --apply-fix stays the enforcer' \
+  'Unknown argument: --only (see --enforcer --help)' \
+  "$checker" --print --only nope
+expect_apply_reject \
+  'leading --print with --apply-fix reaches the apply parser' \
+  "unknown --only group 'nope'" \
+  "$checker" --print --apply-fix --only nope
+expect_apply_reject \
+  'check-merge-settings forwards --only to the same parser' \
+  "unknown --only group 'nope'" \
+  "$merge_wrapper" --apply-fix --only nope
+
+set +e
+help_out="$(timeout 20 "$checker" --help 2>&1)"
+help_exit=$?
+set -e
+help_groups='actions, agent-review-properties, candidate-files, classic-protection, codeowners,'
+if [[ "$help_exit" -eq 0 ]] \
+  && grep -qF -- '--apply-fix --only GROUP' <<<"$help_out" \
+  && grep -qF -- '--apply-fix --print' <<<"$help_out" \
+  && grep -qF -- "$help_groups" <<<"$help_out" \
+  && grep -qF -- 'labels, ruleset, security, settings.' <<<"$help_out" \
+  && grep -qF -- 'status=skipped-by-selection' <<<"$help_out" \
+  && grep -qF -- 'status=already-compliant' <<<"$help_out"; then
+  printf '[PASS] --help lists every apply group and the per-group report\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] --help should list the apply groups (exit=%s)\n%s\n' "$help_exit" "$help_out"
+  fail=$(( fail + 1 ))
+fi
+
+printf '\n=== unit: apply-fix selection, report and --print (#980) ===\n'
+mock_dir="$(mktemp -d)"
+mock_bin="${mock_dir}/bin"
+gh_log="${mock_dir}/gh.log"
+gh_stdin="${mock_dir}/gh.stdin"
+mkdir -p "$mock_bin"
+: >"$gh_log"
+: >"$gh_stdin"
+cat >"${mock_bin}/gh" <<'MOCK_GH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"${GH_LOG:?}"
+if [[ "$*" == *'--input -'* ]]; then
+  cat >"${GH_STDIN:?}"
+fi
+if [[ "$*" == *'api user'* ]]; then
+  printf '%s\n' 'thehcma'
+fi
+exit 0
+MOCK_GH
+chmod +x "${mock_bin}/gh"
+cat >"${mock_dir}/run-select" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+# shellcheck disable=SC1091
+source ${lib@Q}
+EOF
+cat >>"${mock_dir}/run-select" <<'RUN'
+need() {
+  local file="$1"
+  local needle="$2"
+  local label="$3"
+  if ! grep -qF -- "$needle" "$file"; then
+    printf 'CASE-FAIL %s missing [%s]\n' "$label" "$needle" >&2
+    cat "$file" >&2
+    exit 1
+  fi
+}
+forbid() {
+  local file="$1"
+  local needle="$2"
+  local label="$3"
+  if [[ -f "$file" ]] && grep -qF -- "$needle" "$file"; then
+    printf 'CASE-FAIL %s unexpectedly has [%s]\n' "$label" "$needle" >&2
+    cat "$file" >&2
+    exit 1
+  fi
+}
+ok() { printf 'CASE-OK %s\n' "$1"; }
+apply_reset() {
+  rp_apply_fix=0
+  rp_dry_run=0
+  rp_apply_print=0
+  rp_apply_only_count=0
+  rp_apply_skip_count=0
+  rp_apply_only_set=()
+  rp_apply_skip_set=()
+  rp_apply_group_touched=()
+  rp_apply_active_group=''
+  rp_apply_active_slug=''
+  rp_apply_print_fd=''
+  rp_candidate_fix_keys=()
+  rp_candidate_fix_seen=()
+  rp_candidate_fix_paths=()
+  rp_candidate_fix_contents=()
+  rp_candidate_fix_messages=()
+  : >"${GH_LOG:?}"
+}
+
+run_dir="${RUN_DIR:?}"
+
+apply_reset
+rp_parse_args github-repo-lint --apply-fix \
+  --only 'settings, candidate-files' --skip ruleset --repo o/r
+rp_apply_group_wanted settings || { printf 'CASE-FAIL settings not wanted\n' >&2; exit 1; }
+rp_apply_group_wanted candidate-files \
+  || { printf 'CASE-FAIL candidate-files not wanted\n' >&2; exit 1; }
+if rp_apply_group_wanted ruleset; then
+  printf 'CASE-FAIL ruleset should be excluded\n' >&2
+  exit 1
+fi
+if rp_apply_group_wanted labels; then
+  printf 'CASE-FAIL labels should be outside --only\n' >&2
+  exit 1
+fi
+ok parse-trim
+
+rp_queue_candidate_file_fix 'o/r' 'kept.md' 'kept-body' 'k' 'chore: keep'
+if [[ "${#rp_candidate_fix_keys[@]}" -eq 1 \
+  && -n "${rp_apply_group_touched[o/r|candidate-files]:-}" ]]; then
+  ok queue-records
+else
+  printf 'CASE-FAIL queue did not record a selected candidate file\n' >&2
+  exit 1
+fi
+
+apply_reset
+rp_apply_fix=1
+rp_apply_add_groups only settings
+rp_queue_candidate_file_fix 'o/r' 'skipped.md' 'skipped-body' 's' 'chore: skip'
+if [[ "${#rp_candidate_fix_keys[@]}" -eq 0 \
+  && -z "${rp_apply_group_touched[o/r|candidate-files]:-}" ]]; then
+  ok queue-skipped
+else
+  printf 'CASE-FAIL skipped candidate-files was still queued\n' >&2
+  exit 1
+fi
+
+apply_reset
+rp_apply_fix=0
+rp_apply_add_groups skip candidate-files
+rp_queue_candidate_file_fix 'o/r' 'direct.md' 'direct-body' 'd' 'chore: direct'
+if [[ "${#rp_candidate_fix_keys[@]}" -eq 1 ]]; then
+  ok queue-without-apply-fix
+else
+  printf 'CASE-FAIL a direct queue with apply-fix off was dropped\n' >&2
+  exit 1
+fi
+
+apply_reset
+(
+  rp_apply_print_fd=''
+  rp_apply_fix=1
+  rp_dry_run=1
+  rp_apply_add_groups only settings
+  rp_queue_candidate_file_fix 'o/r' '.agents/rules/a.md' 'not-selected-body' 'a' 'chore: a'
+  rp_apply_candidate_fix_stack 'o/r'
+  if rp_apply_selected settings; then
+    rp_apply_repo_settings 'o/r'
+  fi
+  if rp_apply_selected ruleset; then
+    printf 'CASE-FAIL ruleset was selected\n' >&2
+    exit 1
+  fi
+  rp_apply_report_groups 'o/r'
+) >"${run_dir}/selection.out" 2>"${run_dir}/selection.err"
+need "${run_dir}/selection.err" '[dry-run] would call gh api -X PATCH repos/o/r' selection-dry-run
+need "${run_dir}/selection.err" \
+  'NOTE: APPLY_GROUP repo=o/r group=settings status=applied mode=dry-run' selection-dry-run
+need "${run_dir}/selection.err" \
+  'NOTE: APPLY_GROUP repo=o/r group=candidate-files status=skipped-by-selection mode=dry-run' \
+  selection-dry-run
+need "${run_dir}/selection.err" \
+  'NOTE: APPLY_GROUP repo=o/r group=ruleset status=skipped-by-selection mode=dry-run' \
+  selection-dry-run
+forbid "${run_dir}/selection.err" 'would add or update' selection-dry-run
+forbid "${run_dir}/selection.err" 'not-selected-body' selection-dry-run
+if [[ -s "$GH_LOG" ]]; then
+  printf 'CASE-FAIL selection-dry-run called gh\n' >&2
+  cat "$GH_LOG" >&2
+  exit 1
+fi
+ok selection-dry-run
+
+apply_reset
+(
+  rp_apply_print_fd=''
+  rp_apply_fix=1
+  rp_apply_print=1
+  rp_apply_add_groups only settings
+  rp_apply_repo_settings 'o/r'
+) >"${run_dir}/settings.out" 2>"${run_dir}/settings.err"
+need "${run_dir}/settings.out" 'gh api' settings-print
+need "${run_dir}/settings.out" 'allow_squash_merge=true' settings-print
+need "${run_dir}/settings.out" 'squash_merge_commit_message=BLANK' settings-print
+need "${run_dir}/settings.out" 'squash_merge_commit_title=PR_TITLE' settings-print
+need "${run_dir}/settings.out" '# group=settings repo=o/r' settings-print
+need "${run_dir}/settings.err" 'NOTE: APPLY_PRINT repo=o/r group=settings' settings-print
+forbid "${run_dir}/settings.err" '[dry-run] would call gh api' settings-print
+if [[ -s "$GH_LOG" ]]; then
+  printf 'CASE-FAIL settings-print called gh\n' >&2
+  cat "$GH_LOG" >&2
+  exit 1
+fi
+bash "${run_dir}/settings.out"
+need "$GH_LOG" 'allow_squash_merge=true' settings-print-runs
+need "$GH_LOG" '-X PATCH' settings-print-runs
+ok settings-print
+
+apply_reset
+(
+  rp_apply_print_fd=''
+  rp_apply_fix=1
+  rp_apply_print=1
+  rp_dry_run=1
+  rp_apply_repo_settings 'o/r'
+) >"${run_dir}/settings-both.out" 2>"${run_dir}/settings-both.err"
+need "${run_dir}/settings-both.out" 'allow_squash_merge=true' settings-both
+need "${run_dir}/settings-both.err" '[dry-run] would call gh api -X PATCH repos/o/r' settings-both
+if [[ -s "$GH_LOG" ]]; then
+  printf 'CASE-FAIL settings-both called gh\n' >&2
+  exit 1
+fi
+ok settings-both
+
+apply_reset
+payload='{"note":"RP_APPLY_PAYLOAD"}'
+(
+  rp_apply_print_fd=''
+  rp_apply_fix=1
+  rp_apply_print=1
+  rp_apply_group_begin 'o/r' ruleset
+  rp_runner_gh_api_input 'put ruleset' "$payload" -X PUT repos/o/r/rulesets/9
+) >"${run_dir}/payload.out" 2>"${run_dir}/payload.err"
+need "${run_dir}/payload.out" "<<'RP_APPLY_PAYLOAD_'" payload-print
+need "${run_dir}/payload.out" "$payload" payload-print
+need "${run_dir}/payload.err" 'NOTE: APPLY_PRINT repo=o/r group=ruleset' payload-print
+if [[ -s "$GH_LOG" ]]; then
+  printf 'CASE-FAIL payload-print called gh\n' >&2
+  exit 1
+fi
+: >"$GH_STDIN"
+bash "${run_dir}/payload.out"
+need "$GH_LOG" 'repos/o/r/rulesets/9' payload-runs
+need "$GH_LOG" '--input -' payload-runs
+# A heredoc keeps the newline the printer added. cmp sees that byte; $(cat) would strip it.
+if ! cmp -s "$GH_STDIN" <(printf '%s\n' "$payload"); then
+  printf 'CASE-FAIL payload stdin differed\n' >&2
+  exit 1
+fi
+ok payload-print
+
+apply_reset
+(
+  rp_apply_print_fd=''
+  rp_apply_fix=1
+  rp_dry_run=1
+  rp_apply_group_begin 'o/r' ruleset
+  rp_runner_gh_api_input 'put ruleset' '{"a":1}' -X PUT repos/o/r/rulesets/3
+) >"${run_dir}/dry-input.out" 2>"${run_dir}/dry-input.err"
+need "${run_dir}/dry-input.err" '[dry-run] would call gh api -X PUT repos/o/r/rulesets/3' dry-run-input
+forbid "${run_dir}/dry-input.out" '--input' dry-run-input
+forbid "${run_dir}/dry-input.err" '--input -' dry-run-input
+if [[ -s "${run_dir}/dry-input.out" || -s "$GH_LOG" ]]; then
+  printf 'CASE-FAIL dry-run-input wrote a command or called gh\n' >&2
+  exit 1
+fi
+ok dry-run-input
+
+apply_reset
+(
+  rp_apply_print_fd=''
+  rp_apply_fix=1
+  rp_apply_add_groups only 'settings,candidate-files'
+  rp_apply_group_note_applied 'o/r' settings
+  rp_apply_report_groups 'o/r'
+  rp_apply_print=1
+  rp_apply_report_groups 'o/r'
+  rp_apply_print=0
+  rp_dry_run=1
+  rp_apply_report_groups 'o/r'
+) >"${run_dir}/report.out" 2>"${run_dir}/report.err"
+need "${run_dir}/report.err" \
+  'NOTE: APPLY_GROUP repo=o/r group=settings status=applied mode=apply' report-modes
+need "${run_dir}/report.err" \
+  'NOTE: APPLY_GROUP repo=o/r group=candidate-files status=already-compliant mode=apply' report-modes
+need "${run_dir}/report.err" \
+  'NOTE: APPLY_GROUP repo=o/r group=ruleset status=skipped-by-selection mode=apply' report-modes
+need "${run_dir}/report.err" \
+  'NOTE: APPLY_GROUP repo=o/r group=settings status=applied mode=print' report-modes
+need "${run_dir}/report.err" \
+  'NOTE: APPLY_GROUP repo=o/r group=settings status=applied mode=dry-run' report-modes
+apply_count="$(grep -c 'mode=apply$' "${run_dir}/report.err")"
+print_count="$(grep -c 'mode=print$' "${run_dir}/report.err")"
+dry_count="$(grep -c 'mode=dry-run$' "${run_dir}/report.err")"
+if [[ "$apply_count" -eq 9 && "$print_count" -eq 9 && "$dry_count" -eq 9 ]]; then
+  ok report-modes
+else
+  printf 'CASE-FAIL report counts apply=%s print=%s dry=%s\n' \
+    "$apply_count" "$print_count" "$dry_count" >&2
+  exit 1
+fi
+
+apply_reset
+(
+  rp_apply_print_fd=''
+  rp_apply_fix=1
+  rp_apply_print=1
+  rp_queue_candidate_file_fix 'o/r' '.agents/rules/pr-ship-and-review.md' \
+    'rendered-pr-ship-body-without-placeholder' 'ship' 'chore: refresh rule'
+  rp_queue_candidate_file_delete 'o/r' '.github/workflows/dependabot-auto-merge.yml' \
+    'chore: drop dependabot auto-merge'
+  rp_apply_candidate_fix_stack 'o/r'
+) >"${run_dir}/candidates.out" 2>"${run_dir}/candidates.err"
+need "${run_dir}/candidates.out" 'rendered-pr-ship-body-without-placeholder' candidate-print
+need "${run_dir}/candidates.out" '----- BEGIN .agents/rules/pr-ship-and-review.md -----' candidate-print
+need "${run_dir}/candidates.out" '----- END .agents/rules/pr-ship-and-review.md -----' candidate-print
+need "${run_dir}/candidates.out" \
+  '# group=candidate-files repo=o/r path=.github/workflows/dependabot-auto-merge.yml action=delete' \
+  candidate-print
+forbid "${run_dir}/candidates.out" 'BEGIN .github/workflows/dependabot-auto-merge.yml' candidate-print
+forbid "${run_dir}/candidates.out" '__RP_CANDIDATE_DELETE_FILE__' candidate-print
+forbid "${run_dir}/candidates.err" '[dry-run]' candidate-print
+need "${run_dir}/candidates.err" 'NOTE: APPLY_PRINT repo=o/r group=candidate-files' candidate-print
+if [[ -s "$GH_LOG" ]]; then
+  printf 'CASE-FAIL candidate-print called gh\n' >&2
+  exit 1
+fi
+ok candidate-print
+
+apply_reset
+(
+  rp_apply_print_fd=''
+  rp_apply_fix=1
+  rp_apply_print=1
+  rp_dry_run=1
+  rp_queue_candidate_file_fix 'o/r' '.agents/rules/a.md' 'rendered-body' 'a' 'chore: a'
+  rp_apply_candidate_fix_stack 'o/r'
+) >"${run_dir}/candidates-both.out" 2>"${run_dir}/candidates-both.err"
+need "${run_dir}/candidates-both.out" 'rendered-body' candidate-both
+need "${run_dir}/candidates-both.err" \
+  '[dry-run] o/r: would add or update .agents/rules/a.md' candidate-both
+need "${run_dir}/candidates-both.err" \
+  '[dry-run] o/r: would open one PR for 1 file(s)' candidate-both
+if [[ -s "$GH_LOG" ]]; then
+  printf 'CASE-FAIL candidate-both called gh\n' >&2
+  exit 1
+fi
+ok candidate-both
+
+apply_reset
+(
+  rp_apply_print_fd=''
+  rp_apply_fix=1
+  rp_apply_print=1
+  rp_apply_codeowners_pr 'o/r'
+) >"${run_dir}/codeowners.out" 2>"${run_dir}/codeowners.err"
+need "${run_dir}/codeowners.out" '* @thehcma' codeowners-print
+need "${run_dir}/codeowners.out" '----- BEGIN .github/CODEOWNERS -----' codeowners-print
+need "${run_dir}/codeowners.out" '# Repository ownership' codeowners-print
+need "${run_dir}/codeowners.err" 'NOTE: APPLY_PRINT repo=o/r group=codeowners' codeowners-print
+forbid "${run_dir}/codeowners.err" '[dry-run]' codeowners-print
+need "$GH_LOG" 'api user' codeowners-print
+forbid "$GH_LOG" '-X POST' codeowners-print
+forbid "$GH_LOG" '-X PUT' codeowners-print
+ok codeowners-print
+RUN
+chmod +x "${mock_dir}/run-select"
+set +e
+(
+  cd "$mock_dir" \
+    && PATH="${mock_bin}:${PATH}" GH_LOG="$gh_log" GH_STDIN="$gh_stdin" RUN_DIR="$mock_dir" \
+      GITHUB_API_PACING=0 "${mock_dir}/run-select"
+) >"${mock_dir}/runner.out" 2>"${mock_dir}/runner.err"
+select_exit=$?
+set -e
+select_ok=1
+select_missing=''
+for select_case in \
+  parse-trim queue-records queue-skipped queue-without-apply-fix selection-dry-run \
+  settings-print settings-both payload-print dry-run-input report-modes \
+  candidate-print candidate-both codeowners-print
+do
+  if ! grep -qF "CASE-OK ${select_case}" "${mock_dir}/runner.out"; then
+    select_ok=0
+    select_missing+=" ${select_case}"
+  fi
+done
+if [[ "$select_exit" -eq 0 && "$select_ok" -eq 1 ]]; then
+  printf '[PASS] --only, --skip, --print and the per-group report match the selected changes\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] apply-fix selection (exit=%s missing=%s)\n' "$select_exit" "$select_missing"
+  printf '%s\n' '--- runner stdout ---' "$(cat "${mock_dir}/runner.out")" \
+    '--- runner stderr ---' "$(cat "${mock_dir}/runner.err")"
+  fail=$(( fail + 1 ))
+fi
+rm -rf "$mock_dir"
+
 printf '\n=== summary ===\n'
 printf '%s passed, %s failed\n' "$pass" "$fail"
 

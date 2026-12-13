@@ -163,6 +163,18 @@ rp_runner_gh_api_input() {
   shift 2
   local tmp exit_code
 
+  # Print and dry-run stop before the temp file: the printed command inlines the payload,
+  # because the temp path would be gone before a person could run it.
+  if rp_gh_api_args_mutate "$@" && (( rp_apply_print || rp_dry_run )); then
+    if (( rp_apply_print )); then
+      rp_apply_print_gh_api_command_with_payload "$payload" "$@"
+    fi
+    if (( rp_dry_run )); then
+      rp_log_warn "[dry-run] would call gh api ${*:1:3} (${label})"
+    fi
+    return 0
+  fi
+
   tmp="$(mktemp)"
   printf '%s' "$payload" >"$tmp"
   exit_code=0
@@ -198,8 +210,8 @@ rp_gh_api_args_mutate() {
 }
 
 # rp_runner_gh_api_stream <label> [--probe] [gh-api-args…]
-# Under --dry-run a mutating call is logged and skipped (see rp_gh_api_args_mutate).
-# Waits and retries when GitHub returns a primary/secondary API rate limit.
+# Under --dry-run or --print a mutating call is logged and skipped (see rp_gh_api_args_mutate).
+# --print also writes the full command to stdout. Waits and retries on a GitHub rate limit.
 rp_runner_gh_api_stream() {
   local -r label="$1"
   local probe=0
@@ -209,9 +221,16 @@ rp_runner_gh_api_stream() {
     shift
   fi
 
-  if (( rp_dry_run )) && rp_gh_api_args_mutate "$@"; then
-    rp_log_warn "[dry-run] would call gh api ${*:1:3} (${label})"
-    return 0
+  if rp_gh_api_args_mutate "$@"; then
+    if (( rp_apply_print )); then
+      rp_apply_print_gh_api_command "$@"
+    fi
+    if (( rp_dry_run || rp_apply_print )); then
+      if (( rp_dry_run )); then
+        rp_log_warn "[dry-run] would call gh api ${*:1:3} (${label})"
+      fi
+      return 0
+    fi
   fi
 
   if (( probe )); then
@@ -275,6 +294,30 @@ rp_org="$rp_DEFAULT_ORG"
 rp_apply_fix=0
 # --dry-run (with --apply-fix): report every planned change, write nothing.
 rp_dry_run=0
+# --print (with --apply-fix): write nothing; gh api commands and rendered files go to stdout (#980).
+rp_apply_print=0
+rp_apply_active_group=''
+rp_apply_active_slug=''
+# Saved stdout for --print. Apply helpers redirect gh's stdout to /dev/null, so the commands
+# are written on this copy, taken before that redirect.
+rp_apply_print_fd=''
+rp_apply_only_count=0
+rp_apply_skip_count=0
+declare -A rp_apply_only_set=()
+declare -A rp_apply_skip_set=()
+declare -A rp_apply_group_touched=()
+# Closed set of --apply-fix groups, ASCII-sorted (repository-helpers#980).
+rp_apply_groups=(
+  actions
+  agent-review-properties
+  candidate-files
+  classic-protection
+  codeowners
+  labels
+  ruleset
+  security
+  settings
+)
 rp_suggest=0
 rp_new_repo=0
 rp_audit_all=0
@@ -319,6 +362,9 @@ Usage:
   scripts/${prog} --suggest [--repo OWNER/NAME ...] [--include-private]
   scripts/${prog} --apply-fix [--repo ...]      # settings fixes + one candidate PR per repo
   scripts/${prog} --apply-fix --dry-run [--repo ...]  # preview: log planned changes, write nothing
+  scripts/${prog} --apply-fix --only GROUP[,GROUP...] [--repo ...]
+  scripts/${prog} --apply-fix --skip GROUP[,GROUP...] [--repo ...]
+  scripts/${prog} --apply-fix --print [--only GROUP[,GROUP...]] [--skip GROUP[,GROUP...]] [--repo ...]
 
 Audits GitHub conventions for org repositories:
 
@@ -369,7 +415,21 @@ otherwise discover org repos with release-please.yml, GitHub MQ, or merge-it lef
 exit status match a serial run: each repository's output is buffered and replayed in the original repo
 order. Output is not streamed, per-repo stdout precedes stderr, and per-process caches repeat per worker.
 Serial with --apply-fix, and when TMPDIR is not writable.
---dry-run: with --apply-fix, log every planned settings change and candidate file instead of making it.
+--only GROUP[,GROUP...]: with --apply-fix, change only these groups. Repeatable.
+Commas and surrounding spaces are fine.
+--skip GROUP[,GROUP...]: with --apply-fix, leave these groups unchanged.
+A group named in both --only and --skip is an error.
+Groups: actions, agent-review-properties, candidate-files, classic-protection, codeowners,
+labels, ruleset, security, settings.
+A group that is not selected is not changed. After each repo, one NOTE: APPLY_GROUP line
+per group reports status=applied, status=skipped-by-selection or status=already-compliant,
+with mode=apply, dry-run or print. Under --dry-run and --print, status=applied means the
+change would be made.
+--print: with --apply-fix, write nothing. Exact gh api commands and rendered candidate
+files (placeholders already substituted) go to stdout; the audit stays on stderr.
+A leading --print without --apply-fix is the enforcer sample report.
+--dry-run: with --apply-fix, log every planned change instead of making it.
+Honors --only and --skip.
 
 Requires: gh (authenticated), jq.
 
@@ -5396,6 +5456,11 @@ rp_queue_candidate_file_fix() {
     rp_die "internal error: unsafe candidate fix path: ${path}"
   fi
 
+  # --only/--skip is honored here so every candidate path (rules, workflows, deletions) shares one gate.
+  if [[ "$rp_apply_fix" -eq 1 ]] && ! rp_apply_group_wanted candidate-files; then
+    return 0
+  fi
+
   key="${slug}|${path}"
   if [[ -n "${rp_candidate_fix_seen[$key]:-}" ]]; then
     return 0
@@ -5405,6 +5470,7 @@ rp_queue_candidate_file_fix() {
   rp_candidate_fix_paths[$key]="$path"
   rp_candidate_fix_contents[$key]="$content"
   rp_candidate_fix_messages[$key]="$message"
+  rp_apply_group_note_applied "$slug" candidate-files
 }
 
 # Queue the deletion of PATH (only an existing file is removed; an absent one is a no-op). The marker
@@ -6270,7 +6336,7 @@ rp_candidate_pr_rollout_notice() {
 rp_apply_candidate_fix_stack() {
   local slug="$1"
   local repo_dir default_branch worktree_path key key_slug path message single_message
-  local branch created_any status have_clone apply_count
+  local branch created_any status have_clone apply_count verb detail
   local show_ref_exit_code diff_exit_code quoted_wt
   local pr_number pr_list_exit_code pr_edit_exit_code pr_body
   local pr_body_file mktemp_exit_code open_pr_url open_pr_exit_code
@@ -6290,26 +6356,39 @@ rp_apply_candidate_fix_stack() {
     return 0
   fi
 
-  if (( rp_dry_run )); then
-    # Without a local clone the real run takes the API path, which only writes API-eligible files, so
-    # the preview names what it cannot do and counts only what it would.
-    have_clone=0
-    apply_count=0
-    if rp_resolve_local_repo_dir "$slug" >/dev/null 2>&1; then
-      have_clone=1
-    fi
-    for path in "${paths[@]}"; do
-      if (( have_clone == 0 )) && ! rp_candidate_fix_path_is_api_eligible "$path"; then
-        rp_log_warn "[dry-run] ${slug}: cannot $(rp_candidate_fix_verb "$slug" "$path") ${path} without a local clone (run --apply-fix from the clone)"
-      else
-        rp_log_warn "[dry-run] ${slug}: would $(rp_candidate_fix_verb "$slug" "$path") ${path} in ${rp_candidate_batch_branch}"
-        apply_count=$(( apply_count + 1 ))
+  if (( rp_apply_print )); then
+    rp_apply_print_queued_candidate_files "$slug"
+  fi
+  if (( rp_dry_run || rp_apply_print )); then
+    if (( rp_dry_run )); then
+      # Without a local clone the real run takes the API path, which only writes API-eligible files, so
+      # the preview names what it cannot do and counts only what it would.
+      have_clone=0
+      apply_count=0
+      if rp_resolve_local_repo_dir "$slug" >/dev/null 2>&1; then
+        have_clone=1
       fi
-    done
-    if (( apply_count == 0 )); then
-      rp_log_warn "[dry-run] ${slug}: no candidate PR would open (every queued fix needs a local clone)"
-    else
-      rp_log_warn "[dry-run] ${slug}: would open one PR for ${apply_count} file(s) (unless a candidate PR is already open)"
+      for path in "${paths[@]}"; do
+        verb="$(rp_candidate_fix_verb "$slug" "$path")"
+        if (( have_clone == 0 )) && ! rp_candidate_fix_path_is_api_eligible "$path"; then
+          detail="[dry-run] ${slug}: cannot ${verb} ${path}"
+          detail+=" without a local clone (run --apply-fix from the clone)"
+          rp_log_warn "$detail"
+        else
+          detail="[dry-run] ${slug}: would ${verb} ${path} in ${rp_candidate_batch_branch}"
+          rp_log_warn "$detail"
+          apply_count=$(( apply_count + 1 ))
+        fi
+      done
+      if (( apply_count == 0 )); then
+        detail="[dry-run] ${slug}: no candidate PR would open"
+        detail+=" (every queued fix needs a local clone)"
+        rp_log_warn "$detail"
+      else
+        detail="[dry-run] ${slug}: would open one PR for ${apply_count} file(s)"
+        detail+=" (unless a candidate PR is already open)"
+        rp_log_warn "$detail"
+      fi
     fi
     return 0
   fi
@@ -6454,8 +6533,14 @@ rp_apply_candidate_fix_stack() {
 rp_apply_codeowners_pr() {
   local slug="$1"
 
-  if (( rp_dry_run )); then
-    rp_log_warn "[dry-run] ${slug}: would open a PR adding CODEOWNERS"
+  rp_apply_group_begin "$slug" codeowners
+  if (( rp_apply_print )); then
+    rp_apply_print_codeowners "$slug"
+  fi
+  if (( rp_dry_run || rp_apply_print )); then
+    if (( rp_dry_run )); then
+      rp_log_warn "[dry-run] ${slug}: would open a PR adding CODEOWNERS"
+    fi
     return 0
   fi
   local login default_branch base_sha branch_name existing_sha content encoded_content pr_url
@@ -6913,6 +6998,7 @@ rp_apply_create_label() {
   local slug="$1" name="$2" color="$3" description="$4"
   local payload post_exit_code=0
 
+  rp_apply_group_begin "$slug" labels
   payload="$(rp_runner_jq_n "repo-practices create label ${name} payload" \
     --arg name "$name" --arg color "$color" --arg description "$description" \
     '{name: $name, color: $color, description: $description}')"
@@ -6925,6 +7011,7 @@ rp_apply_create_label() {
 rp_apply_protect_main_create() {
   local slug="$1"
   local payload
+  rp_apply_group_begin "$slug" ruleset
   payload="$(rp_protect_main_create_payload)"
   rp_log_warn "${slug}: creating protect-main ruleset (squash-only + GitHub merge queue)"
   local post_exit_code=0
@@ -7274,6 +7361,7 @@ rp_validate_classic_main_protection_json() {
 
 rp_apply_classic_main_protection() {
   local slug="$1"
+  rp_apply_group_begin "$slug" classic-protection
   local -a contexts=()
   local ctx
   local bypass_apps_json payload
@@ -8447,6 +8535,232 @@ rp_print_new_repo_checklist() {
 CHECKLIST
 }
 
+# rp_apply_group_known <group> — true when GROUP is one --apply-fix changes.
+rp_apply_group_known() {
+  local group="$1"
+  local known
+
+  for known in "${rp_apply_groups[@]}"; do
+    [[ "$known" == "$group" ]] && return 0
+  done
+  return 1
+}
+
+# rp_apply_group_wanted <group> — true when this run should change GROUP.
+# No --only and no --skip means every group. --skip excludes a group. --only limits the run to those named.
+rp_apply_group_wanted() {
+  local group="$1"
+
+  if [[ "$rp_apply_only_count" -gt 0 && -z "${rp_apply_only_set[$group]:-}" ]]; then
+    return 1
+  fi
+  if [[ -n "${rp_apply_skip_set[$group]:-}" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+# rp_apply_selected <group> — true when --apply-fix is on and GROUP should change.
+rp_apply_selected() {
+  local group="$1"
+
+  [[ "$rp_apply_fix" -eq 1 ]] || return 1
+  rp_apply_group_wanted "$group"
+}
+
+# rp_apply_group_note_applied <slug> <group>
+rp_apply_group_note_applied() {
+  local slug="$1"
+  local group="$2"
+
+  [[ -n "$slug" && -n "$group" ]] || return 0
+  rp_apply_group_touched["${slug}|${group}"]=1
+}
+
+# rp_apply_print_ensure_fd — duplicate stdout before a helper redirects gh to /dev/null.
+rp_apply_print_ensure_fd() {
+  if [[ -z "$rp_apply_print_fd" ]]; then
+    exec {rp_apply_print_fd}>&1
+  fi
+}
+
+# rp_apply_group_begin <slug> <group> — record that this run acts on GROUP and set the print label.
+rp_apply_group_begin() {
+  local slug="$1"
+  local group="$2"
+
+  rp_apply_active_group="$group"
+  rp_apply_active_slug="$slug"
+  rp_apply_group_note_applied "$slug" "$group"
+  if (( rp_apply_print )); then
+    rp_apply_print_ensure_fd
+  fi
+}
+
+# rp_apply_print_out <text> — one line of --print output on the saved stdout.
+rp_apply_print_out() {
+  rp_apply_print_ensure_fd
+  printf '%s\n' "$1" >&"${rp_apply_print_fd}"
+}
+
+# rp_apply_print_gh_api_command [gh-api-args…]
+rp_apply_print_gh_api_command() {
+  local arg
+  local line='gh api'
+
+  rp_apply_print_out "# group=${rp_apply_active_group} repo=${rp_apply_active_slug}"
+  for arg in "$@"; do
+    line+=" $(printf '%q' "$arg")"
+  done
+  rp_apply_print_out "$line"
+  printf 'NOTE: APPLY_PRINT repo=%s group=%s\n' \
+    "$rp_apply_active_slug" "$rp_apply_active_group" >&2
+}
+
+# rp_apply_print_gh_api_command_with_payload <payload> [gh-api-args…]
+# The payload is on stdin of the printed command, so a temp --input path is not part of it.
+rp_apply_print_gh_api_command_with_payload() {
+  local payload="$1"
+  shift
+  local arg delim line
+
+  delim='RP_APPLY_PAYLOAD'
+  while [[ "$payload" == *"$delim"* ]]; do
+    delim="${delim}_"
+  done
+  rp_apply_print_out "# group=${rp_apply_active_group} repo=${rp_apply_active_slug}"
+  line='gh api'
+  for arg in "$@"; do
+    line+=" $(printf '%q' "$arg")"
+  done
+  line+=" --input - <<'${delim}'"
+  rp_apply_print_out "$line"
+  rp_apply_print_ensure_fd
+  printf '%s' "$payload" >&"${rp_apply_print_fd}"
+  [[ "$payload" == *$'\n' ]] || printf '\n' >&"${rp_apply_print_fd}"
+  rp_apply_print_out "$delim"
+  printf 'NOTE: APPLY_PRINT repo=%s group=%s\n' \
+    "$rp_apply_active_slug" "$rp_apply_active_group" >&2
+}
+
+# rp_apply_print_queued_candidate_files <slug>
+# Writes each queued file's already-rendered body. A deletion is named and has no body.
+rp_apply_print_queued_candidate_files() {
+  local slug="$1"
+  local key key_slug path content
+
+  for key in "${rp_candidate_fix_keys[@]}"; do
+    key_slug="${key%%|*}"
+    [[ "$key_slug" == "$slug" ]] || continue
+    path="${rp_candidate_fix_paths[$key]}"
+    content="${rp_candidate_fix_contents[$key]}"
+    if [[ "$content" == "$rp_candidate_delete_marker" ]]; then
+      rp_apply_print_out "# group=candidate-files repo=${slug} path=${path} action=delete"
+      continue
+    fi
+    rp_apply_print_out "# group=candidate-files repo=${slug} path=${path} action=write"
+    rp_apply_print_out "----- BEGIN ${path} -----"
+    rp_apply_print_ensure_fd
+    printf '%s' "$content" >&"${rp_apply_print_fd}"
+    [[ "$content" == *$'\n' ]] || printf '\n' >&"${rp_apply_print_fd}"
+    rp_apply_print_out "----- END ${path} -----"
+  done
+  printf 'NOTE: APPLY_PRINT repo=%s group=candidate-files\n' "$slug" >&2
+}
+
+# rp_apply_print_codeowners <slug>
+# Same body rp_apply_codeowners_pr would commit: the authenticated login as the global owner.
+rp_apply_print_codeowners() {
+  local slug="$1"
+  local login content
+
+  login="$(rp_authenticated_github_login)"
+  login="${login//$'\n'/}"
+  content="# Repository ownership"$'\n'"* @${login}"$'\n'
+  rp_apply_active_group=codeowners
+  rp_apply_active_slug="$slug"
+  rp_apply_print_out "# group=codeowners repo=${slug} path=.github/CODEOWNERS action=write"
+  rp_apply_print_out '----- BEGIN .github/CODEOWNERS -----'
+  rp_apply_print_ensure_fd
+  printf '%s' "$content" >&"${rp_apply_print_fd}"
+  rp_apply_print_out '----- END .github/CODEOWNERS -----'
+  printf 'NOTE: APPLY_PRINT repo=%s group=codeowners\n' "$slug" >&2
+}
+
+# rp_apply_add_groups <only|skip> <comma-separated names>
+rp_apply_add_groups() {
+  local kind="$1"
+  local raw="$2"
+  local part trimmed padded
+  local -a parts=()
+
+  [[ -n "$raw" ]] || rp_die "--${kind} requires a comma-separated list of groups"
+  # A sentinel comma keeps a trailing empty field. `read` drops one, so "settings," would
+  # otherwise select settings and keep going (repository-helpers#980).
+  padded="${raw},"
+  while [[ "$padded" == *','* ]]; do
+    parts+=("${padded%%,*}")
+    padded="${padded#*,}"
+  done
+  if [[ "${#parts[@]}" -eq 0 ]]; then
+    rp_die "--${kind} requires a comma-separated list of groups"
+  fi
+  for part in "${parts[@]}"; do
+    trimmed="${part#"${part%%[![:space:]]*}"}"
+    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    [[ -n "$trimmed" ]] || rp_die "--${kind} has an empty group name"
+    if ! rp_apply_group_known "$trimmed"; then
+      rp_die "unknown --${kind} group '${trimmed}' (known: ${rp_apply_groups[*]})"
+    fi
+    if [[ "$kind" == 'only' ]]; then
+      if [[ -z "${rp_apply_only_set[$trimmed]:-}" ]]; then
+        rp_apply_only_set["$trimmed"]=1
+        rp_apply_only_count=$(( rp_apply_only_count + 1 ))
+      fi
+    elif [[ -z "${rp_apply_skip_set[$trimmed]:-}" ]]; then
+      rp_apply_skip_set["$trimmed"]=1
+      rp_apply_skip_count=$(( rp_apply_skip_count + 1 ))
+    fi
+  done
+}
+
+# A group cannot be both required and excluded.
+rp_apply_reject_group_overlap() {
+  local name
+
+  for name in "${!rp_apply_skip_set[@]}"; do
+    if [[ -n "${rp_apply_only_set[$name]:-}" ]]; then
+      rp_die "apply group '${name}' is in both --only and --skip"
+    fi
+  done
+}
+
+# rp_apply_report_groups <slug>
+# One line per group: applied, skipped-by-selection, or already-compliant.
+rp_apply_report_groups() {
+  local slug="$1"
+  local group status mode
+
+  if (( rp_apply_print )); then
+    mode=print
+  elif (( rp_dry_run )); then
+    mode=dry-run
+  else
+    mode=apply
+  fi
+  for group in "${rp_apply_groups[@]}"; do
+    if ! rp_apply_group_wanted "$group"; then
+      status=skipped-by-selection
+    elif [[ -n "${rp_apply_group_touched[${slug}|${group}]:-}" ]]; then
+      status=applied
+    else
+      status=already-compliant
+    fi
+    printf 'NOTE: APPLY_GROUP repo=%s group=%s status=%s mode=%s\n' \
+      "$slug" "$group" "$status" "$mode" >&2
+  done
+}
+
 rp_parse_args() {
   local prog="$1"
   shift
@@ -8473,6 +8787,20 @@ rp_parse_args() {
       --dry-run)
         rp_dry_run=1
         shift
+        ;;
+      --print)
+        rp_apply_print=1
+        shift
+        ;;
+      --only)
+        [[ $# -ge 2 ]] || rp_die "--only requires a comma-separated list of groups"
+        rp_apply_add_groups only "$2"
+        shift 2
+        ;;
+      --skip)
+        [[ $# -ge 2 ]] || rp_die "--skip requires a comma-separated list of groups"
+        rp_apply_add_groups skip "$2"
+        shift 2
         ;;
       --suggest)
         rp_suggest=1
@@ -8525,6 +8853,15 @@ rp_parse_args() {
   if [[ "$rp_dry_run" -eq 1 && "$rp_apply_fix" -ne 1 ]]; then
     rp_die "--dry-run only previews --apply-fix (add --apply-fix)"
   fi
+  if [[ "$rp_apply_print" -eq 1 && "$rp_apply_fix" -ne 1 ]]; then
+    rp_die "--print only previews --apply-fix (add --apply-fix)"
+  fi
+  if [[ "$rp_apply_only_count" -gt 0 || "$rp_apply_skip_count" -gt 0 ]]; then
+    if [[ "$rp_apply_fix" -ne 1 ]]; then
+      rp_die "--only and --skip require --apply-fix"
+    fi
+  fi
+  rp_apply_reject_group_overlap
 
   if [[ "$rp_new_repo" -eq 1 ]]; then
     if [[ "${#rp_repo_slugs[@]}" -ne 1 ]]; then
@@ -8858,6 +9195,7 @@ rp_validate_workflow_file_extensions() {
 
 rp_apply_repo_settings() {
   local slug="$1"
+  rp_apply_group_begin "$slug" settings
   rp_log_warn "${slug}: applying squash-only repository settings"
   rp_runner_gh_api_stream "repo-practices gh patch repo settings" -X PATCH "repos/${slug}" \
     -f allow_merge_commit=false \
@@ -8869,6 +9207,7 @@ rp_apply_repo_settings() {
 
 rp_apply_protect_main_squash_methods() {
   local slug="$1"
+  rp_apply_group_begin "$slug" ruleset
   local owner name ruleset_id payload
   owner="${slug%%/*}"
   name="${slug#*/}"
@@ -8917,6 +9256,7 @@ rp_apply_protect_main_squash_methods() {
 # Ensure protect-main has merge_queue (SQUASH) and no Graphite Integration bypass.
 rp_apply_protect_main_github_mq_shape() {
   local slug="$1"
+  rp_apply_group_begin "$slug" ruleset
   local owner name ruleset_id payload
   owner="${slug%%/*}"
   name="${slug#*/}"
@@ -9032,7 +9372,7 @@ rp_check_release_please() {
 
   settings_json="$(rp_fetch_repo_settings "$slug")"
 
-  if [[ "$rp_apply_fix" -eq 1 ]]; then
+  if rp_apply_selected settings; then
     if ! rp_validate_repo_settings_json "$slug" "$settings_json"; then
       rp_apply_repo_settings "$slug"
       settings_json="$(rp_fetch_repo_settings "$slug")"
@@ -9096,7 +9436,7 @@ rp_check_protect_main_ruleset() {
     methods_json='[]'
   fi
 
-  if [[ "$rp_apply_fix" -eq 1 ]]; then
+  if rp_apply_selected ruleset; then
     if [[ -z "$ruleset_json" ]]; then
       rp_apply_protect_main_create "$slug"
       set +e
@@ -9208,7 +9548,7 @@ rp_check_classic_main_protection() {
     if [[ "$rp_suggest" -eq 1 ]]; then
       rp_log_suggest "${slug}: enable classic protection on main or run --apply-fix"
     fi
-    if [[ "$rp_apply_fix" -eq 1 ]]; then
+    if rp_apply_selected classic-protection; then
       rp_apply_classic_main_protection "$slug"
       set +e
       protection_json="$(rp_fetch_classic_main_protection_json "$slug")"
@@ -9221,7 +9561,7 @@ rp_check_classic_main_protection() {
     else
       return 1
     fi
-  elif [[ "$rp_apply_fix" -eq 1 ]]; then
+  elif rp_apply_selected classic-protection; then
     if ! rp_validate_classic_main_protection_json "$slug" "$protection_json"; then
       rp_apply_classic_main_protection "$slug"
       set +e
@@ -9562,7 +9902,7 @@ rp_check_license_metadata() {
       repo_fail=1
       rp_log_check_fail "$slug" 'CODEOWNERS must include a repository-wide "* @owner" rule' \
         "$(rp_github_url "$slug" "/blob/main/${codeowners_path}")"
-      if [[ "$rp_apply_fix" -eq 1 ]]; then
+      if rp_apply_selected codeowners; then
         rp_apply_codeowners_pr "$slug"
       elif [[ "$rp_suggest" -eq 1 ]]; then
         rp_log_suggest "${slug}: add '* @OWNER' to CODEOWNERS so CODEOWNER review covers all files"
@@ -9572,7 +9912,7 @@ rp_check_license_metadata() {
     repo_fail=1
     rp_log_check_fail "$slug" 'CODEOWNERS (add .github/CODEOWNERS)' \
       "$(rp_github_url "$slug" '/new/main?filename=.github/CODEOWNERS')"
-    if [[ "$rp_apply_fix" -eq 1 ]]; then
+    if rp_apply_selected codeowners; then
       rp_apply_codeowners_pr "$slug"
     elif [[ "$rp_suggest" -eq 1 ]]; then
       rp_log_suggest "${slug}: run scripts/github-repo-lint --repo ${slug} --apply-fix to open a CODEOWNERS PR"
@@ -9610,7 +9950,7 @@ rp_check_standard_labels() {
     fi
     repo_fail=1
     rp_log_fail "${slug}: missing standard label '${name}'"
-    if [[ "$rp_apply_fix" -eq 1 ]]; then
+    if rp_apply_selected labels; then
       rp_apply_create_label "$slug" "$name" \
         "${rp_STANDARD_LABEL_COLORS[$name]}" "${rp_STANDARD_LABEL_DESCRIPTIONS[$name]}"
     elif [[ "$rp_suggest" -eq 1 ]]; then
@@ -9813,6 +10153,7 @@ rp_apply_repo_put_toggle() {
   local slug="$1" path="$2" label="$3"
   local exit_code=0
 
+  rp_apply_group_begin "$slug" security
   rp_log_warn "${slug}: enabling ${label}"
   rp_runner_gh_api_stream "repo-practices gh put ${path}" -X PUT "repos/${slug}/${path}" \
     >/dev/null || exit_code=$?
@@ -9824,6 +10165,7 @@ rp_apply_enable_secret_scanning() {
   local -r payload='{"security_and_analysis":{"secret_scanning":{"status":"enabled"},"secret_scanning_push_protection":{"status":"enabled"}}}'
   local exit_code=0
 
+  rp_apply_group_begin "$slug" security
   rp_log_warn "${slug}: enabling secret scanning + push protection"
   rp_runner_gh_api_input "repo-practices gh patch secret scanning" "$payload" \
     -X PATCH "repos/${slug}" >/dev/null || exit_code=$?
@@ -9864,7 +10206,7 @@ rp_check_github_security_settings() {
       elif [[ "$rp_suggest" -eq 1 ]]; then
         rp_log_suggest "${slug}: enable secret scanning (Settings → Code security)"
       fi
-      if [[ "$rp_apply_fix" -eq 1 ]]; then
+      if rp_apply_selected security; then
         rp_apply_enable_secret_scanning "$slug"
       fi
     elif [[ "$rp_suggest" -eq 1 ]]; then
@@ -9878,7 +10220,7 @@ rp_check_github_security_settings() {
     elif [[ "$rp_suggest" -eq 1 ]]; then
       rp_log_suggest "${slug}: enable secret scanning push protection"
     fi
-    if [[ "$rp_apply_fix" -eq 1 ]]; then
+    if rp_apply_selected security; then
       rp_apply_enable_secret_scanning "$slug"
     fi
   fi
@@ -9894,7 +10236,7 @@ rp_check_github_security_settings() {
     elif [[ "$rp_suggest" -eq 1 ]]; then
       rp_log_suggest "${slug}: enable Dependabot alerts (Settings → Code security)"
     fi
-    if [[ "$rp_apply_fix" -eq 1 ]]; then
+    if rp_apply_selected security; then
       rp_apply_repo_put_toggle "$slug" 'vulnerability-alerts' 'Dependabot alerts'
     fi
   fi
@@ -9910,7 +10252,7 @@ rp_check_github_security_settings() {
     elif [[ "$rp_suggest" -eq 1 ]]; then
       rp_log_suggest "${slug}: enable Dependabot security updates"
     fi
-    if [[ "$rp_apply_fix" -eq 1 ]]; then
+    if rp_apply_selected security; then
       rp_apply_repo_put_toggle "$slug" 'automated-security-fixes' 'Dependabot security updates'
     fi
   fi
@@ -9927,7 +10269,7 @@ rp_check_github_security_settings() {
       elif [[ "$rp_suggest" -eq 1 ]]; then
         rp_log_suggest "${slug}: enable private vulnerability reporting"
       fi
-      if [[ "$rp_apply_fix" -eq 1 ]]; then
+      if rp_apply_selected security; then
         rp_apply_repo_put_toggle "$slug" 'private-vulnerability-reporting' \
           'private vulnerability reporting'
       fi
@@ -9984,6 +10326,7 @@ rp_apply_actions_sha_pinning_required() {
   local perms_json payload
   local fetch_ec=0 exit_code=0
 
+  rp_apply_group_begin "$slug" actions
   perms_json="$(rp_fetch_actions_permissions "$slug")" || fetch_ec=$?
   if (( fetch_ec != 0 )); then
     rp_log_gh_api_fail "$slug" 'could not read Actions permissions before sha_pinning_required apply'
@@ -10007,6 +10350,7 @@ rp_apply_actions_workflow_permissions() {
   local -r payload='{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}'
   local exit_code=0
 
+  rp_apply_group_begin "$slug" actions
   rp_log_warn \
     "${slug}: setting Actions default_workflow_permissions=read, can_approve_pull_request_reviews=false"
   rp_runner_gh_api_input "repo-practices gh put actions permissions workflow" "$payload" \
@@ -10071,7 +10415,7 @@ rp_check_actions_hardening() {
       rp_log_suggest "${slug}: set Actions default workflow permissions to read-only"
     fi
   fi
-  if [[ "$rp_apply_fix" -eq 1 ]] \
+  if rp_apply_selected actions \
     && { [[ "$can_approve" == 'true' ]] || [[ "$default_perms" != 'read' ]]; }; then
     rp_apply_actions_workflow_permissions "$slug"
   fi
@@ -10108,7 +10452,7 @@ rp_check_actions_hardening() {
         elif [[ "$rp_suggest" -eq 1 ]]; then
           rp_log_suggest "${slug}: consider requiring SHA pinning for Actions (sha_pinning_required)"
         fi
-        if [[ "$rp_apply_fix" -eq 1 ]]; then
+        if rp_apply_selected actions; then
           rp_apply_actions_sha_pinning_required "$slug"
         fi
       fi
@@ -10773,6 +11117,7 @@ rp_apply_agent_reviewers_schema() {
   if (( rp_agent_reviewers_schema_applied == 2 )); then
     return 1
   fi
+  rp_apply_group_begin "$rp_current_slug" agent-review-properties
   allowed="$(rp_agent_reviewers_allowed_json)"
   payload="$(rp_runner_jq_n 'repo-practices agent-reviewers schema payload' -c \
     --argjson allowed "$allowed" \
@@ -10903,7 +11248,7 @@ rp_check_agent_reviewers_property() {
   fi
   rp_agent_reviewers_schema_defined "${slug%%/*}" || defined_exit=$?
   if (( defined_exit == 1 )); then
-    if [[ "$rp_apply_fix" -eq 1 ]]; then
+    if rp_apply_selected agent-review-properties; then
       if ! rp_apply_agent_reviewers_schema "${slug%%/*}"; then
         suggest_msg="define org custom properties '${agent_review_reviewers_property_name}'"
         suggest_msg+=" (multi-select: coderabbit, copilot, bugbot),"
@@ -11255,6 +11600,9 @@ rp_check_one_repo() {
     rp_check_merged_pr_closer_retired "$slug"
   fi
   rp_apply_candidate_fix_stack "$slug"
+  if [[ "$rp_apply_fix" -eq 1 ]]; then
+    rp_apply_report_groups "$slug"
+  fi
   rp_contents_cache_end
 
   return "$total_fail"
