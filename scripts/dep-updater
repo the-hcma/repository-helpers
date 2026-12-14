@@ -1908,6 +1908,11 @@ gha_version_meets_minimum_release_age() {
   fi
 
   published_epoch="$(gha_release_published_epoch "$action" "$ref" 2>/dev/null || true)"
+  if [[ -z "$published_epoch" && "$ref" == v* ]]; then
+    # The picker lists every tag with a `v`; an upstream that publishes `1.2.3` has no `v1.2.3`, and
+    # an unreadable age would pass the gate, so look the tag up the way upstream spells it.
+    published_epoch="$(gha_release_published_epoch "$action" "${ref#v}" 2>/dev/null || true)"
+  fi
   if [[ -z "$published_epoch" ]]; then
     return 0
   fi
@@ -8322,7 +8327,7 @@ gha_outdated() {
   local -A oldest_ref_by_action=()
   local -A oldest_sha_by_action=()
   local line action action_verbatim ref pin_comment is_sha_pin sha_candidate new_ref new_sha
-  local oldest_ref sortable_ref sortable_oldest
+  local oldest_ref sortable_ref sortable_oldest gha_rows=""
   local -a composite_files=() workflow_files=()
 
   # Composite actions (action.yml / action.yaml anywhere in the repository) pin their steps' actions
@@ -8452,15 +8457,16 @@ gha_outdated() {
         log "[github-actions] Could not resolve ${action}@${new_ref} to a commit SHA — skipping."
         continue
       fi
-      printf '%s\t%s\t%s # %s\n' \
-        "$action" "${oldest_sha_by_action[$action]}" "$new_sha" "$new_ref"
+      gha_rows+="$(printf '%s\t%s\t%s # %s' \
+        "$action" "${oldest_sha_by_action[$action]}" "$new_sha" "$new_ref")"$'\n'
     else
-      printf '%s\t%s\t%s\n' "$action" "$oldest_ref" "$new_ref"
+      gha_rows+="$(printf '%s\t%s\t%s' "$action" "$oldest_ref" "$new_ref")"$'\n'
     fi
   done
+  printf '%s' "$gha_rows"
   # `rev:` pins of a .pre-commit-config.yaml are GitHub tags too: same picker, same age gate, and
   # they ride the GitHub Actions rows so every update path bumps them (#918).
-  precommit_outdated "$scan_root"
+  precommit_outdated "$scan_root" "$gha_rows"
 }
 
 # _gha_ere_escape <text>
@@ -8641,25 +8647,51 @@ _precommit_config_files() {
   done
 }
 
+# _precommit_awk_prelude
+# Prints the awk functions both pre-commit parsers share: the GitHub slug of a `repo:` value (the
+# host must be exactly github.com, over https, ssh or scp form) and the repo-item boundary (a dash
+# line at the indentation of the first item of `repos:` starts a new item and clears the slug, so a
+# `repo:` that is not the first key of its item is still tied to its own item).
+_precommit_awk_prelude() {
+  cat <<'AWK'
+  function slug_of(v,   h, rest, parts) {
+    sub(/[[:space:]]*#.*/, "", v)
+    gsub(/["\047]/, "", v)
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+    if (v ~ /^(https?:\/\/|ssh:\/\/git@|git@)github\.com[\/:]/) {
+      rest = v
+      sub(/^(https?:\/\/|ssh:\/\/git@|git@)github\.com[\/:]/, "", rest)
+      sub(/\.git$/, "", rest)
+      sub(/\/+$/, "", rest)
+      split(rest, parts, "/")
+      if (parts[1] != "" && parts[2] != "" && parts[3] == "") return parts[1] "/" parts[2]
+    }
+    return ""
+  }
+  function boundary(line,   ind) {
+    if (line ~ /^[[:space:]]*-([[:space:]]|$)/) {
+      match(line, /^[[:space:]]*/)
+      ind = RLENGTH
+      if (item_indent < 0) item_indent = ind
+      if (ind == item_indent) return 1
+    }
+    return 0
+  }
+AWK
+}
+
 # _precommit_rev_rows <file>
 # Prints `<owner/repo><TAB><rev><TAB><comment>` for every `repo:` entry on github.com with a `rev:`
 # (the comment is the text after `#`, trimmed; `local` / `meta` repos and non-GitHub hosts are
 # not listed).
 _precommit_rev_rows() {
-  awk '
+  awk "$(_precommit_awk_prelude)"'
+    BEGIN { item_indent = -1; slug = "" }
+    boundary($0) { slug = "" }
     /^[[:space:]]*-?[[:space:]]*repo:[[:space:]]*/ {
       v = $0
       sub(/^[^:]*:[[:space:]]*/, "", v)
-      sub(/[[:space:]]*#.*/, "", v)
-      gsub(/["\047]/, "", v)
-      slug = ""
-      if (v ~ /github\.com[\/:]/) {
-        sub(/.*github\.com[\/:]/, "", v)
-        sub(/\.git$/, "", v)
-        sub(/\/+$/, "", v)
-        split(v, p, "/")
-        if (p[1] != "" && p[2] != "") slug = p[1] "/" p[2]
-      }
+      slug = slug_of(v)
       next
     }
     slug != "" && /^[[:space:]]*rev:[[:space:]]*/ {
@@ -8687,6 +8719,7 @@ _precommit_rev_rows() {
 # touched. A repository pinned at several revs reports the oldest one (#918).
 precommit_outdated() {
   local -r scan_root="${1:-$dir}"
+  local -r action_rows="${2:-}"
   local -a slug_order=()
   local -A oldest_ver=() oldest_sha=()
   local config_file slug rev comment version sha sortable_new sortable_old new_ref new_sha
@@ -8727,6 +8760,14 @@ precommit_outdated() {
     version="${oldest_ver[$slug]}"
     new_ref="$(_gha_pick_eligible_new_ref "$slug" "$version" 2>/dev/null || true)"
     [[ -n "$new_ref" ]] || continue
+    # The same repository is also a `uses:` row at another version: one package branch can carry
+    # one version, so the pre-commit pin waits for the next run (at the same version the action
+    # row's patch moves it too).
+    if grep -q "^${slug}"$'\t' <<<"$action_rows" \
+        && ! grep -qF "${slug}"$'\t'"${version}"$'\t' <<<"$action_rows"; then
+      log "[pre-commit] ${slug} is also pinned as an action at another version — leaving the rev for the next run."
+      continue
+    fi
     if [[ -n "${oldest_sha[$slug]}" ]]; then
       new_sha="$(_gha_resolve_tag_commit_sha "$slug" "$new_ref" 2>/dev/null || true)"
       if [[ -z "$new_sha" ]]; then
@@ -8768,21 +8809,14 @@ precommit_patch_pins() {
 
   while IFS= read -r config_file; do
     tmp_file="$(mktemp "${config_file}.XXXXXX")"
-    awk -v slug="$slug" -v cur="$cur_ver" -v newver="$new_ver" -v newsha="$new_sha" '
+    awk -v slug="$slug" -v cur="$cur_ver" -v newver="$new_ver" -v newsha="$new_sha" "$(_precommit_awk_prelude)"'
       function strip_v(s) { sub(/^v/, "", s); return s }
+      BEGIN { item_indent = -1; cur_slug = "" }
+      boundary($0) { cur_slug = "" }
       /^[[:space:]]*-?[[:space:]]*repo:[[:space:]]*/ {
         v = $0
         sub(/^[^:]*:[[:space:]]*/, "", v)
-        sub(/[[:space:]]*#.*/, "", v)
-        gsub(/["\047]/, "", v)
-        cur_slug = ""
-        if (v ~ /github\.com[\/:]/) {
-          sub(/.*github\.com[\/:]/, "", v)
-          sub(/\.git$/, "", v)
-          sub(/\/+$/, "", v)
-          split(v, p, "/")
-          cur_slug = p[1] "/" p[2]
-        }
+        cur_slug = slug_of(v)
         print; next
       }
       cur_slug == slug && /^[[:space:]]*rev:[[:space:]]*/ {
@@ -9570,7 +9604,8 @@ batch_update_all() {
     done <<< "$gha_lines_arg"
     run_command "git worktree" git -C "$worktree_path" add .github/workflows/ 2>/dev/null || true
     _gha_stage_composite_changes "$worktree_path"
-    if ! git -C "$worktree_path" diff --cached --quiet -- .github/ ':(glob)**/action.yml' ':(glob)**/action.yaml'; then
+    if ! git -C "$worktree_path" diff --cached --quiet -- .github/ ':(glob)**/action.yml' ':(glob)**/action.yaml' \
+        .pre-commit-config.yaml .pre-commit-config.yml; then
       any_gha=1
     fi
   fi
@@ -12833,13 +12868,15 @@ if [[ "$dry_run" == '1' ]]; then
           gha_sed_plan+=" printf '%s%s\\n' \"\$n\" $(printf '%q' "$gha_sibling_expr");"
         fi
         gha_sed_plan+=" done); [ -z \"\$s\" ] || $(printf '%q' "$gha_gnu_sed") -i -E -e \"\$s\" \"\$f\"; done"
+        # The same rows carry the rev: pins of a root .pre-commit-config.yaml (precommit_patch_pins).
+        gha_sed_plan+="; # and the rev: of ${action} in .pre-commit-config.yaml (${cur_ref} -> ${new_ref}), when it pins it"
         pr_index=$(( pr_index + 1 ))
         print_dry_run_pr_plan \
           "$pr_index" \
           "github-actions/${action}" \
           "$gha_branch" \
           "$gha_commit" \
-          ".github/workflows/ and composite action files" \
+          ".github/workflows/, composite action files and .pre-commit-config.yaml" \
           "${action} ${cur_ref} ${new_ref}" \
           "$gha_sed_plan"
       done <<< "$gha_lines"
