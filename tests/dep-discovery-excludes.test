@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+# Regression tests for test-path and exclude-path handling in dependency discovery (#919).
+#
+# dep-updater used to bump a deliberately vulnerable fixture manifest
+# (tools/skillguard/tests/corpus/vuln-deps/requirements.txt on engage) and commit it. Discovery now
+# skips test fixture directories by default, honors .github/dep-updater.yml and the Dependabot
+# exclude-paths of each entry, and the commit step refuses a staged file in an excluded path.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+# shellcheck disable=SC1091  # library under test
+source "${script_dir}/../scripts/lib/dep-discovery"
+
+script="${script_dir}/../scripts/dep-updater"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+check() {
+  local -r label="$1" got="$2" want="$3"
+  if [[ "$got" == "$want" ]]; then
+    pass_case "$label"
+  else
+    fail_case "$label (expected [$want], got [$got])"
+  fi
+}
+
+# status_of <rules> <path>: "status reason" the classifier gives one path.
+status_of() {
+  printf '%s\n' "$2" | dep_discovery_classify '' 'github-actions npm python-pyproject python-pipfile python-requirements cargo' '' "$1" \
+    | awk -F'\t' '{ print $3 " " $4 }'
+}
+
+printf '\n=== behavioural: default test paths are skipped with a named reason ===\n'
+
+check "a requirements file under tests/corpus is excluded, named for the first test directory" \
+  "$(status_of '' tools/skillguard/tests/corpus/vuln-deps/requirements.txt)" 'excluded test_path_tests'
+check "a Dockerfile under examples is excluded as a test path" \
+  "$(status_of '' examples/app/Dockerfile)" 'excluded test_path_examples'
+check "a manifest under a corpus directory outside tests is excluded as a test path" \
+  "$(status_of '' tools/corpus/x/package.json)" 'excluded test_path_corpus'
+check "a fixtures directory keeps its own reason, whatever the include flag" \
+  "$(status_of '' tests/fixtures/app/Dockerfile)" 'excluded excluded_directory_fixtures'
+check "a composite action named test under .github is not a test path" \
+  "$(status_of '' .github/actions/test/action.yml)" 'scanned '
+check "a root manifest is not affected" "$(status_of '' pyproject.toml)" 'scanned '
+check "a directory merely named like a test word is not excluded" \
+  "$(status_of '' src/contest/Dockerfile)" 'unsupported dockerfile_base_images_not_scanned'
+check "a Cargo workspace member under examples is still scanned" \
+  "$(printf 'examples/demo/Cargo.toml\n' | dep_discovery_classify '' 'cargo' $'m:examples/*' '' | awk -F'\t' '{ print $3 }')" 'scanned'
+
+printf '\n=== behavioural: include rules and --include-tests bring test paths back ===\n'
+
+check "T:include scans a test path again" \
+  "$(status_of $'T:include' examples/app/Dockerfile)" 'unsupported dockerfile_base_images_not_scanned'
+check "an include-paths rule brings back the paths it names" \
+  "$(status_of $'i:tests/keep/**' tests/keep/app/Dockerfile)" 'unsupported dockerfile_base_images_not_scanned'
+check "an include-paths rule leaves other test paths excluded" \
+  "$(status_of $'i:tests/keep/**' tests/other/app/Dockerfile)" 'excluded test_path_tests'
+check "an exclude rule wins over an include rule on the same path" \
+  "$(status_of $'i:tests/**\nx:tests/keep/**' tests/keep/app/Dockerfile)" 'excluded excluded_by_config'
+check "an exclude rule excludes a path outside the test directories" \
+  "$(status_of $'x:services/legacy/**' services/legacy/api/Dockerfile)" 'excluded excluded_by_config'
+check "an exclude rule naming a directory covers everything below it" \
+  "$(status_of $'x:services/legacy' services/legacy/api/Dockerfile)" 'excluded excluded_by_config'
+check "an exclude rule does not touch a sibling directory" \
+  "$(status_of $'x:services/legacy/**' services/new/Dockerfile)" 'unsupported dockerfile_base_images_not_scanned'
+
+printf '\n=== behavioural: the write-path guard ===\n'
+
+guard() { if dep_discovery_path_excluded "$1" "$2"; then printf 'blocked'; else printf 'allowed'; fi; }
+check "the guard blocks a manifest under a default test path" "$(guard '' tests/corpus/requirements.txt)" blocked
+check "the guard blocks an excluded workflow file" "$(guard $'x:.github/workflows/legacy.yml' .github/workflows/legacy.yml)" blocked
+check "the guard allows a workflow no rule names" "$(guard $'x:.github/workflows/legacy.yml' .github/workflows/ci.yml)" allowed
+check "the guard allows a source file under an excluded path, such as a clippy fix" "$(guard $'x:tests/**' tests/integration.rs)" allowed
+check "the guard leaves a fixtures directory to discovery, whose skip no override reaches" "$(guard '' fixtures/app/Dockerfile)" allowed
+check "the guard leaves a build-output path to discovery" "$(guard '' dist/package.json)" allowed
+check "the guard allows a source file under tests, such as a clippy fix" "$(guard '' tests/integration.rs)" allowed
+check "the guard allows a Cargo workspace member under examples" "$(guard '' examples/demo/Cargo.toml)" allowed
+check "the guard blocks an exclude rule on a Cargo manifest" "$(guard $'x:examples/**' examples/demo/Cargo.toml)" blocked
+check "the guard allows a composite action named tests under .github" "$(guard '' .github/actions/tests/action.yml)" allowed
+check "the guard allows a normal path" "$(guard '' web/package.json)" allowed
+check "the guard allows a test path under T:include" "$(guard $'T:include' tests/corpus/requirements.txt)" allowed
+check "the guard allows a test path an include rule names" "$(guard $'i:tests/keep/**' tests/keep/requirements.txt)" allowed
+check "the guard blocks a path an exclude rule names even under T:include" \
+  "$(guard $'T:include\nx:web/**' web/package.json)" blocked
+check "the guard does not block the root file whose name matches a directory glob" "$(guard $'x:tests/**' tests)" allowed
+
+printf '\n=== behavioural: .github/dep-updater.yml and Dependabot exclude-paths ===\n'
+
+cfg_out="$(printf 'exclude-paths:\n  - path: tools/x/tests/**\n    reason: fixture corpus\n  - reason: legacy\n    path: "b/**"\n  - path: noreason\ninclude-paths:\n  - tests/keep/**\n  - path: z/**\n' | dep_discovery_config_rules)"
+check "the config lists each exclude with its reason and each include" \
+  "$(tr '\t' '|' <<<"$cfg_out" | paste -sd';' -)" \
+  'x|tools/x/tests/**|fixture corpus;x|b/**|legacy;x|noreason|;i|tests/keep/**;i|z/**'
+
+db='version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /tools
+    exclude-paths:
+      - "tests/**"
+      - corpus
+    schedule:
+      interval: weekly
+  - directories: [/a, /b]
+    package-ecosystem: npm
+    exclude-paths: ["x/**", y]
+'
+check "Dependabot exclude-paths are listed per directory, block and flow lists alike" \
+  "$(dep_discovery_dependabot_entries excludes <<<"$db" | tr '\t' '|' | paste -sd';' -)" \
+  '/tools|tests/**;/tools|corpus;/a|x/**;/a|y;/b|x/**;/b|y'
+dbq='updates:
+  - package-ecosystem: npm
+    directory: /web
+    exclude-paths: ["legacy]old/**", "a/[bc]/**"]
+  - package-ecosystem: npm
+    directory: /app
+    exclude-paths: [
+      "x]y/**",
+      z/**
+    ]
+'
+check "a bracket inside a quoted or glob item does not end a Dependabot flow list, spanning lines or not" \
+  "$(dep_discovery_dependabot_entries excludes <<<"$dbq" | tr '\t' '|' | paste -sd';' -)" \
+  '/web|legacy]old/**;/web|a/[bc]/**;/app|x]y/**;/app|z/**'
+check "the plain entries output is unchanged by exclude-paths" \
+  "$(dep_discovery_dependabot_entries <<<"$db" | tr '\t' '|' | paste -sd';' -)" 'pip|/tools;npm|/a;npm|/b'
+
+flow_out="$(printf 'exclude-paths: [legacy/**, "old/x"]\ninclude-paths: [tests/keep/**]\n' | dep_discovery_config_rules)"
+ml_out="$(printf 'exclude-paths: [\n  web/**,\n  "legacy,old/**"\n]\ninclude-paths: [x/**]\n' | dep_discovery_config_rules)"
+check "a multi-line flow list and a quoted comma are one rule each" \
+  "$(tr '\t' '|' <<<"$ml_out" | paste -sd';' -)" 'x|web/**|;x|legacy,old/**|;i|x/**'
+br_out="$(printf 'exclude-paths: [src/[ab]/**, "x]y/**"]\n' | dep_discovery_config_rules)"
+check "a glob bracket class and a quoted bracket do not end the flow list" \
+  "$(tr '\t' '|' <<<"$br_out" | paste -sd';' -)" 'x|src/[ab]/**|;x|x]y/**|'
+un_out="$(printf 'exclude-paths: [a/**,\n  b/**\ninclude-paths:\n  - x/**\n' | dep_discovery_config_rules)"
+check "an unterminated flow list keeps what it read and says so" \
+  "$(tr '\t' '|' <<<"$un_out" | paste -sd';' -)" 'x|a/**|;x|b/** include-paths:   - x/**|;e|unterminated flow list in exclude-paths/include-paths'
+check "a flow list in the config yields its rules, excludes with an empty reason" \
+  "$(tr '\t' '|' <<<"$flow_out" | paste -sd';' -)" 'x|legacy/**|;x|old/x|;i|tests/keep/**'
+
+printf '\n=== functional: dep_updater_load_exclude_rules builds the rules ===\n'
+
+repo="${work}/repo"
+mkdir -p "${repo}/.github"
+printf 'exclude-paths:\n  - path: legacy/**\n    reason: frozen\n  - path: nope/**\ninclude-paths:\n  - tests/keep/**\n' >"${repo}/.github/dep-updater.yml"
+runner_exec() { shift; if [[ "${1:-}" == --probe ]]; then shift; fi; if [[ "${1:-}" == -- ]]; then shift; fi; "$@"; }
+# shellcheck disable=SC1090  # each process substitution extracts one function from scripts/dep-updater so the test loads it without running the CLI
+source <(awk '/^dep_updater_load_exclude_rules\(\)/,/^}$/' "$script")
+# shellcheck disable=SC2034  # read by the sourced dep_updater_load_exclude_rules
+include_tests=0
+dep_exclude_rules=""
+load_err="${work}/load.err"
+dep_updater_load_exclude_rules "$repo" worktree "$db" 2>"$load_err"
+rules_text="$(sed "/^$/d" <<<"$dep_exclude_rules" | paste -sd';' -)"
+check "the loader merges the config, include rules and Dependabot excludes into rule lines" "$rules_text" \
+  'x:legacy/**;x:nope/**;i:tests/keep/**;x:tools/tests/**;x:tools/corpus;x:a/x/**;x:a/y;x:b/x/**;x:b/y'
+assert_contains "an exclude with a reason is announced with it" "$(<"$load_err")" \
+  'NOTE: DEP_UPDATER_EXCLUDE_RULE glob=legacy/** reason=frozen'
+assert_contains "an exclude with no reason is reported and still applied" "$(<"$load_err")" \
+  'NOTE: DEP_UPDATER_EXCLUDE_REASON_MISSING glob=nope/**'
+printf 'exclude-paths:\n  - path: /\n    reason: all\n  - path: .\n    reason: all\n' >"${repo}/.github/dep-updater.yml"
+dep_updater_load_exclude_rules "$repo" worktree "" 2>"$load_err"
+check "a root exclude is rejected, never stored as an empty rule" "$(sed '/^$/d' <<<"$dep_exclude_rules")" ''
+assert_contains "a root exclude is named as invalid" "$(<"$load_err")" 'NOTE: DEP_UPDATER_EXCLUDE_RULE_INVALID'
+include_tests=1
+dep_updater_load_exclude_rules "$repo" worktree "" 2>/dev/null
+assert_contains "--include-tests adds the T:include line" "$dep_exclude_rules" 'T:include'
+# shellcheck disable=SC2034  # read by the sourced dep_updater_load_exclude_rules
+include_tests=0
+rm -f "${repo}/.github/dep-updater.yml"
+dep_updater_load_exclude_rules "$repo" worktree "" 2>/dev/null
+check "no config and no Dependabot excludes leave the rules empty" "$dep_exclude_rules" ''
+
+printf '\n=== functional: the commit guard refuses a staged excluded file ===\n'
+
+wt="${work}/wt"
+git init -q "$wt"
+mkdir -p "${wt}/tests/corpus" "${wt}/web"
+printf 'a\n' >"${wt}/tests/corpus/requirements.txt"
+printf 'b\n' >"${wt}/web/package.json"
+git -C "$wt" add -A
+# shellcheck disable=SC2034  # read by the sourced dep_updater_guard_excluded_paths
+worktree_path="$wt"
+# shellcheck disable=SC1090  # each process substitution extracts one function from scripts/dep-updater so the test loads it without running the CLI
+source <(awk '/^dep_updater_guard_excluded_paths\(\)/,/^}$/' "$script")
+# shellcheck disable=SC2317,SC2329  # called from the sourced guard
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+dep_exclude_rules=""
+guard_rc=0
+guard_err="$(dep_updater_guard_excluded_paths 2>&1)" || guard_rc=$?
+check "the guard fails when a staged file is under a test path" "$guard_rc" '1'
+assert_contains "the guard names the staged path" "$guard_err" 'EXCLUDED_PATH_CHANGED paths=tests/corpus/requirements.txt'
+git_dir_save="$wt"
+worktree_path="${work}/not-a-repo"
+mkdir -p "$worktree_path"
+guard_rc=0
+guard_err="$(GIT_CEILING_DIRECTORIES="$work" dep_updater_guard_excluded_paths 2>&1)" || guard_rc=$?
+check "the guard fails when it cannot list the staged files" "$guard_rc" '1'
+assert_contains "the failure is named" "$guard_err" 'EXCLUDED_PATH_CHECK_FAILED'
+worktree_path="$git_dir_save"
+git -C "$wt" reset -q -- tests/corpus/requirements.txt
+guard_rc=0
+dep_updater_guard_excluded_paths >/dev/null 2>&1 || guard_rc=$?
+check "the guard passes when only a normal file is staged" "$guard_rc" '0'
+
+printf '\n=== functional: scanners and ecosystem detection honor the rules ===\n'
+
+# shellcheck disable=SC1090  # each process substitution extracts one function from scripts/dep-updater so the test loads it without running the CLI
+source <(awk '/^dep_runner_git_c_stdout\(\)/,/^}$/' "$script")
+# shellcheck disable=SC2317,SC2329  # called from the sourced npm helper
+runner_exec_stdout() { runner_exec "$@"; }
+# shellcheck disable=SC1090  # each process substitution extracts one function from scripts/dep-updater so the test loads it without running the CLI
+source <(awk '/^npm_nested_manifest_dirs\(\)/,/^}$/' "$script")
+# shellcheck disable=SC1090  # each process substitution extracts one function from scripts/dep-updater so the test loads it without running the CLI
+source <(awk '/^dep_updater_drop_excluded_ecosystems\(\)/,/^}$/' "$script")
+nrepo="${work}/nrepo"
+mkdir -p "${nrepo}/examples/app" "${nrepo}/web" "${nrepo}/legacy/ui"
+printf '{}\n' | tee "${nrepo}/examples/app/package.json" "${nrepo}/web/package.json" "${nrepo}/legacy/ui/package.json" >/dev/null
+nested() { npm_nested_manifest_dirs "$nrepo" worktree 2>/dev/null | sort | paste -sd, -; }
+git -C "$nrepo" init -q
+git -C "$nrepo" add -A
+dep_exclude_rules=""
+check "the nested npm scan skips a project under examples by default" "$(nested)" 'legacy/ui,web'
+dep_exclude_rules=$'T:include\n'
+check "the nested npm scan lists it again under --include-tests" "$(nested)" 'examples/app,legacy/ui,web'
+dep_exclude_rules=$'x:legacy/**\n'
+check "the nested npm scan skips a project an exclude rule names" "$(nested)" 'web'
+# shellcheck disable=SC2034  # read by the sourced dep_updater_drop_excluded_ecosystems
+npm_project_prefix=''
+# The repository the drop looks at: every manifest and lockfile except requirements.txt exists.
+# shellcheck disable=SC2317,SC2329  # called from the sourced dep_updater_drop_excluded_ecosystems
+_repo_file_exists() { [[ "$1" != requirements.txt && "$1" != package-lock.json ]]; }
+has_npm=1; has_rust=1; py_tool=uv
+dep_exclude_rules=$'x:package.json\nx:pyproject.toml\nx:Cargo.toml\n'
+dep_updater_drop_excluded_ecosystems 2>"${work}/drop.err"
+check "excluded root manifests drop their ecosystems" "${has_npm}${has_rust}${py_tool:-none}" '00none'
+assert_contains "each dropped ecosystem is named" "$(<"${work}/drop.err")" 'NOTE: DEP_UPDATER_ECOSYSTEM_EXCLUDED ecosystem=python path=pyproject.toml'
+has_npm=1; has_rust=1; py_tool=uv
+dep_exclude_rules=$'x:uv.lock\n'
+dep_updater_drop_excluded_ecosystems 2>/dev/null
+check "an excluded lockfile drops its ecosystem too" "${has_npm}${has_rust}${py_tool:-none}" '11none'
+has_npm=1; has_rust=1; py_tool=uv
+dep_exclude_rules=$'x:requirements.txt\nx:package-lock.json\n'
+dep_updater_drop_excluded_ecosystems 2>/dev/null
+check "an excluded file that does not exist drops nothing" "${has_npm}${has_rust}${py_tool:-none}" '11uv'
+has_npm=1; has_rust=1; py_tool=pip
+dep_exclude_rules=$'x:pyproject.toml\n'
+dep_updater_drop_excluded_ecosystems 2>/dev/null
+check "a pip project drops on an excluded pyproject.toml as well" "${has_npm}${has_rust}${py_tool:-none}" '11none'
+has_npm=1; has_rust=1; py_tool=uv
+dep_exclude_rules=""
+dep_updater_drop_excluded_ecosystems 2>/dev/null
+check "no rules drop nothing" "${has_npm}${has_rust}${py_tool}" '11uv'
+
+printf '\n=== static: the wiring ===\n'
+
+detect_body="$(awk '/^detect_ecosystem\(\)/,/^}$/' "$script")"
+rules_line="$(grep -nF 'dep_updater_load_exclude_rules_for_repo' <<<"$detect_body" | head -n1 | cut -d: -f1)"
+# shellcheck disable=SC2016  # the patterns are literal source text, not expansions
+npm_line="$(grep -nF 'npm_select_nested_project "$dir"' <<<"$detect_body" | head -n1 | cut -d: -f1)"
+# shellcheck disable=SC2016  # the patterns are literal source text, not expansions
+gha_line="$(grep -nF '_gha_composite_action_files "$dir"' <<<"$detect_body" | head -n1 | cut -d: -f1)"
+if [[ -n "$rules_line" && -n "$npm_line" && -n "$gha_line" && "$rules_line" -lt "$npm_line" && "$rules_line" -lt "$gha_line" ]]; then
+  pass_case "the exclude rules load before the npm selection and the composite-action probe"
+else
+  fail_case "the rules must load first (rules=$rules_line npm=$npm_line gha=$gha_line)"
+fi
+assert_contains "the batch --all child gets --include-tests" "$(cat "$script")" "child_args+=(--include-tests)"
+# The real scan helpers, against a tree: a composite action under a test path or one a rule names is left out.
+# shellcheck disable=SC1090  # each process substitution extracts one function from scripts/dep-updater so the test loads it without running the CLI
+source <(awk '/^_gha_composite_action_files\(\)/,/^}$/' "$script")
+# shellcheck disable=SC1090  # each process substitution extracts one function from scripts/dep-updater so the test loads it without running the CLI
+source <(awk '/^_gha_composite_prune_args\(\)/,/^}$/' "$script")
+# shellcheck disable=SC1090  # each process substitution extracts one function from scripts/dep-updater so the test loads it without running the CLI
+source <(awk '/^_gha_drop_excluded_workflows\(\)/,/^}$/' "$script")
+croot="${work}/croot"
+mkdir -p "${croot}/.github/actions/setup" "${croot}/tests/demo" "${croot}/legacy/act" "${croot}/.github/workflows"
+printf 'a\n' | tee "${croot}/.github/actions/setup/action.yml" "${croot}/tests/demo/action.yml" "${croot}/legacy/act/action.yml" >/dev/null
+printf 'w\n' | tee "${croot}/.github/workflows/ci.yml" "${croot}/.github/workflows/old.yml" >/dev/null
+composites() { _gha_composite_action_files "$croot" | sed "s|${croot}/||" | paste -sd, -; }
+dep_exclude_rules=""
+check "the composite scan skips an action under tests by default" "$(composites)" '.github/actions/setup/action.yml,legacy/act/action.yml'
+dep_exclude_rules=$'T:include\n'
+check "the composite scan finds it again under --include-tests" "$(composites)" '.github/actions/setup/action.yml,legacy/act/action.yml,tests/demo/action.yml'
+dep_exclude_rules=$'x:legacy/**\n'
+check "the composite scan skips an action an exclude rule names" "$(composites)" '.github/actions/setup/action.yml'
+dep_exclude_rules=$'x:.github/workflows/old.yml\n'
+check "the workflow filter drops an excluded workflow and keeps the others" \
+  "$(printf '%s\n' "${croot}/.github/workflows/ci.yml" "${croot}/.github/workflows/old.yml" | _gha_drop_excluded_workflows | sed "s|${croot}/||" | paste -sd, -)" '.github/workflows/ci.yml'
+dep_exclude_rules=""
+
+# An invalid DEP_UPDATER_INCLUDE_TESTS stops the run before anything is scanned.
+inc_rc=0
+inc_out="$(DEP_UPDATER_INCLUDE_TESTS=true bash "$script" --dir "$work" --dry-run 2>&1)" || inc_rc=$?
+assert_contains "DEP_UPDATER_INCLUDE_TESTS=true is rejected with a clear error" "$inc_out" 'DEP_UPDATER_INCLUDE_TESTS must be 0 or 1'
+check "an invalid DEP_UPDATER_INCLUDE_TESTS exits non-zero" "$([[ "$inc_rc" -ne 0 ]] && printf nonzero || printf zero)" 'nonzero'
+
+wf_body="$(awk '/^_gha_drop_excluded_workflows\(\)/,/^}$/' "$script")"
+assert_contains "workflow files are filtered through the exclude rules" "$wf_body" 'dep_discovery_path_excluded'
+assert_contains "the workflow scan drops excluded files" "$(cat "$script")" '_gha_drop_excluded_workflows)'
+assert_contains "an invalid DEP_UPDATER_INCLUDE_TESTS is an error" "$(cat "$script")" 'DEP_UPDATER_INCLUDE_TESTS must be 0 or 1'
+sync_body="$(awk '/^sync_worktree_to_origin_main_for_scan\(\)/,/^}$/' "$script")"
+# shellcheck disable=SC2016  # the needle is literal source text, not an expansion
+reload_call='dep_updater_load_exclude_rules_for_repo "$worktree_path" worktree'
+reset_line="$(grep -nF 'reset --hard' <<<"$sync_body" | head -n1 | cut -d: -f1)"
+reload_line="$(grep -nF "$reload_call" <<<"$sync_body" | head -n1 | cut -d: -f1)"
+if [[ -n "$reset_line" && -n "$reload_line" && "$reload_line" -gt "$reset_line" ]]; then
+  pass_case "the exclude rules are read again from the scan tree after it syncs to origin/main"
+else
+  fail_case "the rules must reload after the sync (reset=$reset_line reload=$reload_line)"
+fi
+reload_text="$(grep -F "$reload_call" <<<"$sync_body" | head -n1)"
+if [[ "$reload_text" == *'2>/dev/null'* ]]; then
+  fail_case "the reload must print its notes so a new rule is reported"
+else
+  pass_case "the reload prints its notes so a new rule is reported"
+fi
+commit_body="$(awk '/^_worktree_commit\(\)/,/^}$/' "$script")"
+assert_contains "every commit goes through the excluded-path guard" "$commit_body" 'dep_updater_guard_excluded_paths'
+discover_body="$(awk '/^dep_updater_discover_places\(\)/,/^}$/' "$script")"
+# shellcheck disable=SC2016  # the pattern is literal source text, not an expansion
+assert_contains "the classifier receives the exclude rules" "$discover_body" '"$workspace_spec" "${dep_exclude_rules:-}"'
+assert_contains "the usage names --include-tests" "$(cat "$script")" '--include-tests   Scan and bump manifests'
+test_summary

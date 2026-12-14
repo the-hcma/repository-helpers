@@ -14,12 +14,17 @@
 #   directory, which is never touched: reason excluded_directory_<name>) or `unsupported` (found, not
 #   handled yet; the reason names why). <enabled-kinds> is a space-separated subset of: github-actions npm python-pyproject
 #   python-pipfile python-requirements cargo; left out, every kind counts as enabled.
+#   <rules> (optional 4th argument, see dep_discovery_rules_match) holds `x:<glob>` exclude lines
+#   (reason excluded_by_config), `i:<glob>` include lines and a `T:include` line. A file under a
+#   tests, test, corpus or examples directory is `excluded` (reason test_path_<name>) unless a rule
+#   includes it, `T:include` is set, or it is a Cargo workspace member; an `x:` line always wins.
 #   <workspace-spec> is the output of dep_discovery_cargo_workspace_spec for the root Cargo.toml
 #   (`m:<glob>` / `x:<glob>` lines): a nested Cargo.toml is a workspace member, and so scanned (or
 #   skipped when cargo is not enabled), only when it matches a members glob and no exclude glob. Only paths under node_modules,
 #   .git and .worktrees are dropped without a row.
 #
-# dep_discovery_dependabot_entries
+# dep_discovery_dependabot_entries [excludes]
+#   with `excludes`: `directory <TAB> glob` per `exclude-paths` item of each entry directory.
 #   stdin: the text of dependabot.yml. stdout: `ecosystem <TAB> directory` per configured directory,
 #   whatever the key order inside an `updates` item and whether `directories` is a block or a flow
 #   list.
@@ -35,7 +40,8 @@ dep_discovery_classify() {
   local -r dd_prefix="${1:-}"
   local -r dd_enabled=" ${2-github-actions npm python-pyproject python-pipfile python-requirements cargo} "
   local -r dd_ws="${3:-}"
-  local dd_ws_line dd_member
+  local -r dd_rules="${4:-}"
+  local dd_ws_line dd_member dd_testpart dd_config_excluded
   local -a dd_parts=()
 
   while IFS= read -r dd_path; do
@@ -51,6 +57,7 @@ dep_discovery_classify() {
     fi
     dd_skip=0
     dd_excluded=""
+    dd_testpart=""
     if [[ "$dd_parent" != "." ]]; then
       IFS=/ read -ra dd_parts <<<"$dd_parent"
       for dd_part in "${dd_parts[@]}"; do
@@ -60,6 +67,9 @@ dep_discovery_classify() {
             dd_skip=1 ;;
           vendor|dist|build|coverage|tmp|out|fixtures|__fixtures__|testdata)
             if [[ -z "$dd_excluded" ]]; then dd_excluded="$dd_part"; fi ;;
+          tests|test|corpus|examples)
+            # Under .github (an action named `test`) the name is the project's own, not a fixture.
+            if [[ -z "$dd_testpart" && "$dd_path" != .github/* ]]; then dd_testpart="$dd_part"; fi ;;
         esac
       done
     fi
@@ -150,9 +160,25 @@ dep_discovery_classify() {
         esac ;;
     esac
     [[ -n "$dd_kind" ]] || continue
-    if [[ -n "$dd_excluded" ]]; then
+    dd_config_excluded=0
+    if dep_discovery_rules_match "$dd_rules" x "$dd_path"; then dd_config_excluded=1; fi
+    if (( dd_config_excluded == 0 )) && [[ -n "$dd_testpart" ]]; then
+      # A test path is skipped unless the run includes tests, an include-paths rule names it, or it
+      # is a Cargo workspace member (the project declares it, so cargo bumps it with the root).
+      if [[ "$dd_rules" == *$'T:include'* ]] || dep_discovery_rules_match "$dd_rules" i "$dd_path" \
+          || [[ "$dd_kind" == 'cargo' && "$dd_status" == 'scanned' && "$dd_parent" != "." ]]; then
+        dd_testpart=""
+      fi
+    fi
+    if (( dd_config_excluded == 1 )); then
+      dd_status="excluded"
+      dd_reason="excluded_by_config"
+    elif [[ -n "$dd_excluded" ]]; then
       dd_status="excluded"
       dd_reason="excluded_directory_${dd_excluded}"
+    elif [[ -n "$dd_testpart" ]]; then
+      dd_status="excluded"
+      dd_reason="test_path_${dd_testpart}"
     elif [[ "$dd_status" == 'scanned' && "$dd_enabled" != *" ${dd_token} "* ]]; then
       dd_status="skipped"
       dd_reason="not_read_by_this_run"
@@ -193,7 +219,7 @@ dep_discovery_cargo_workspace_spec() {
 # before `package-ecosystem:`). Only keys at the item's own indentation count (a group may have a
 # nested `package-ecosystem:` key), values keep inner spaces, and a flow list may span lines.
 dep_discovery_dependabot_entries() {
-  awk '
+  awk -v mode="${1:-entries}" '
     function trim(t) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", t); return t }
     function unq(t) {
       t = trim(t)
@@ -260,6 +286,11 @@ dep_discovery_dependabot_entries() {
         k = unq(substr(parts[j], 1, c - 1))
         v = trim(substr(parts[j], c + 1))
         if (k == "package-ecosystem") eco = unq(v)
+        else if (k == "exclude-paths" && v ~ /^\[/) {
+          sub(/^\[/, "", v); sub(/\][[:space:]]*$/, "", v)
+          m = split_top(v, items)
+          for (c = 1; c <= m; c++) { if (unq(items[c]) != "") exs[++ne] = unq(items[c]) }
+        }
         else if (k == "directory" && unq(v) != "") dirs[++nd] = unq(v)
         else if (k == "directories" && v ~ /^\[/) {
           sub(/^\[/, "", v); sub(/\][[:space:]]*$/, "", v)
@@ -268,16 +299,37 @@ dep_discovery_dependabot_entries() {
         }
       }
     }
+    # Index of the `]` that closes a flow list: one inside quotes or a glob bracket class does not count.
+    function flow_close(t,   i, c, q, d) {
+      q = ""; d = 0
+      for (i = 1; i <= length(t); i++) {
+        c = substr(t, i, 1)
+        if (q != "") { if (c == q) q = ""; continue }
+        if (c == "\"" || c == "\047") { q = c; continue }
+        if (c == "[") d++
+        else if (c == "]") { if (d == 0) return i; d-- }
+      }
+      return 0
+    }
     function val(t) { sub(/^[^:]*:[[:space:]]*/, "", t); return unq(t) }
     function add_flow(t,   n, parts, i, v) {
       n = split_top(t, parts)
-      for (i = 1; i <= n; i++) { v = unq(parts[i]); if (v != "") dirs[++nd] = v }
-    }
-    function flush(   i) {
-      if (eco != "") {
-        for (i = 1; i <= nd; i++) print eco "\t" dirs[i]
+      for (i = 1; i <= n; i++) {
+        v = unq(parts[i])
+        if (v == "") continue
+        if (flow_ex) exs[++ne] = v
+        else dirs[++nd] = v
       }
-      eco = ""; nd = 0; in_dirs = 0; in_flow = 0; in_map = 0; pend = 0
+    }
+    function flush(   i, j) {
+      if (eco != "") {
+        if (mode == "excludes") {
+          for (i = 1; i <= nd; i++) for (j = 1; j <= ne; j++) print dirs[i] "\t" exs[j]
+        } else {
+          for (i = 1; i <= nd; i++) print eco "\t" dirs[i]
+        }
+      }
+      eco = ""; nd = 0; ne = 0; in_dirs = 0; in_ex = 0; flow_ex = 0; in_flow = 0; in_map = 0; pend = 0
     }
     BEGIN { base = -1; key_ind = -1 }
     { line = norm_key(strip_comment($0)) }
@@ -328,30 +380,46 @@ dep_discovery_dependabot_entries() {
       next
     }
     in_flow {
-      if (index(line, "]") > 0) {
-        add_flow(substr(line, 1, index(line, "]") - 1))
-        in_flow = 0
+      if (flow_close(line) > 0) {
+        add_flow(substr(line, 1, flow_close(line) - 1))
+        in_flow = 0; flow_ex = 0
       } else {
         add_flow(line)
       }
       next
     }
-    in_dirs && line ~ /^[[:space:]]*-[[:space:]]/ {
+    (in_dirs || in_ex) && line ~ /^[[:space:]]*-[[:space:]]/ {
       item = line
       sub(/^[[:space:]]*-[[:space:]]*/, "", item)
-      dirs[++nd] = unq(item)
+      if (in_ex) exs[++ne] = unq(item)
+      else dirs[++nd] = unq(item)
       next
     }
     cur != key_ind { next }
-    line ~ /^[[:space:]]*package-ecosystem:/ { eco = val(line); in_dirs = 0; next }
-    line ~ /^[[:space:]]*directory:/ { dirs[++nd] = val(line); in_dirs = 0; next }
+    line ~ /^[[:space:]]*package-ecosystem:/ { eco = val(line); in_dirs = 0; in_ex = 0; next }
+    line ~ /^[[:space:]]*directory:/ { dirs[++nd] = val(line); in_dirs = 0; in_ex = 0; next }
+    line ~ /^[[:space:]]*exclude-paths:/ {
+      rest = line
+      sub(/^[^:]*:[[:space:]]*/, "", rest)
+      in_dirs = 0; in_ex = 0
+      if (rest ~ /^\[/) {
+        sub(/^\[/, "", rest)
+        flow_ex = 1
+        if (flow_close(rest) > 0) { add_flow(substr(rest, 1, flow_close(rest) - 1)); flow_ex = 0 }
+        else { add_flow(rest); in_flow = 1 }
+      } else {
+        in_ex = 1
+      }
+      next
+    }
     line ~ /^[[:space:]]*directories:/ {
+      in_ex = 0; flow_ex = 0
       rest = line
       sub(/^[^:]*:[[:space:]]*/, "", rest)
       if (rest ~ /^\[/) {
         sub(/^\[/, "", rest)
-        if (index(rest, "]") > 0) {
-          add_flow(substr(rest, 1, index(rest, "]") - 1))
+        if (flow_close(rest) > 0) {
+          add_flow(substr(rest, 1, flow_close(rest) - 1))
         } else {
           add_flow(rest)
           in_flow = 1
@@ -362,7 +430,7 @@ dep_discovery_dependabot_entries() {
       }
       next
     }
-    line ~ /^[[:space:]]*[A-Za-z_-]+:/ { in_dirs = 0 }
+    line ~ /^[[:space:]]*[A-Za-z_-]+:/ { in_dirs = 0; in_ex = 0 }
     END { flush() }
   '
 }
@@ -521,4 +589,190 @@ dep_discovery_crosscheck() {
       printf 'orphan\t%s\t%s\n' "$dd_entry_eco" "$dd_norm"
     fi
   done <"$dd_entries"
+}
+
+# dep_discovery_glob_matches <glob> <repo-relative-path>
+# Dependabot `exclude-paths` syntax (`*` within a segment, `**` across segments). A glob that names a
+# directory also covers everything below it.
+dep_discovery_glob_matches() {
+  local -r dd_g_glob="$1"
+  local dd_g_path="$2"
+  while :; do
+    if dep_discovery_dir_matches "$dd_g_glob" "$dd_g_path"; then return 0; fi
+    [[ "$dd_g_path" == */* ]] || return 1
+    dd_g_path="${dd_g_path%/*}"
+  done
+}
+
+# dep_discovery_rules_match <rules-text> <x|i> <repo-relative-path>
+# Succeeds when a `<x|i>:<glob>` line of the rules text matches the path.
+dep_discovery_rules_match() {
+  local -r dd_r_rules="$1" dd_r_kind="$2" dd_r_path="$3"
+  local dd_r_line
+  [[ -n "$dd_r_rules" ]] || return 1
+  while IFS= read -r dd_r_line; do
+    case "$dd_r_line" in
+      "${dd_r_kind}:"?*)
+        if dep_discovery_glob_matches "${dd_r_line#?:}" "$dd_r_path"; then return 0; fi ;;
+    esac
+  done <<<"$dd_r_rules"
+  return 1
+}
+
+# dep_discovery_is_dependency_file <repo-relative-path>
+# Succeeds for a manifest, lockfile, Dockerfile, Compose file, workflow, composite action or
+# pre-commit config.
+# The guard only ever looks at these: a source file (a clippy fix in tests/*.rs) is not one.
+dep_discovery_is_dependency_file() {
+  case "$1" in .github/workflows/*.yml|.github/workflows/*.yaml) return 0 ;; esac
+  case "${1##*/}" in
+    package.json|package-lock.json|npm-shrinkwrap.json|pnpm-lock.yaml|yarn.lock|pyproject.toml|uv.lock) ;;
+    poetry.lock|Pipfile|Pipfile.lock|requirements*.txt|setup.py|setup.cfg|action.yml|action.yaml) ;;
+    Cargo.toml|Cargo.lock) ;;
+    Dockerfile|Dockerfile.*|*.Dockerfile|docker-compose*.yml|docker-compose*.yaml|compose*.yml|compose*.yaml) ;;
+    .pre-commit-config.yaml|.pre-commit-config.yml|.tool-versions|.nvmrc|.python-version) ;;
+    *) return 1 ;;
+  esac
+}
+
+# dep_discovery_path_is_default_test <repo-relative-path>
+# Succeeds for a dependency file under a tests, test, corpus or examples directory. A Cargo.toml or
+# Cargo.lock is exempt, because cargo only edits a workspace member the project itself declares.
+# Directories discovery always skips (fixtures, testdata, build output) are never reached by a scan,
+# so the guard leaves them alone and no override applies to them.
+dep_discovery_path_is_default_test() {
+  local dd_t_part
+  local -a dd_t_parts=()
+  [[ "$1" == */* ]] || return 1
+  [[ "$1" != .github/* ]] || return 1
+  dep_discovery_is_dependency_file "$1" || return 1
+  case "${1##*/}" in Cargo.toml|Cargo.lock) return 1 ;; esac
+  IFS=/ read -ra dd_t_parts <<<"${1%/*}"
+  for dd_t_part in "${dd_t_parts[@]}"; do
+    case "$dd_t_part" in
+      tests|test|corpus|examples) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# dep_discovery_path_excluded <rules-text> <repo-relative-path>
+# The write-path guard: succeeds (the path must not be changed) when it is a dependency file that an
+# `x:` rule matches, or one under a default test directory that no `i:` rule and no `T:include` line
+# brings back.
+dep_discovery_path_excluded() {
+  local -r dd_e_rules="$1" dd_e_path="$2"
+  dep_discovery_is_dependency_file "$dd_e_path" || return 1
+  if dep_discovery_rules_match "$dd_e_rules" x "$dd_e_path"; then return 0; fi
+  [[ "$dd_e_rules" != *$'T:include'* ]] || return 1
+  dep_discovery_path_is_default_test "$dd_e_path" || return 1
+  if dep_discovery_rules_match "$dd_e_rules" i "$dd_e_path"; then return 1; fi
+  return 0
+}
+
+# dep_discovery_config_rules
+# stdin: the text of .github/dep-updater.yml. stdout: `x<TAB>glob<TAB>reason` per `exclude-paths`
+# item and `i<TAB>glob` per `include-paths` item. An item is `- path: <glob>` plus `reason: <text>`
+# (any key order), or a bare `- <glob>` for include-paths. A flow list that never closes prints
+# `e<TAB>message` after the rules it did read. An exclude item with no reason prints an
+# empty reason; the caller reports it and still applies it (an exclusion fails safe).
+dep_discovery_config_rules() {
+  awk '
+    function trim(t) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", t); return t }
+    function unq(t) {
+      t = trim(t)
+      if (t ~ /^".*"$/ || t ~ /^\047.*\047$/) t = substr(t, 2, length(t) - 2)
+      return t
+    }
+    function strip_comment(t,   i, c, q) {
+      q = ""
+      for (i = 1; i <= length(t); i++) {
+        c = substr(t, i, 1)
+        if (q != "") { if (c == q) q = "" }
+        else if (c == "\"" || c == "\047") q = c
+        else if (c == "#" && (i == 1 || substr(t, i - 1, 1) ~ /[[:space:]]/)) { t = substr(t, 1, i - 1); break }
+      }
+      return t
+    }
+    # Index of the `]` that closes the flow list, 0 when it is not closed yet: a `]` inside quotes or
+    # inside a glob bracket class (`src/[ab]/**`) does not count.
+    function flow_end(t,   i, c, q, d) {
+      q = ""; d = 0
+      for (i = 1; i <= length(t); i++) {
+        c = substr(t, i, 1)
+        if (q != "") { if (c == q) q = ""; continue }
+        if (c == "\"" || c == "\047") { q = c; continue }
+        if (c == "[") d++
+        else if (c == "]") { if (d == 0) return i; d-- }
+      }
+      return 0
+    }
+    # Splits at commas outside quotes, up to the closing bracket, and prints one rule per item.
+    function emit_flow(   i, c, q, cur, body) {
+      body = acc
+      if (flow_end(acc) > 0) body = substr(acc, 1, flow_end(acc) - 1)
+      q = ""; cur = ""
+      for (i = 1; i <= length(body); i++) {
+        c = substr(body, i, 1)
+        if (q != "") { if (c == q) q = ""; cur = cur c; continue }
+        if (c == "\"" || c == "\047") { q = c; cur = cur c; continue }
+        if (c == ",") { path = unq(cur); if (path != "") flush_flow(); cur = ""; continue }
+        cur = cur c
+      }
+      path = unq(cur); if (path != "") flush_flow()
+      path = ""; acc = ""
+    }
+    function flush_flow() {
+      if (sect == "x") print "x\t" path "\t"
+      else if (sect == "i") print "i\t" path
+    }
+    function flush() {
+      if (path != "") {
+        if (sect == "x") print "x\t" path "\t" reason
+        else if (sect == "i") print "i\t" path
+      }
+      path = ""; reason = ""
+    }
+    { line = strip_comment($0) }
+    line ~ /^[[:space:]]*$/ { next }
+    in_flow {
+      acc = acc " " line
+      if (flow_end(acc) > 0) { in_flow = 0; emit_flow() }
+      next
+    }
+    line ~ /^[^[:space:]-]/ {
+      flush()
+      sect = ""
+      if (line ~ /^exclude-paths:/) sect = "x"
+      else if (line ~ /^include-paths:/) sect = "i"
+      rest = line
+      sub(/^[^:]*:[[:space:]]*/, "", rest)
+      if (sect != "" && rest ~ /^\[/) {
+        # A flow list: `exclude-paths: [a/**, b]`, possibly over several lines. It has no room for
+        # a reason.
+        sub(/^\[/, "", rest)
+        acc = rest
+        in_flow = (flow_end(acc) == 0)
+        if (!in_flow) emit_flow()
+      }
+      next
+    }
+    sect == "" { next }
+    line ~ /^[[:space:]]*-[[:space:]]*/ {
+      flush()
+      item = line
+      sub(/^[[:space:]]*-[[:space:]]*/, "", item)
+      if (item ~ /^path:/) { sub(/^path:[[:space:]]*/, "", item); path = unq(item) }
+      else if (item ~ /^reason:/) { sub(/^reason:[[:space:]]*/, "", item); reason = unq(item) }
+      else if (item !~ /^[A-Za-z_-]+:/) path = unq(item)
+      next
+    }
+    line ~ /^[[:space:]]+path:/ { sub(/^[[:space:]]+path:[[:space:]]*/, "", line); path = unq(line); next }
+    line ~ /^[[:space:]]+reason:/ { sub(/^[[:space:]]+reason:[[:space:]]*/, "", line); reason = unq(line); next }
+    END {
+      # A flow list that never closes: keep what was read (fail safe) and say so.
+      if (in_flow) { emit_flow(); print "e\tunterminated flow list in exclude-paths/include-paths" }
+      flush()
+    }
+  '
 }
