@@ -8757,12 +8757,14 @@ _precommit_patch_awk_program() {
   cat <<'AWK'
   function strip_v(s) { sub(/^v/, "", s); return s }
   function passthrough(l) { print l }
-  function emit_item(   i, v, cmt, rest, prefix, q, tail_text, rev_idx, out) {
+  function emit_item(   i, v, cmt, rest, prefix, q, tail_text, rev_idx, out, cr) {
     if (slug_of(item_key("repo")) != slug) { for (i = 1; i <= n; i++) print lines[i]; return }
     v = item_key("rev")
     rev_idx = key_line
     for (i = 1; i <= n; i++) out[i] = lines[i]
     if (rev_idx > 0) {
+      cr = (lines[rev_idx] ~ /\r$/) ? "\r" : ""
+      sub(/\r$/, "", lines[rev_idx])
       match(lines[rev_idx], /^[[:space:]]*(-[[:space:]]*)?rev:[[:space:]]*/)
       prefix = substr(lines[rev_idx], 1, RLENGTH)
       rest = substr(lines[rev_idx], RLENGTH + 1)
@@ -8780,11 +8782,15 @@ _precommit_patch_awk_program() {
       gsub(/["\047]/, "", rest)
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
       if (newsha == "") {
-        if (rest == cur) out[rev_idx] = prefix q newver q tail_text
+        if (rest == cur) { out[rev_idx] = prefix q newver q tail_text cr; print "1" > changed_file }
       } else if (length(rest) == 40 && rest ~ /^[0-9a-fA-F]+$/ && cmt ~ /^frozen:/) {
         v = cmt; sub(/^frozen:[[:space:]]*/, "", v)
-        if (strip_v(v) == strip_v(cur)) out[rev_idx] = prefix q newsha q "  # frozen: " newver
+        if (strip_v(v) == strip_v(cur)) {
+          out[rev_idx] = prefix q newsha q "  # frozen: " newver cr
+          print "1" > changed_file
+        }
       }
+      if (out[rev_idx] == lines[rev_idx]) out[rev_idx] = lines[rev_idx] cr
     }
     for (i = 1; i <= n; i++) print out[i]
   }
@@ -8804,6 +8810,7 @@ precommit_outdated() {
   local -a slug_order=()
   local -A oldest_ver=() oldest_sha=()
   local config_file slug rev comment version sha sortable_new sortable_old new_ref new_sha
+  local candidate normalized_rows
 
   while IFS= read -r config_file; do
     while IFS=$'\t' read -r slug rev comment; do
@@ -8841,11 +8848,26 @@ precommit_outdated() {
     version="${oldest_ver[$slug]}"
     new_ref="$(_gha_pick_eligible_new_ref "$slug" "$version" 2>/dev/null || true)"
     [[ -n "$new_ref" ]] || continue
-    # The same repository is also a `uses:` row: that row's patch already moves a pre-commit pin of
-    # its version (gha_patch_workflow_pins), so a second row would repeat it, and a pin at another
-    # version waits for the next run (one package branch carries one version).
+    # The same repository is also a `uses:` row. A row that makes this very edit already moves the
+    # pin (gha_patch_workflow_pins calls precommit_patch_pins with it), so a second one would
+    # repeat it; any other row (another version or another pin style) cannot, and one package
+    # branch carries one edit, so this pin waits for the next run.
+    if [[ -n "${oldest_sha[$slug]}" ]]; then
+      new_sha="$(_gha_resolve_tag_commit_sha "$slug" "$new_ref" 2>/dev/null || true)"
+      if [[ -z "$new_sha" ]]; then
+        log "[pre-commit] Could not resolve ${slug}@${new_ref} to a commit SHA — skipping."
+        continue
+      fi
+      candidate="${slug}"$'\t'"${oldest_sha[$slug]} # ${version}"$'\t'"${new_sha} # ${new_ref}"
+    else
+      candidate="${slug}"$'\t'"${version}"$'\t'"${new_ref}"
+    fi
     if grep -q "^${slug}"$'\t' <<<"$action_rows"; then
-      log "[pre-commit] ${slug} is also an action row — its update (or the next run) moves the rev."
+      normalized_rows="$(sed -E 's/[[:space:]]*#[[:space:]]*/ # /' <<<"$action_rows")"
+      if ! grep -qxF "$candidate" <<<"$normalized_rows"; then
+        log "[pre-commit] ${slug} is also an action row with another version or pin style —" \
+          "leaving the rev for the next run."
+      fi
       continue
     fi
     if [[ -n "${oldest_sha[$slug]}" ]]; then
@@ -8870,29 +8892,41 @@ precommit_patch_pins() {
   local -r slug="$2"
   local -r cur="$3"
   local -r new="$4"
-  local config_file tmp_file cur_ver new_ver new_sha
+  local config_file tmp_file changed_file cur_ver new_ver new_sha
 
   cur_ver="$cur"
   new_ver="$new"
   new_sha=""
-  if [[ "$new" =~ ^([0-9a-fA-F]{40})\ \#\ (.+)$ ]]; then
+  # Any spacing around the `#`: the row's cur text is the workflow's own, verbatim.
+  if [[ "$new" =~ ^([0-9a-fA-F]{40})[[:space:]]*#[[:space:]]*([^[:space:]]+)[[:space:]]*$ ]]; then
     new_sha="${BASH_REMATCH[1]}"
     new_ver="${BASH_REMATCH[2]}"
-    if [[ "$cur" =~ ^[0-9a-fA-F]{40}\ \#\ (.+)$ ]]; then
+    if [[ "$cur" =~ ^[0-9a-fA-F]{40}[[:space:]]*#[[:space:]]*([^[:space:]]+)[[:space:]]*$ ]]; then
       cur_ver="${BASH_REMATCH[1]}"
     else
       return 0
     fi
-  elif [[ "$cur" =~ ^[0-9a-fA-F]{40}\ \# ]]; then
+  elif [[ "$cur" =~ ^[0-9a-fA-F]{40}[[:space:]]*# ]]; then
     return 0
   fi
 
   while IFS= read -r config_file; do
     tmp_file="$(mktemp "${config_file}.XXXXXX")"
+    changed_file="${tmp_file}.changed"
     awk -v slug="$slug" -v cur="$cur_ver" -v newver="$new_ver" -v newsha="$new_sha" \
-      "$(_precommit_patch_awk_program)" "$config_file" >"$tmp_file" || { rm -f "$tmp_file"; return 1; }
-    cat "$tmp_file" >"$config_file"
-    rm -f "$tmp_file"
+      -v changed_file="$changed_file" \
+      "$(_precommit_patch_awk_program)" "$config_file" >"$tmp_file" \
+      || { rm -f "$tmp_file" "$changed_file"; return 1; }
+    # Only a file that really changed is written back, so an unrelated bump never leaves a
+    # whitespace-only edit (awk ends the last line with a newline; a file without one keeps that).
+    if [[ -s "$changed_file" ]]; then
+      if [[ -n "$(tail -c1 "$config_file")" ]]; then
+        head -c -1 "$tmp_file" >"$config_file"
+      else
+        cat "$tmp_file" >"$config_file"
+      fi
+    fi
+    rm -f "$tmp_file" "$changed_file"
   done < <(_precommit_config_files "$root")
 }
 
@@ -8905,16 +8939,19 @@ _precommit_preview_plan() {
   local -r new="$3"
   local cur_ver="$cur" new_ver="$new" new_sha=""
 
-  if [[ "$new" =~ ^([0-9a-fA-F]{40})\ \#\ (.+)$ ]]; then
+  if [[ "$new" =~ ^([0-9a-fA-F]{40})[[:space:]]*#[[:space:]]*([^[:space:]]+)[[:space:]]*$ ]]; then
     new_sha="${BASH_REMATCH[1]}"
     new_ver="${BASH_REMATCH[2]}"
-    if [[ "$cur" =~ ^[0-9a-fA-F]{40}\ \#\ (.+)$ ]]; then
+    if [[ "$cur" =~ ^[0-9a-fA-F]{40}[[:space:]]*#[[:space:]]*([^[:space:]]+)[[:space:]]*$ ]]; then
       cur_ver="${BASH_REMATCH[1]}"
     fi
   fi
+  # shellcheck disable=SC2016  # the snippet is printed for the operator to run: $f is literal text
   printf 'for f in .pre-commit-config.yaml .pre-commit-config.yml; do [ -f "$f" ] && [ ! -L "$f" ] || continue;'
-  printf ' awk -v slug=%q -v cur=%q -v newver=%q -v newsha=%q %q "$f" > "$f.new" && cat "$f.new" > "$f";' \
+  # shellcheck disable=SC2016  # literal text of the printed snippet
+  printf ' awk -v slug=%q -v cur=%q -v newver=%q -v newsha=%q -v changed_file=/dev/null %q "$f" > "$f.new" && cat "$f.new" > "$f";' \
     "$slug" "$cur_ver" "$new_ver" "$new_sha" "$(_precommit_patch_awk_program)"
+  # shellcheck disable=SC2016  # literal text of the printed snippet
   printf ' rm -f "$f.new"; done'
 }
 
