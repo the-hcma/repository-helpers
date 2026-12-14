@@ -9435,18 +9435,28 @@ wait_for_ci() {
   local cycles_since_approval_check=$(( approval_check_interval - 1 ))
   local approval_due=0
   local status raw merge_state already_merged
-  local cancelled_diag rollup_diag latest_diag
+  local cancelled_diag rollup_diag latest_diag outage_rc outage_rollup outage_full outage_runs
+  local was_flake_grace
+  # After a flake re-run, suppress the CI_RUNNER_OUTAGE note on pending until success or
+  # failure (the helper still runs): attempt 2 stays "rerunning" across polls (#993).
+  local suppress_cancelled_outage=0
+  # One extension when the only pending checks are still queued for a runner (#993).
+  local runner_queue_extended=0
   # One automatic re-run of failed Actions jobs absorbs xdist worker crashes and
   # similar flakes (domesti-bot#935 closed a green pytest 9.2 bump on one crash).
   # Only Actions runs can be re-queued; a failure with no failed run closes as before.
   local -r max_ci_flake_retries=1
   local -r ci_flake_retry_grace_sec=90
   local ci_flake_retries=0
-  # After requesting a re-run, wait for the rollup to leave failure (pending /
+  # After requesting a flake re-run, wait for the rollup to leave failure (pending /
   # success) before treating another failure as final. Grace is a backstop when
   # GitHub never flips the rollup (tied to poll_sec, not a magic poll count).
+  # Runner-outage waits do not use this flag: the helper must be called every poll
+  # while it is still in backoff (#993).
   local awaiting_rerun_start=0
   local rerun_grace_remaining_sec=0
+  # Announce a runner-outage wait once; later polls keep calling the helper.
+  local waiting_on_outage=0
 
   if [[ -n "$target_sha" ]]; then
     log "Waiting for CI: pr=#${pr_num} branch='${branch}' head=${target_sha:0:8}"
@@ -9481,11 +9491,79 @@ wait_for_ci() {
 
     case "$status" in
       success)
-        log "CI passed: pr=#${pr_num} branch='${branch}'"
-        return 0
+        # An older green run must not hide a newer run that never got a runner: GitHub's required
+        # check is the newest one (#993). The helper reads candidates from the runs list, so filter
+        # that list (and the rollup) to required checks when those are known; drop ignored workflows
+        # from the full rollup first. runs_matching keeps every run of a required check's workflow
+        # (not only the latest-by-name row's run id), so a newer CANCELLED sibling still reaches the
+        # helper after latest-by-name collapsed the rollup to an older SUCCESS. Keep calling every
+        # poll; do not reset the wait budget.
+        suppress_cancelled_outage=0
+        outage_full="$(ci_rollup_json_for_pr "$pr_num" "${repo_owner}/${repo_name}" 2>/dev/null || true)"
+        outage_full="$(ci_rollup_normalize_json "${outage_full:-[]}")"
+        outage_full="$(ci_rollup_without_agent_product_checks "$outage_full")"
+        outage_full="$(ci_rollup_latest_by_name_json "$outage_full")"
+        outage_rollup="$(ci_rollup_only_named "$outage_full" "${ci_required_contexts:-}")"
+        outage_runs="$(ci_pr_head_runs_json "$pr_num" "${repo_owner}/${repo_name}" 2>/dev/null || true)"
+        if [[ -n "$outage_runs" ]]; then
+          outage_runs="$(ci_rollup_runs_without_external_workflows "$outage_full" "$outage_runs" \
+            || printf '%s' "$outage_runs")"
+          if [[ -n "${ci_required_contexts:-}" ]]; then
+            outage_runs="$(ci_rollup_runs_matching_rollup "$outage_rollup" "$outage_runs" \
+              || printf '%s' '[]')"
+          fi
+        else
+          outage_runs='[]'
+        fi
+        outage_rc=0
+        CI_RUNNER_RERUN_NOTE_EVERY_S=0 ci_rerun_runner_outage_runs \
+          "$pr_num" "${repo_owner}/${repo_name}" "$outage_runs" "$outage_rollup" || outage_rc=$?
+        if (( outage_rc == 0 )); then
+          if (( waiting_on_outage == 0 )); then
+            log "NOTE: CI_RUNNER_OUTAGE pr=#${pr_num} branch='${branch}' (no runner acquired; waiting for the re-run)"
+            waiting_on_outage=1
+          fi
+          approval_due=1
+        elif (( outage_rc == 2 )); then
+          die "CI_RUNNER_NOT_ACQUIRED pr=#${pr_num} branch='${branch}' (no runner was acquired; not a CI failure)"
+        else
+          log "CI passed: pr=#${pr_num} branch='${branch}'"
+          return 0
+        fi
         ;;
       failure)
-        if (( awaiting_rerun_start == 1 )); then
+        # Skip the outage helper during flake grace: after dep_updater_rerun_failed_ci the runs
+        # list can show attempt 2 queued while the rollup still shows the old failure, and the
+        # helper would treat that as a runner-outage "rerunning" and steal the 90s grace (#993).
+        # Outside flake grace, call it on every failure poll so outage backoff can record and
+        # re-run (its first look only records the attempt time).
+        suppress_cancelled_outage=0
+        outage_rc=1
+        if (( awaiting_rerun_start == 0 )); then
+          outage_rollup="$(ci_rollup_json_for_pr "$pr_num" "${repo_owner}/${repo_name}" 2>/dev/null || true)"
+          outage_rollup="$(ci_rollup_normalize_json "${outage_rollup:-[]}")"
+          outage_rollup="$(ci_rollup_without_agent_product_checks "$outage_rollup")"
+          outage_rollup="$(ci_rollup_latest_by_name_json "$outage_rollup")"
+          outage_runs="$(ci_pr_head_runs_json "$pr_num" "${repo_owner}/${repo_name}" 2>/dev/null || true)"
+          if [[ -n "$outage_runs" ]]; then
+            outage_runs="$(ci_rollup_runs_without_external_workflows "$outage_rollup" "$outage_runs" \
+              || printf '%s' "$outage_runs")"
+          else
+            outage_runs='[]'
+          fi
+          outage_rc=0
+          CI_RUNNER_RERUN_NOTE_EVERY_S=0 ci_rerun_runner_outage_runs \
+            "$pr_num" "${repo_owner}/${repo_name}" "$outage_runs" "$outage_rollup" || outage_rc=$?
+        fi
+        if (( outage_rc == 0 )); then
+          if (( waiting_on_outage == 0 )); then
+            log "NOTE: CI_RUNNER_OUTAGE pr=#${pr_num} branch='${branch}' (no runner acquired; waiting for the re-run)"
+            waiting_on_outage=1
+          fi
+          approval_due=1
+        elif (( outage_rc == 2 )); then
+          die "CI_RUNNER_NOT_ACQUIRED pr=#${pr_num} branch='${branch}' (no runner was acquired; not a CI failure)"
+        elif (( awaiting_rerun_start == 1 )); then
           if (( rerun_grace_remaining_sec > 0 )); then
             rerun_grace_remaining_sec=$(( rerun_grace_remaining_sec - poll_sec ))
             log "Still waiting for CI re-run to start: pr=#${pr_num} branch='${branch}' ${wait_suffix}"
@@ -9516,13 +9594,58 @@ wait_for_ci() {
         approval_due=1
         ;;
       *)
-        # CI is running — log progress and break down per-workflow status.
-        # A pending rollup after a re-run means the flake retry started; a later
-        # failure is then a real second attempt (do not keep swallowing failures).
+        # CI is running. A pending rollup after a flake re-run means that retry started: clear
+        # grace so a later failure is a real second attempt (do not keep swallowing failures).
+        # Hold suppress_cancelled_outage until success/failure so a CANCELLED row next to the
+        # flake's attempt-2 "rerunning" does not log a false CI_RUNNER_OUTAGE — still call the
+        # helper, so a re-run that itself ends CANCELLED for no runner is recovered (#993).
+        was_flake_grace=$awaiting_rerun_start
         awaiting_rerun_start=0
         rerun_grace_remaining_sec=0
-        log "Still waiting for CI completion: pr=#${pr_num} branch='${branch}' status=${status} ${wait_suffix}"
-        approval_due=1
+        if (( was_flake_grace == 1 )); then
+          suppress_cancelled_outage=1
+        fi
+        # A CANCELLED-only check is pending for gating, not failure/success: if it never got a
+        # runner, re-run it here (same as post-pr-submission-checks) or the wait ends in
+        # WAIT_TIMEOUT cancelled=… (#993/#922). When required contexts are known, filter like
+        # the success branch so an optional workflow's cancelled outage cannot hold the gate.
+        outage_rc=1
+        outage_full="$(ci_rollup_json_for_pr "$pr_num" "${repo_owner}/${repo_name}" 2>/dev/null || true)"
+        outage_full="$(ci_rollup_normalize_json "${outage_full:-[]}")"
+        outage_full="$(ci_rollup_without_agent_product_checks "$outage_full")"
+        outage_full="$(ci_rollup_latest_by_name_json "$outage_full")"
+        outage_rollup="$(ci_rollup_only_named "$outage_full" "${ci_required_contexts:-}")"
+        if [[ -n "$(ci_rollup_cancelled_lines "$outage_rollup" || true)" ]]; then
+          outage_runs="$(ci_pr_head_runs_json "$pr_num" "${repo_owner}/${repo_name}" 2>/dev/null || true)"
+          if [[ -n "$outage_runs" ]]; then
+            outage_runs="$(ci_rollup_runs_without_external_workflows "$outage_full" "$outage_runs" \
+              || printf '%s' "$outage_runs")"
+            if [[ -n "${ci_required_contexts:-}" ]]; then
+              outage_runs="$(ci_rollup_runs_matching_rollup "$outage_rollup" "$outage_runs" \
+                || printf '%s' '[]')"
+            fi
+          else
+            outage_runs='[]'
+          fi
+          outage_rc=0
+          CI_RUNNER_RERUN_NOTE_EVERY_S=0 ci_rerun_runner_outage_runs \
+            "$pr_num" "${repo_owner}/${repo_name}" "$outage_runs" "$outage_rollup" || outage_rc=$?
+        fi
+        if (( outage_rc == 0 )); then
+          # Only mark waiting_on_outage when the note is logged: a suppressed pending poll
+          # must not hide a later real outage note after success/failure clears suppress (#993).
+          if (( suppress_cancelled_outage == 0 && waiting_on_outage == 0 )); then
+            log "NOTE: CI_RUNNER_OUTAGE pr=#${pr_num} branch='${branch}' (no runner acquired; waiting for the re-run)"
+            waiting_on_outage=1
+          fi
+          approval_due=1
+        elif (( outage_rc == 2 )); then
+          die "CI_RUNNER_NOT_ACQUIRED pr=#${pr_num} branch='${branch}' (no runner was acquired; not a CI failure)"
+        else
+          waiting_on_outage=0
+          log "Still waiting for CI completion: pr=#${pr_num} branch='${branch}' status=${status} ${wait_suffix}"
+          approval_due=1
+        fi
         ;;
     esac
 
@@ -9559,9 +9682,21 @@ wait_for_ci() {
       fi
       # Include CANCELLED check names so cancel stalls are visible (#454).
       cancelled_diag=""
-      rollup_diag="$(ci_rollup_json_for_pr "$pr_num" 2>/dev/null || true)"
+      rollup_diag="$(ci_rollup_json_for_pr "$pr_num" "${repo_owner}/${repo_name}" 2>/dev/null || true)"
+      # Normalize like the CI gate: a StatusContext has state and no conclusion, and agent-product
+      # checks are not merge gates. Without that, a completed commit status blocks the extension (#993).
+      rollup_diag="$(ci_rollup_normalize_json "${rollup_diag:-[]}")"
+      rollup_diag="$(ci_rollup_without_agent_product_checks "$rollup_diag")"
+      # A macOS job can sit queued with no runner until GitHub gives up, after the 20-minute
+      # budget that started with the wait. Extend once instead of failing the update (#993).
+      if (( runner_queue_extended == 0 )) \
+        && ci_rollup_pending_awaits_runner "${repo_owner}/${repo_name}" "${rollup_diag:-[]}"; then
+        runner_queue_extended=1
+        elapsed_sec=0
+        log "NOTE: CI_RUNNER_QUEUE pr=#${pr_num} branch='${branch}' (no runner yet; extending the CI wait)"
+        continue
+      fi
       latest_diag="$(ci_rollup_latest_by_name_json "${rollup_diag:-[]}")"
-      latest_diag="$(ci_rollup_without_agent_product_checks "$latest_diag")"
       cancelled_diag="$(ci_rollup_cancelled_names_csv "$latest_diag" 2>/dev/null || true)"
       if [[ -n "$cancelled_diag" ]]; then
         die "WAIT_TIMEOUT ci pr=#${pr_num} branch='${branch}' waited=${elapsed_fmt} timeout=${timeout_min}m status=${status} cancelled=${cancelled_diag}"
@@ -10223,7 +10358,8 @@ cleanup_on_error() {
   log "Cleaning up after error: ${reason}"
   primary_repo_recover || true
 
-  # Leave PRs open when the failure is merge/auto-merge config, CI-not-ready or a full disk —
+  # Leave PRs open when the failure is merge/auto-merge config, CI-not-ready, a full disk, or a
+  # runner-outage budget that is spent (#993) —
   # closing them drops a recoverable PR (issue #430 / tsp-maximizer#128; a full disk is the host's
   # problem, not the update's: repository-helpers#770; a token that could not be renewed mid-wait is an
   # authentication outage, and the PRs are healthy: repository-helpers#958).
@@ -10233,7 +10369,8 @@ cleanup_on_error() {
     *'gh merge failed'*|*'Auto merge is not allowed'*|*'enablePullRequestAutoMerge'*|\
     *'CI not ready'*|*'refusing gh merge'*|*'is not CI-green'*|WAIT_TIMEOUT*|*'WAIT_TIMEOUT '*|\
     MERGE_QUEUE_REMOVED*|*'MERGE_QUEUE_REMOVED '*|*'GitHub App token refresh failed'*|\
-    *'preserving existing worktree'*|*'No space left on device'*)
+    *'preserving existing worktree'*|*'No space left on device'*|\
+    CI_RUNNER_NOT_ACQUIRED*|*'CI_RUNNER_NOT_ACQUIRED '*)
       leave_prs_open=1
       ;;
   esac
