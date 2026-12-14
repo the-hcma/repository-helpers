@@ -687,6 +687,35 @@ ci_rollup_runs_without_external_workflows() {
     | [ $runs[]? | select((.workflowDatabaseId as $w | $workflows | index($w)) == null) ]'
 }
 
+# ci_rollup_runs_matching_rollup <rollup-json> <runs-json>
+# Keeps the Actions runs of every workflow that supplies a check row in the rollup (by that row's
+# run id → workflowDatabaseId), and also any run whose databaseId is itself in a row. Matching by
+# workflow keeps a newer CANCELLED/outage run when latest-by-name already collapsed the rollup to an
+# older SUCCESS of the same required check; matching by run id alone would drop it (#993). An
+# optional workflow that never appears in the (required) rollup stays out, so its outage cannot
+# hold a green gate.
+ci_rollup_runs_matching_rollup() {
+  local -r rollup_json="$1"
+  local -r runs_json="$2"
+
+  ci_rollup_jq_file "ci-rollup runs matching rollup" "$rollup_json" -c --argjson runs "$runs_json" '
+    def run_id:
+      ((.detailsUrl // "") | capture("/actions/runs/(?<id>[0-9]+)")? // null)
+      | if . == null then null else (.id | tonumber) end;
+    ([ .[]? | run_id | select(. != null) ]) as $ids
+    | ([ $runs[]?
+         | select(.databaseId as $id | $ids | index($id) != null)
+         | .workflowDatabaseId
+         | select(. != null) ]) as $wfs
+    | [ $runs[]?
+        | select(
+            (.databaseId as $id | $ids | index($id) != null)
+            or ((.workflowDatabaseId != null)
+                and (.workflowDatabaseId as $w | $wfs | index($w) != null))
+          ) ]
+  '
+}
+
 # ci_rollup_failed_then_passed_runs <runs-json>
 # One "<workflow id><TAB><failed run id><TAB><passing run id><TAB><failed run attempt><TAB><its conclusion>" line per run that failed (failure, timed_out or
 # startup_failure), or whose rerun was cancelled, skipped or is still running (its earlier attempts may have failed), while a newer run of the same workflow, with the same trigger event, on the same head succeeded (a
@@ -783,6 +812,76 @@ ci_run_attempt_runner_never_acquired() {
   [[ "$verdict" == 'true' ]]
 }
 
+# ci_rollup_only_named <rollup-json> <newline-separated names>
+# Keeps only the rows whose name or context is in the name list. An empty list returns the rollup
+# unchanged (every row still counts). Used so a success gate does not wait on an optional workflow's
+# runner outage when required contexts are known (repository-helpers#993).
+ci_rollup_only_named() {
+  local -r json="$1"
+  local -r names="${2:-}"
+  local names_json
+
+  if [[ -z "$names" ]]; then
+    printf '%s' "$json"
+    return 0
+  fi
+  names_json="$(printf '%s\n' "$names" \
+    | ci_rollup_jq_lines "ci-rollup named contexts" -R -s 'split("\n") | map(select(length > 0))')" \
+    || return 1
+  ci_rollup_jq_file "ci-rollup only named" "$json" -c --argjson names "$names_json" '
+    [.[]? | select((.name // .context // "") as $n | ($names | index($n)) != null)]
+  '
+}
+
+# ci_rollup_job_awaits_runner <repo> <job id>
+# True when the job is not completed, has no runner, and has run no step: it is still queued for a
+# runner (the macOS capacity case, repository-helpers#993). A completed job, one that has a runner or
+# any step, an id that is not decimal, and an unreadable job are not this case.
+ci_rollup_job_awaits_runner() {
+  local -r repo="$1"
+  local -r job_id="$2"
+  local job verdict
+
+  [[ "$job_id" =~ ^[0-9]+$ ]] || return 1
+  job="$(github_api_exec_with_rate_limit_retry "ci-rollup job awaiting runner" -- gh api \
+    "repos/${repo}/actions/jobs/${job_id}" --jq '{status: (.status // ""), runner: (.runner_id // 0),
+      steps: ((.steps // []) | length)}')" || return 1
+  [[ -n "$job" ]] || return 1
+  verdict="$(ci_rollup_jq_file "ci-rollup job awaits runner" "$job" -r '
+    (.status != "completed") and ((.runner // 0) == 0) and ((.steps // 0) == 0)')" || return 1
+  [[ "$verdict" == 'true' ]]
+}
+
+# ci_rollup_pending_awaits_runner <repo> <rollup-json>
+# True when at least one check is still pending and every pending check is an Actions job that has
+# not been acquired by a runner and has run no step. A pending check with no job id (a commit status,
+# a third-party check), a job that already has a runner or a step, or a job that cannot be read is
+# not this case: the caller keeps its normal timeout (repository-helpers#993).
+ci_rollup_pending_awaits_runner() {
+  local -r repo="$1"
+  local -r json="$2"
+  local rows name run job pending_n job_n
+
+  pending_n="$(ci_rollup_jq_file "ci-rollup pending count" "$json" -r '
+    [.[]? | select((.conclusion // "") | . == "" or . == "IN_PROGRESS" or . == "QUEUED" or . == "PENDING")]
+    | length')" || return 1
+  [[ "$pending_n" =~ ^[0-9]+$ ]] || return 1
+  (( pending_n > 0 )) || return 1
+  rows="$(ci_rollup_pending_job_rows "$json")" || return 1
+  [[ -n "$rows" ]] || return 1
+  job_n=0
+  while IFS= read -r _; do
+    job_n=$(( job_n + 1 ))
+  done <<<"$rows"
+  # A pending check that is not an Actions job is not a runner queue.
+  [[ "$pending_n" == "$job_n" ]] || return 1
+  while IFS=$'\t' read -r name run job; do
+    [[ -n "$name" && -n "$run" && -n "$job" ]] || return 1
+    ci_rollup_job_awaits_runner "$repo" "$job" || return 1
+  done <<<"$rows"
+  return 0
+}
+
 # ci_rollup_pending_job_rows <rollup-json>
 # One "name<TAB>run id<TAB>job id" line per check that is still pending (no conclusion) and whose details URL names an
 # Actions job. A commit status or a third-party check has no job id and never appears. Every row counts, as in the CI
@@ -875,11 +974,14 @@ ci_rollup_decimal_or() {
 #      the failed run, started by another poller or a person, while the rollup still shows the old failure): treat CI
 #      as pending
 #   1  nothing applies: no failed run, a failure that is not an outage (a real failure stands; nothing is rerun when
-#      any failed run on the head is a real failure), the rerun itself failed, or the budget is 0
+#      any failed run on the head is a real failure), or the budget is 0
 #   2  the budget is spent and the runner is still never acquired: an `ERROR: CI_RUNNER_NOT_ACQUIRED` line names the
 #      run and its link, as an outage and not as a CI failure. It is printed on every such call unless
 #      `CI_RUNNER_RERUN_NOTE_EVERY_S` (default 0) sets a window in seconds, which a caller that polls repeatedly (the
 #      review loop) uses to avoid repeating it; the process that fails the gate on it always sees it
+#   3  `gh run rerun --failed` was rejected (`NOTE: CI_RUNNER_RERUN_FAILED`): keep waiting; do not treat the rollup as
+#      green (an older SUCCESS can hide a newer never-acquired CANCELLED, #995). The claim is dropped and `seen.${key}`
+#      is refreshed so the next poll honors backoff again (attempt never advances on a rejection)
 # When the rollup is given (the gated rows of the caller), every failing row in it (failure, timed out, startup
 # failure, error, action required; a cancelled row is not a failure, and a check the gate ignores is not part of the
 # verdict) must belong to one of the outage runs: a real failure in a check that is not an Actions run (a commit
@@ -1069,9 +1171,15 @@ ci_rerun_runner_outage_runs() {
         "$pr" "$run" "$attempt" "$(( attempt + 1 ))" "$max" >&2
       waiting=1
     else
+      # Refresh seen before dropping the claim: a rejection does not advance the attempt, so without a new
+      # backoff start the next poll would re-hit GitHub every time (#995). Re-read the clock after the
+      # request: pacing or rate-limit waits can outlast the backoff, and storing the pre-request `now`
+      # would leave seen already expired.
+      now="$(date +%s)"
+      printf '%s\n' "$now" >"${state_dir}/seen.${key}" 2>/dev/null || true
       rm -f "${state_dir}/queued.${key}"
       printf 'NOTE: CI_RUNNER_RERUN_FAILED pr=%s run=%s attempt=%s\n' "$pr" "$run" "$attempt" >&2
-      return 1
+      return 3
     fi
   done
   # A rerun that is queued, due or already running keeps the caller waiting even when another outage run has spent its budget: the
