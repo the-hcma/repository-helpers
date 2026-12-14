@@ -3785,7 +3785,17 @@ detect_ecosystem() {
   fi
 
   if [[ "$ecosystem" == 'gha' || "$ecosystem" == 'auto' ]]; then
-    if [[ "$detect_ref" == "origin/main" ]]; then
+    # A root pre-commit config pins hook repositories by GitHub tag, bumped with the Actions pins.
+    local precommit_name
+    for precommit_name in .pre-commit-config.yaml .pre-commit-config.yml; do
+      if _repo_file_exists "$precommit_name" \
+          && ! dep_discovery_path_excluded "${dep_exclude_rules:-}" "$precommit_name"; then
+        has_gha=1
+      fi
+    done
+    if (( has_gha == 1 )); then
+      :
+    elif [[ "$detect_ref" == "origin/main" ]]; then
       # Name the files, not just whether one matches, so a `uses:` that lives only in an excluded or
       # test-path composite action does not enable the ecosystem (#919).
       local gha_origin_file
@@ -8188,7 +8198,8 @@ _gha_stage_composite_changes() {
 
   while IFS= read -r -d '' changed; do
     case "${changed##*/}" in
-      action.yml|action.yaml) run_command "git worktree" git -C "$wt" add -- "$changed" ;;
+      action.yml|action.yaml|.pre-commit-config.yaml|.pre-commit-config.yml)
+        run_command "git worktree" git -C "$wt" add -- "$changed" ;;
       *) ;;
     esac
   done < <(git -C "$wt" diff --name-only -z)
@@ -8447,6 +8458,9 @@ gha_outdated() {
       printf '%s\t%s\t%s\n' "$action" "$oldest_ref" "$new_ref"
     fi
   done
+  # `rev:` pins of a .pre-commit-config.yaml are GitHub tags too: same picker, same age gate, and
+  # they ride the GitHub Actions rows so every update path bumps them (#918).
+  precommit_outdated "$scan_root"
 }
 
 # _gha_ere_escape <text>
@@ -8606,6 +8620,204 @@ gha_patch_workflow_pins() {
     run_command "gha pin rewrite ${action} in ${composite_file}" \
       "$gnu_sed_bin" -i -E -e "$sed_script" "$composite_file"
   done
+  if [[ -n "$repo_root" ]]; then
+    precommit_patch_pins "$repo_root" "$action" "$cur_ref" "$new_ref"
+  fi
+}
+
+# _precommit_config_files <root>
+# Prints the pre-commit config of the repository root (`.pre-commit-config.yaml` / `.yml`), unless
+# an exclude rule names it. A nested config is not scanned (discovery reports it as unsupported).
+_precommit_config_files() {
+  local -r root="$1"
+  local name
+
+  for name in .pre-commit-config.yaml .pre-commit-config.yml; do
+    [[ -f "${root}/${name}" ]] || continue
+    if dep_discovery_path_excluded "${dep_exclude_rules:-}" "$name"; then
+      continue
+    fi
+    printf '%s/%s\n' "$root" "$name"
+  done
+}
+
+# _precommit_rev_rows <file>
+# Prints `<owner/repo><TAB><rev><TAB><comment>` for every `repo:` entry on github.com with a `rev:`
+# (the comment is the text after `#`, trimmed; `local` / `meta` repos and non-GitHub hosts are
+# not listed).
+_precommit_rev_rows() {
+  awk '
+    /^[[:space:]]*-?[[:space:]]*repo:[[:space:]]*/ {
+      v = $0
+      sub(/^[^:]*:[[:space:]]*/, "", v)
+      sub(/[[:space:]]*#.*/, "", v)
+      gsub(/["\047]/, "", v)
+      slug = ""
+      if (v ~ /github\.com[\/:]/) {
+        sub(/.*github\.com[\/:]/, "", v)
+        sub(/\.git$/, "", v)
+        sub(/\/+$/, "", v)
+        split(v, p, "/")
+        if (p[1] != "" && p[2] != "") slug = p[1] "/" p[2]
+      }
+      next
+    }
+    slug != "" && /^[[:space:]]*rev:[[:space:]]*/ {
+      v = $0
+      sub(/^[[:space:]]*rev:[[:space:]]*/, "", v)
+      cmt = ""
+      if (match(v, /#/)) {
+        cmt = substr(v, RSTART + 1)
+        v = substr(v, 1, RSTART - 1)
+      }
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", cmt)
+      gsub(/["\047]/, "", v)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      if (v != "") print slug "\t" v "\t" cmt
+    }
+  ' "$1"
+}
+
+# precommit_outdated <root>
+# Prints `<owner/repo><TAB><cur><TAB><new>` for every pre-commit hook repository on GitHub whose
+# `rev:` pin has a newer eligible release (the same picker and release-age gate as a GitHub Action).
+# A tag pin (`rev: v1.2.3`) keeps its `v` style. A frozen pin (`rev: <sha>  # frozen: v1.2.3`, what
+# `pre-commit autoupdate --freeze` writes) prints `<sha> # v1.2.3` and `<new sha> # v1.2.4`, like a
+# SHA-pinned action. A rev with no version (a branch, a SHA with no frozen comment) is never
+# touched. A repository pinned at several revs reports the oldest one (#918).
+precommit_outdated() {
+  local -r scan_root="${1:-$dir}"
+  local -a slug_order=()
+  local -A oldest_ver=() oldest_sha=()
+  local config_file slug rev comment version sha sortable_new sortable_old new_ref new_sha
+
+  while IFS= read -r config_file; do
+    while IFS=$'\t' read -r slug rev comment; do
+      sha=""
+      if [[ "$rev" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        if [[ "$comment" =~ ^frozen:[[:space:]]*(v?[0-9]+([.][0-9]+)*)$ ]]; then
+          sha="$rev"
+          version="${BASH_REMATCH[1]}"
+        else
+          continue
+        fi
+      elif [[ "$rev" =~ ^v?[0-9]+([.][0-9]+)*$ ]]; then
+        version="$rev"
+      else
+        continue
+      fi
+      if [[ -z "${oldest_ver[$slug]+x}" ]]; then
+        slug_order+=("$slug")
+        oldest_ver[$slug]="$version"
+        oldest_sha[$slug]="$sha"
+        continue
+      fi
+      sortable_new="$(_gha_ref_sortable_version "$version")"
+      sortable_old="$(_gha_ref_sortable_version "${oldest_ver[$slug]}")"
+      if [[ "$sortable_new" != "$sortable_old" \
+        && "$(printf '%s\n%s\n' "$sortable_new" "$sortable_old" | sort -V | head -1)" \
+          == "$sortable_new" ]]; then
+        oldest_ver[$slug]="$version"
+        oldest_sha[$slug]="$sha"
+      fi
+    done < <(_precommit_rev_rows "$config_file")
+  done < <(_precommit_config_files "$scan_root")
+
+  for slug in "${slug_order[@]}"; do
+    version="${oldest_ver[$slug]}"
+    new_ref="$(_gha_pick_eligible_new_ref "$slug" "$version" 2>/dev/null || true)"
+    [[ -n "$new_ref" ]] || continue
+    if [[ -n "${oldest_sha[$slug]}" ]]; then
+      new_sha="$(_gha_resolve_tag_commit_sha "$slug" "$new_ref" 2>/dev/null || true)"
+      if [[ -z "$new_sha" ]]; then
+        log "[pre-commit] Could not resolve ${slug}@${new_ref} to a commit SHA — skipping."
+        continue
+      fi
+      printf '%s\t%s # %s\t%s # %s\n' "$slug" "${oldest_sha[$slug]}" "$version" "$new_sha" "$new_ref"
+    else
+      printf '%s\t%s\t%s\n' "$slug" "$version" "$new_ref"
+    fi
+  done
+}
+
+# precommit_patch_pins <root> <owner/repo> <cur> <new>
+# Rewrites the `rev:` of every pre-commit entry for owner/repo from cur to new in the root config.
+# cur and new are a tag (`v1.2.3`) or `<sha> # <version>` (a frozen pin, whose comment is rewritten
+# as `# frozen: <version>`). The quote style and indentation of the line are kept.
+precommit_patch_pins() {
+  local -r root="$1"
+  local -r slug="$2"
+  local -r cur="$3"
+  local -r new="$4"
+  local config_file tmp_file cur_ver new_ver new_sha
+
+  cur_ver="$cur"
+  new_ver="$new"
+  new_sha=""
+  if [[ "$new" =~ ^([0-9a-fA-F]{40})\ \#\ (.+)$ ]]; then
+    new_sha="${BASH_REMATCH[1]}"
+    new_ver="${BASH_REMATCH[2]}"
+    if [[ "$cur" =~ ^[0-9a-fA-F]{40}\ \#\ (.+)$ ]]; then
+      cur_ver="${BASH_REMATCH[1]}"
+    else
+      return 0
+    fi
+  elif [[ "$cur" =~ ^[0-9a-fA-F]{40}\ \# ]]; then
+    return 0
+  fi
+
+  while IFS= read -r config_file; do
+    tmp_file="$(mktemp "${config_file}.XXXXXX")"
+    awk -v slug="$slug" -v cur="$cur_ver" -v newver="$new_ver" -v newsha="$new_sha" '
+      function strip_v(s) { sub(/^v/, "", s); return s }
+      /^[[:space:]]*-?[[:space:]]*repo:[[:space:]]*/ {
+        v = $0
+        sub(/^[^:]*:[[:space:]]*/, "", v)
+        sub(/[[:space:]]*#.*/, "", v)
+        gsub(/["\047]/, "", v)
+        cur_slug = ""
+        if (v ~ /github\.com[\/:]/) {
+          sub(/.*github\.com[\/:]/, "", v)
+          sub(/\.git$/, "", v)
+          sub(/\/+$/, "", v)
+          split(v, p, "/")
+          cur_slug = p[1] "/" p[2]
+        }
+        print; next
+      }
+      cur_slug == slug && /^[[:space:]]*rev:[[:space:]]*/ {
+        match($0, /^[[:space:]]*rev:[[:space:]]*/)
+        prefix = substr($0, 1, RLENGTH)
+        rest = substr($0, RLENGTH + 1)
+        q = ""
+        if (substr(rest, 1, 1) == "\"" || substr(rest, 1, 1) == "\047") q = substr(rest, 1, 1)
+        value = rest
+        cmt = ""
+        tail_text = ""
+        if (match(value, /#/)) {
+          cmt = substr(value, RSTART + 1)
+          tail_text = substr(value, RSTART)
+          value = substr(value, 1, RSTART - 1)
+          if (match(value, /[[:space:]]+$/)) tail_text = substr(value, RSTART) tail_text
+        }
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", cmt)
+        gsub(/["\047]/, "", value)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+        if (newsha == "") {
+          if (value == cur) { print prefix q newver q tail_text; next }
+        } else if (value ~ /^[0-9a-fA-F][0-9a-fA-F]+$/ && length(value) == 40 \
+            && cmt ~ /^frozen:/) {
+          c = cmt; sub(/^frozen:[[:space:]]*/, "", c)
+          if (strip_v(c) == strip_v(cur)) {
+            print prefix q newsha q "  # frozen: " newver; next
+          }
+        }
+      }
+      { print }
+    ' "$config_file" >"$tmp_file" || { rm -f "$tmp_file"; return 1; }
+    cat "$tmp_file" >"$config_file"
+    rm -f "$tmp_file"
+  done < <(_precommit_config_files "$root")
 }
 
 # Update a single GitHub Actions action across all workflow files in the

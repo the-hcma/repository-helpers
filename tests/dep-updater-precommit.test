@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Tests for pre-commit `rev:` pin bumping (#918): precommit_outdated reads the root
+# .pre-commit-config.yaml and reports newer eligible GitHub tags, precommit_patch_pins rewrites
+# the pins in place, and discovery calls the file scanned.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+updater_script="${script_dir}/../scripts/dep-updater"
+readonly updater_script
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# shellcheck disable=SC2034  # read by the sourced helpers
+dep_exclude_rules=""
+# shellcheck disable=SC2317,SC2329  # called from the sourced helpers
+dep_discovery_path_excluded() { return 1; }
+# shellcheck disable=SC2317,SC2329
+log() { :; }
+# Registry stubs: ruff-pre-commit has v0.9.0 as the newest eligible tag, black has 25.2.0, and
+# anything else has nothing newer.
+# shellcheck disable=SC2317,SC2329
+_gha_pick_eligible_new_ref() {
+  case "$1:${2#v}" in
+    astral-sh/ruff-pre-commit:0.8.0) printf 'v0.9.0' ;;
+    psf/black:25.1.0) printf '25.2.0' ;;
+    pre-commit/pre-commit-hooks:4.0.0) printf 'v4.1.0' ;;
+    *) return 1 ;;
+  esac
+}
+# shellcheck disable=SC2317,SC2329
+_gha_resolve_tag_commit_sha() {
+  if [[ "$1" == 'pre-commit/pre-commit-hooks' && "$2" == 'v4.1.0' ]]; then
+    printf 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    return 0
+  fi
+  return 1
+}
+# shellcheck disable=SC1090
+source <(awk '/^_gha_ref_sortable_version\(\)/,/^}$/' "$updater_script")
+for fn in _precommit_config_files _precommit_rev_rows precommit_outdated precommit_patch_pins; do
+  # shellcheck disable=SC1090
+  source <(awk -v f="$fn" '$0 ~ "^" f "\\(\\)" {p=1} p {print} p && /^}$/ {exit}' "$updater_script")
+done
+
+sha_a='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+repo="${work}/repo"
+mkdir -p "$repo"
+cat >"${repo}/.pre-commit-config.yaml" <<YAML
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.8.0  # keep
+    hooks:
+      - id: ruff
+  - repo: https://github.com/psf/black.git
+    rev: "25.1.0"
+    hooks:
+      - id: black
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: ${sha_a}  # frozen: v4.0.0
+    hooks:
+      - id: end-of-file-fixer
+  - repo: local
+    hooks:
+      - id: x
+  - repo: https://gitlab.com/example/hooks
+    rev: v1.0.0
+    hooks:
+      - id: y
+  - repo: https://github.com/example/branchy
+    rev: main
+    hooks:
+      - id: z
+YAML
+
+printf '\n=== behavioural: precommit_outdated ===\n'
+rows="$(precommit_outdated "$repo")"
+assert_contains "a v-prefixed tag pin is reported with a newer eligible tag" "$rows" \
+  $'astral-sh/ruff-pre-commit\tv0.8.0\tv0.9.0'
+assert_contains "a quoted tag pin without v is reported keeping its style" "$rows" \
+  $'psf/black\t25.1.0\t25.2.0'
+assert_contains "a frozen SHA pin is reported as sha plus version comment and the new sha" "$rows" \
+  "pre-commit/pre-commit-hooks"$'\t'"${sha_a} # v4.0.0"$'\t'"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb # v4.1.0"
+if [[ "$rows" == *gitlab* || "$rows" == *branchy* || "$rows" == *local* ]]; then
+  fail_case "non-GitHub, branch and local repos are not reported"
+else
+  pass_case "non-GitHub, branch and local repos are not reported"
+fi
+
+printf '\n=== behavioural: precommit_patch_pins ===\n'
+precommit_patch_pins "$repo" astral-sh/ruff-pre-commit v0.8.0 v0.9.0
+precommit_patch_pins "$repo" psf/black 25.1.0 25.2.0
+out="$(<"${repo}/.pre-commit-config.yaml")"
+assert_contains "a tag pin is rewritten and its comment kept" "$out" "rev: v0.9.0  # keep"
+assert_contains "a quoted pin keeps its quotes" "$out" 'rev: "25.2.0"'
+assert_contains "an unpatched frozen pin stays" "$out" "rev: ${sha_a}  # frozen: v4.0.0"
+assert_contains "a non-GitHub repo pin stays" "$out" "rev: v1.0.0"
+assert_contains "a branch rev stays" "$out" "rev: main"
+
+printf '\n=== behavioural: a frozen pin keeps its SHA form ===\n'
+sha_b='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+precommit_patch_pins "$repo" pre-commit/pre-commit-hooks "${sha_a} # v4.0.0" "${sha_b} # v4.1.0"
+out="$(<"${repo}/.pre-commit-config.yaml")"
+assert_contains "the frozen pin moves to the new sha and comment" "$out" \
+  "rev: ${sha_b}  # frozen: v4.1.0"
+
+printf '\n=== behavioural: a mismatched current pin is never rewritten ===\n'
+before="$(<"${repo}/.pre-commit-config.yaml")"
+precommit_patch_pins "$repo" astral-sh/ruff-pre-commit v0.1.0 v0.9.0
+after="$(<"${repo}/.pre-commit-config.yaml")"
+if [[ "$before" == "$after" ]]; then
+  pass_case "a pin that is not at the current version is left alone"
+else
+  fail_case "a pin that is not at the current version is left alone"
+fi
+
+printf '\n=== behavioural: only the named repo moves when two share a rev ===\n'
+same="${work}/same"
+mkdir -p "$same"
+printf 'repos:\n  - repo: https://github.com/a/one\n    rev: v1.0.0\n    hooks: []\n  - repo: https://github.com/b/two\n    rev: v1.0.0\n    hooks: []\n' >"${same}/.pre-commit-config.yaml"
+precommit_patch_pins "$same" a/one v1.0.0 v1.1.0
+out="$(<"${same}/.pre-commit-config.yaml")"
+moved_count="$(grep -c 'rev: v1.1.0' <<<"$out" || true)"
+kept_count="$(grep -c 'rev: v1.0.0' <<<"$out" || true)"
+if [[ "$moved_count" == 1 && "$kept_count" == 1 ]]; then
+  pass_case "the named repo moves and the other repo with the same rev stays"
+else
+  fail_case "the named repo moves and the other repo with the same rev stays (moved=$moved_count kept=$kept_count)"
+fi
+
+printf '\n=== behavioural: an excluded config is not scanned ===\n'
+# shellcheck disable=SC2317,SC2329
+dep_discovery_path_excluded() { [[ "$2" == .pre-commit-config.yaml ]]; }
+if [[ -z "$(precommit_outdated "$repo")" ]]; then
+  pass_case "an exclude rule naming the config removes its pins from the scan"
+else
+  fail_case "an exclude rule naming the config removes its pins from the scan"
+fi
+
+printf '\n=== static: the pre-commit scan rides the github-actions path ===\n'
+assert_contains "gha_outdated calls precommit_outdated" \
+  "$(awk '/^gha_outdated\(\)/,/^}$/' "$updater_script")" "precommit_outdated \"\$scan_root\""
+assert_contains "gha_patch_workflow_pins calls precommit_patch_pins" \
+  "$(awk '/^gha_patch_workflow_pins\(\)/,/^}$/' "$updater_script")" 'precommit_patch_pins'
+
+test_summary
