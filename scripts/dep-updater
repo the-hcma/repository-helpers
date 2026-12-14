@@ -8640,6 +8640,12 @@ _precommit_config_files() {
 
   for name in .pre-commit-config.yaml .pre-commit-config.yml; do
     [[ -f "${root}/${name}" ]] || continue
+    # A symlink can point outside the worktree (at the primary clone's file), and a rewrite
+    # through it would change that file with no diff in the worktree.
+    if [[ -L "${root}/${name}" ]]; then
+      log "[pre-commit] ${name} is a symlink — not scanned."
+      continue
+    fi
     if dep_discovery_path_excluded "${dep_exclude_rules:-}" "$name"; then
       continue
     fi
@@ -8648,13 +8654,17 @@ _precommit_config_files() {
 }
 
 # _precommit_awk_prelude
-# Prints the awk functions both pre-commit parsers share: the GitHub slug of a `repo:` value (the
-# host must be exactly github.com, over https, ssh or scp form) and the repo-item boundary (a dash
-# line at the indentation of the first item of `repos:` starts a new item and clears the slug, so a
-# `repo:` that is not the first key of its item is still tied to its own item).
+# Prints the awk shared by both pre-commit parsers. It splits the file into the items of `repos:`
+# (a dash at the indentation of the first one) and hands each item's lines (lines[1..n]) to
+# emit_item(), which the caller defines; anything outside an item goes to passthrough(). Inside an
+# item only the keys at the item's own indentation are read (key_indent), so `repo:` and `rev:`
+# work in any order and a literal block or nested value that mentions them is never read.
+# slug_of() returns the GitHub owner/repo of a `repo:` value (the host must be exactly github.com,
+# over https, ssh or scp form), item_key() the value of a key of the current item (and sets
+# key_line to its line number).
 _precommit_awk_prelude() {
   cat <<'AWK'
-  function slug_of(v,   h, rest, parts) {
+  function slug_of(v,   rest, parts) {
     sub(/[[:space:]]*#.*/, "", v)
     gsub(/["\047]/, "", v)
     gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
@@ -8668,15 +8678,49 @@ _precommit_awk_prelude() {
     }
     return ""
   }
-  function boundary(line,   ind) {
-    if (line ~ /^[[:space:]]*-([[:space:]]|$)/) {
-      match(line, /^[[:space:]]*/)
-      ind = RLENGTH
-      if (item_indent < 0) item_indent = ind
-      if (ind == item_indent) return 1
+  function item_key(name,   i, l) {
+    key_line = 0
+    for (i = 1; i <= n; i++) {
+      l = lines[i]
+      if (i == 1) {
+        match(l, /^[[:space:]]*-[[:space:]]*/)
+        l = sprintf("%" RLENGTH "s", "") substr(l, RLENGTH + 1)
+      }
+      match(l, /^[[:space:]]*/)
+      if (RLENGTH != key_indent) continue
+      if (l ~ ("^[[:space:]]*" name ":([[:space:]]|$)")) {
+        key_line = i
+        sub("^[[:space:]]*" name ":[[:space:]]*", "", l)
+        return l
+      }
     }
-    return 0
+    return ""
   }
+  function flush() {
+    if (in_item) emit_item()
+    n = 0
+    in_item = 0
+  }
+  BEGIN { item_indent = -1; n = 0; in_item = 0; in_repos = 0 }
+  {
+    blank = ($0 ~ /^[[:space:]]*(#.*)?$/)
+    match($0, /^[[:space:]]*/)
+    ind = RLENGTH
+    dash = ($0 ~ /^[[:space:]]*-([[:space:]]|$)/)
+    if (!blank && !in_item && item_indent < 0 && $0 ~ /^repos:/) in_repos = 1
+    if (!blank && dash && item_indent < 0 && in_repos) item_indent = ind
+    if (!blank && dash && item_indent >= 0 && ind == item_indent) {
+      flush()
+      in_item = 1
+      match($0, /^[[:space:]]*-[[:space:]]*/)
+      key_indent = RLENGTH
+    } else if (in_item && !blank && ind <= item_indent) {
+      flush()
+    }
+    if (in_item) lines[++n] = $0
+    else passthrough($0)
+  }
+  END { flush() }
 AWK
 }
 
@@ -8686,17 +8730,12 @@ AWK
 # not listed).
 _precommit_rev_rows() {
   awk "$(_precommit_awk_prelude)"'
-    BEGIN { item_indent = -1; slug = "" }
-    boundary($0) { slug = "" }
-    /^[[:space:]]*-?[[:space:]]*repo:[[:space:]]*/ {
-      v = $0
-      sub(/^[^:]*:[[:space:]]*/, "", v)
-      slug = slug_of(v)
-      next
-    }
-    slug != "" && /^[[:space:]]*rev:[[:space:]]*/ {
-      v = $0
-      sub(/^[[:space:]]*rev:[[:space:]]*/, "", v)
+    function passthrough(l) { }
+    function emit_item(   slug, v, cmt) {
+      slug = slug_of(item_key("repo"))
+      if (slug == "") return
+      v = item_key("rev")
+      if (key_line == 0) return
       cmt = ""
       if (match(v, /#/)) {
         cmt = substr(v, RSTART + 1)
@@ -8708,6 +8747,48 @@ _precommit_rev_rows() {
       if (v != "") print slug "\t" v "\t" cmt
     }
   ' "$1"
+}
+
+# _precommit_patch_awk_program
+# Prints the awk program precommit_patch_pins runs (with -v slug, cur, newver, newsha): the item
+# parser above plus the rewrite of the one `rev:` line of the matching item.
+_precommit_patch_awk_program() {
+  _precommit_awk_prelude
+  cat <<'AWK'
+  function strip_v(s) { sub(/^v/, "", s); return s }
+  function passthrough(l) { print l }
+  function emit_item(   i, v, cmt, rest, prefix, q, tail_text, rev_idx, out) {
+    if (slug_of(item_key("repo")) != slug) { for (i = 1; i <= n; i++) print lines[i]; return }
+    v = item_key("rev")
+    rev_idx = key_line
+    for (i = 1; i <= n; i++) out[i] = lines[i]
+    if (rev_idx > 0) {
+      match(lines[rev_idx], /^[[:space:]]*(-[[:space:]]*)?rev:[[:space:]]*/)
+      prefix = substr(lines[rev_idx], 1, RLENGTH)
+      rest = substr(lines[rev_idx], RLENGTH + 1)
+      q = ""
+      if (substr(rest, 1, 1) == "\"" || substr(rest, 1, 1) == "\047") q = substr(rest, 1, 1)
+      cmt = ""
+      tail_text = ""
+      if (match(rest, /#/)) {
+        cmt = substr(rest, RSTART + 1)
+        tail_text = substr(rest, RSTART)
+        rest = substr(rest, 1, RSTART - 1)
+        if (match(rest, /[[:space:]]+$/)) tail_text = substr(rest, RSTART) tail_text
+      }
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", cmt)
+      gsub(/["\047]/, "", rest)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", rest)
+      if (newsha == "") {
+        if (rest == cur) out[rev_idx] = prefix q newver q tail_text
+      } else if (length(rest) == 40 && rest ~ /^[0-9a-fA-F]+$/ && cmt ~ /^frozen:/) {
+        v = cmt; sub(/^frozen:[[:space:]]*/, "", v)
+        if (strip_v(v) == strip_v(cur)) out[rev_idx] = prefix q newsha q "  # frozen: " newver
+      }
+    }
+    for (i = 1; i <= n; i++) print out[i]
+  }
+AWK
 }
 
 # precommit_outdated <root>
@@ -8760,12 +8841,11 @@ precommit_outdated() {
     version="${oldest_ver[$slug]}"
     new_ref="$(_gha_pick_eligible_new_ref "$slug" "$version" 2>/dev/null || true)"
     [[ -n "$new_ref" ]] || continue
-    # The same repository is also a `uses:` row at another version: one package branch can carry
-    # one version, so the pre-commit pin waits for the next run (at the same version the action
-    # row's patch moves it too).
-    if grep -q "^${slug}"$'\t' <<<"$action_rows" \
-        && ! grep -qF "${slug}"$'\t'"${version}"$'\t' <<<"$action_rows"; then
-      log "[pre-commit] ${slug} is also pinned as an action at another version — leaving the rev for the next run."
+    # The same repository is also a `uses:` row: that row's patch already moves a pre-commit pin of
+    # its version (gha_patch_workflow_pins), so a second row would repeat it, and a pin at another
+    # version waits for the next run (one package branch carries one version).
+    if grep -q "^${slug}"$'\t' <<<"$action_rows"; then
+      log "[pre-commit] ${slug} is also an action row — its update (or the next run) moves the rev."
       continue
     fi
     if [[ -n "${oldest_sha[$slug]}" ]]; then
@@ -8809,49 +8889,33 @@ precommit_patch_pins() {
 
   while IFS= read -r config_file; do
     tmp_file="$(mktemp "${config_file}.XXXXXX")"
-    awk -v slug="$slug" -v cur="$cur_ver" -v newver="$new_ver" -v newsha="$new_sha" "$(_precommit_awk_prelude)"'
-      function strip_v(s) { sub(/^v/, "", s); return s }
-      BEGIN { item_indent = -1; cur_slug = "" }
-      boundary($0) { cur_slug = "" }
-      /^[[:space:]]*-?[[:space:]]*repo:[[:space:]]*/ {
-        v = $0
-        sub(/^[^:]*:[[:space:]]*/, "", v)
-        cur_slug = slug_of(v)
-        print; next
-      }
-      cur_slug == slug && /^[[:space:]]*rev:[[:space:]]*/ {
-        match($0, /^[[:space:]]*rev:[[:space:]]*/)
-        prefix = substr($0, 1, RLENGTH)
-        rest = substr($0, RLENGTH + 1)
-        q = ""
-        if (substr(rest, 1, 1) == "\"" || substr(rest, 1, 1) == "\047") q = substr(rest, 1, 1)
-        value = rest
-        cmt = ""
-        tail_text = ""
-        if (match(value, /#/)) {
-          cmt = substr(value, RSTART + 1)
-          tail_text = substr(value, RSTART)
-          value = substr(value, 1, RSTART - 1)
-          if (match(value, /[[:space:]]+$/)) tail_text = substr(value, RSTART) tail_text
-        }
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", cmt)
-        gsub(/["\047]/, "", value)
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
-        if (newsha == "") {
-          if (value == cur) { print prefix q newver q tail_text; next }
-        } else if (value ~ /^[0-9a-fA-F][0-9a-fA-F]+$/ && length(value) == 40 \
-            && cmt ~ /^frozen:/) {
-          c = cmt; sub(/^frozen:[[:space:]]*/, "", c)
-          if (strip_v(c) == strip_v(cur)) {
-            print prefix q newsha q "  # frozen: " newver; next
-          }
-        }
-      }
-      { print }
-    ' "$config_file" >"$tmp_file" || { rm -f "$tmp_file"; return 1; }
+    awk -v slug="$slug" -v cur="$cur_ver" -v newver="$new_ver" -v newsha="$new_sha" \
+      "$(_precommit_patch_awk_program)" "$config_file" >"$tmp_file" || { rm -f "$tmp_file"; return 1; }
     cat "$tmp_file" >"$config_file"
     rm -f "$tmp_file"
   done < <(_precommit_config_files "$root")
+}
+
+# _precommit_preview_plan <owner/repo> <cur> <new>
+# Prints the shell snippet that applies the edit precommit_patch_pins makes to the root
+# pre-commit config (the awk program, run on each config that exists), for the dry-run preview.
+_precommit_preview_plan() {
+  local -r slug="$1"
+  local -r cur="$2"
+  local -r new="$3"
+  local cur_ver="$cur" new_ver="$new" new_sha=""
+
+  if [[ "$new" =~ ^([0-9a-fA-F]{40})\ \#\ (.+)$ ]]; then
+    new_sha="${BASH_REMATCH[1]}"
+    new_ver="${BASH_REMATCH[2]}"
+    if [[ "$cur" =~ ^[0-9a-fA-F]{40}\ \#\ (.+)$ ]]; then
+      cur_ver="${BASH_REMATCH[1]}"
+    fi
+  fi
+  printf 'for f in .pre-commit-config.yaml .pre-commit-config.yml; do [ -f "$f" ] && [ ! -L "$f" ] || continue;'
+  printf ' awk -v slug=%q -v cur=%q -v newver=%q -v newsha=%q %q "$f" > "$f.new" && cat "$f.new" > "$f";' \
+    "$slug" "$cur_ver" "$new_ver" "$new_sha" "$(_precommit_patch_awk_program)"
+  printf ' rm -f "$f.new"; done'
 }
 
 # Update a single GitHub Actions action across all workflow files in the
@@ -12869,7 +12933,7 @@ if [[ "$dry_run" == '1' ]]; then
         fi
         gha_sed_plan+=" done); [ -z \"\$s\" ] || $(printf '%q' "$gha_gnu_sed") -i -E -e \"\$s\" \"\$f\"; done"
         # The same rows carry the rev: pins of a root .pre-commit-config.yaml (precommit_patch_pins).
-        gha_sed_plan+="; # and the rev: of ${action} in .pre-commit-config.yaml (${cur_ref} -> ${new_ref}), when it pins it"
+        gha_sed_plan+="; $(_precommit_preview_plan "$action" "$cur_ref" "$new_ref")"
         pr_index=$(( pr_index + 1 ))
         print_dry_run_pr_plan \
           "$pr_index" \
