@@ -32,6 +32,23 @@
 #   file that declares several versions (one per line in `.python-version`, several per line in
 #   `.tool-versions`) gives one row each; `.nvmrc` and the rust files name one version.
 #
+# dep_discovery_dockerfile_images
+#   stdin: the text of a Dockerfile. stdout: `image <TAB> tag <TAB> digest <TAB> kind` per `FROM` base
+#   image, in file order, with `-` for an empty tag or digest (a tab is whitespace to `read`, so an empty
+#   field would shift the columns). kind is `versioned` (a tag that starts with a digit, optionally
+#   `v`-prefixed: `3.12-slim`, `22.04`), `pinned` (a digest and no versioned tag: an exact pin),
+#   `floating` (no tag or digest, or a name such as `latest`, `alpine`, `bookworm`), `variable` (the
+#   reference holds a `$` expansion, so it is not known from the file) or `scratch` (`FROM scratch`,
+#   nothing to update) or `unparsed` (a heredoc never closed, so the rest of the file cannot be read reliably; the row is
+#   `- - - unparsed`). A `FROM <earlier stage>` is not an image and gives no row. Handles `--platform=`
+#   flags, `AS name`, a registry port (`localhost:5000/app`), a digest (`@sha256:...`), any case of
+#   the keyword, comments, line continuations joined with no separator as Docker joins them, the
+#   `# escape=` directive (backtick; an unknown `# key=value` comment ends the directives), an escaped
+#   escape character at the end of a line (no continuation), and the bodies of heredocs on `RUN`, `COPY`
+#   and `ADD` lines, also behind `ONBUILD` (several per line, quoted delimiters, quoted text and `<<<`
+#   handled, the closing line exact), whose lines are skipped.
+#   Known limit: a heredoc delimiter is read as `[A-Za-z_][A-Za-z0-9_]*` (`<<EOT-1` is cut to `EOT`).
+#
 # dep_discovery_dependabot_entries [excludes]
 #   with `excludes`: `directory <TAB> glob` per `exclude-paths` item of each entry directory.
 #   stdin: the text of dependabot.yml. stdout: `ecosystem <TAB> directory` per configured directory,
@@ -102,7 +119,7 @@ dep_discovery_classify() {
           action.yml|action.yaml)
             dd_kind="github-actions-composite"; dd_status="scanned"; dd_token="github-actions" ;;
           Dockerfile|Dockerfile.*|*.Dockerfile)
-            dd_kind="docker"; dd_reason="dockerfile_base_images_not_scanned" ;;
+            dd_kind="docker"; dd_reason="dockerfile_base_images_reported_not_updated" ;;
           docker-compose*.yml|docker-compose*.yaml|compose.yml|compose.yaml|compose.*.yml|compose.*.yaml)
             dd_kind="docker-compose"; dd_reason="compose_image_tags_not_scanned" ;;
           package.json)
@@ -871,4 +888,181 @@ dep_discovery_tool_version_pins() {
     esac
   done
   return 0
+}
+
+dep_discovery_dockerfile_images() {
+  local dd_df_line dd_df_acc="" dd_df_ref dd_df_name dd_df_tag dd_df_digest dd_df_kind dd_df_tok dd_df_i dd_df_lower
+  local dd_df_trim dd_df_n dd_df_j dd_df_esc dd_df_directives=1 dd_df_hd_dash dd_df_hd_word dd_df_raw dd_df_hd
+  local -r dd_df_bs=$'\\' dd_df_bt=$'`'
+  dd_df_esc="$dd_df_bs"
+  local -a dd_df_fields=() dd_df_stages=() dd_df_hd_queue=()
+
+  while IFS= read -r dd_df_line || [[ -n "$dd_df_line" ]]; do
+    dd_df_line="${dd_df_line%$'\r'}"
+    # The body of a heredoc (`RUN <<EOF` ... `EOF`) is text, never an instruction. Its closing line is
+    # the delimiter alone at column 0 (`<<-`: after any leading tabs), as Docker requires.
+    if ((${#dd_df_hd_queue[@]} > 0)); then
+      dd_df_hd="${dd_df_hd_queue[0]}"
+      dd_df_hd_dash="${dd_df_hd%%$'\t'*}"
+      dd_df_hd_word="${dd_df_hd#*$'\t'}"
+      # Docker strips only the line ending before it compares, so `EOF  ` is body text.
+      dd_df_raw="$dd_df_line"
+      if [[ "$dd_df_hd_dash" == "-" ]]; then dd_df_raw="${dd_df_raw#"${dd_df_raw%%[!$'\t']*}"}"; fi
+      if [[ "$dd_df_raw" == "$dd_df_hd_word" ]]; then dd_df_hd_queue=("${dd_df_hd_queue[@]:1}"); fi
+      continue
+    fi
+    # Leading whitespace is dropped only at the start of an instruction: Docker keeps it on a continued
+    # line, so `FROM golang:1.22\` then `  AS build` joins as `golang:1.22  AS build`.
+    if [[ -z "$dd_df_acc" ]]; then dd_df_line="${dd_df_line#"${dd_df_line%%[![:space:]]*}"}"; fi
+    dd_df_line="${dd_df_line%"${dd_df_line##*[![:space:]]}"}"
+    # Parser directives (`# escape=\``) are honored only before the first instruction, blank line or
+    # ordinary comment, as Docker does.
+    if ((dd_df_directives)); then
+      if [[ "$dd_df_line" =~ ^#[[:space:]]*([A-Za-z]+)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+        # Only a known directive keeps directive processing on; any other `key=value` comment is an
+        # ordinary comment and ends it, as Docker does.
+        case "${BASH_REMATCH[1],,}" in
+          escape)
+            if [[ "${BASH_REMATCH[2]}" == "$dd_df_bs" || "${BASH_REMATCH[2]}" == "$dd_df_bt" ]]; then
+              dd_df_esc="${BASH_REMATCH[2]}"
+            fi ;;
+          syntax|check) ;;
+          *) dd_df_directives=0 ;;
+        esac
+        continue
+      fi
+      dd_df_directives=0
+    fi
+    # A comment line, even in the middle of a continued instruction, is dropped, and so is an empty
+    # line inside one (Docker skips it and keeps joining).
+    # The comment test looks at the trimmed line: an indented comment inside a continued instruction
+    # is still a comment, though the joined text keeps its indentation.
+    dd_df_trim="${dd_df_line#"${dd_df_line%%[![:space:]]*}"}"
+    [[ "$dd_df_trim" == "#"* ]] && continue
+    if [[ -z "$dd_df_trim" && -n "$dd_df_acc" ]]; then continue; fi
+    # A continued instruction is joined with no separator, as Docker joins it (`alpine:3.\` + `20`).
+    # An escape character that is itself escaped (`\\` at the end) does not continue the line.
+    if [[ "$dd_df_line" == *"$dd_df_esc" && "$dd_df_line" != *"$dd_df_esc$dd_df_esc" ]]; then
+      dd_df_acc+="${dd_df_line%"$dd_df_esc"}"
+      continue
+    fi
+    dd_df_line="${dd_df_acc}${dd_df_line}"
+    dd_df_acc=""
+    [[ -n "$dd_df_line" ]] || continue
+    read -r -a dd_df_fields <<<"$dd_df_line"
+    dd_df_lower="${dd_df_fields[0],,}"
+    # Only RUN, COPY and ADD take heredocs (also behind ONBUILD); each `<<WORD` queues one body to skip.
+    dd_df_hd="$dd_df_lower"
+    if [[ "$dd_df_lower" == onbuild && ${#dd_df_fields[@]} -gt 1 ]]; then dd_df_hd="${dd_df_fields[1],,}"; fi
+    if [[ "$dd_df_hd" == run || "$dd_df_hd" == copy || "$dd_df_hd" == add ]]; then
+      while IFS= read -r dd_df_hd; do
+        [[ -n "$dd_df_hd" ]] && dd_df_hd_queue+=("$dd_df_hd")
+      done < <(_dd_dockerfile_heredocs "$dd_df_line")
+    fi
+    [[ "$dd_df_lower" == from ]] || continue
+    dd_df_ref=""
+    dd_df_i=1
+    while ((dd_df_i < ${#dd_df_fields[@]})); do
+      dd_df_tok="${dd_df_fields[dd_df_i]}"
+      dd_df_i=$((dd_df_i + 1))
+      [[ "$dd_df_tok" == --* ]] && continue
+      dd_df_ref="$dd_df_tok"
+      break
+    done
+    [[ -n "$dd_df_ref" ]] || continue
+    # A reference to a stage an earlier FROM declared (`FROM build`) is not an image. The stages are
+    # checked before this FROM's own `AS name` joins the list, so a self-named stage or a stage whose
+    # name starts with an earlier one (`FROM base AS base-dev`) is read correctly.
+    dd_df_i=0
+    dd_df_lower="${dd_df_ref,,}"
+    for dd_df_tok in "${dd_df_stages[@]}"; do
+      if [[ "$dd_df_tok" == "$dd_df_lower" ]]; then dd_df_i=1; fi
+    done
+    dd_df_n=${#dd_df_fields[@]}
+    for ((dd_df_j = 1; dd_df_j + 1 < dd_df_n; dd_df_j++)); do
+      if [[ "${dd_df_fields[dd_df_j],,}" == as ]]; then dd_df_stages+=("${dd_df_fields[dd_df_j + 1],,}"); fi
+    done
+    if ((dd_df_i == 1)); then continue; fi
+    dd_df_digest=""
+    dd_df_name="$dd_df_ref"
+    if [[ "$dd_df_name" == *@* ]]; then
+      dd_df_digest="${dd_df_name#*@}"
+      dd_df_name="${dd_df_name%%@*}"
+    fi
+    dd_df_tag=""
+    # The tag is after the last colon, unless that colon belongs to a registry port (`host:5000/app`).
+    if [[ "${dd_df_name##*/}" == *:* ]]; then
+      dd_df_tag="${dd_df_name##*:}"
+      dd_df_name="${dd_df_name%:*}"
+    fi
+    if [[ "${dd_df_ref,,}" == scratch ]]; then
+      dd_df_kind="scratch"
+    elif [[ "$dd_df_ref" == *'$'* ]]; then
+      dd_df_kind="variable"
+    elif [[ "$dd_df_tag" =~ ^[vV]?[0-9] ]]; then
+      dd_df_kind="versioned"
+    elif [[ -n "$dd_df_digest" ]]; then
+      dd_df_kind="pinned"
+    else
+      dd_df_kind="floating"
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$dd_df_name" "${dd_df_tag:--}" "${dd_df_digest:--}" "$dd_df_kind"
+  done
+  # A heredoc that never closes hides every later line: say so instead of dropping them silently.
+  if ((${#dd_df_hd_queue[@]} > 0)); then printf -- '-\t-\t-\tunparsed\n'; fi
+  return 0
+}
+
+# _dd_dockerfile_heredocs <instruction text>
+# Prints one `dash<TAB>word` line per heredoc the instruction opens (`<<WORD`, `<<-WORD`, a quoted word),
+# in order, `dash` being `-` for `<<-` (the body's closing line may be tab-indented) and `+` otherwise.
+# The marker may be attached to the command (`cat<<EOF`, `echo x;cat<<EOF`). Text inside single or
+# double quotes, a here-string (`<<<`) and a shift inside `$(( ... ))` do not open one.
+_dd_dockerfile_heredocs() {
+  local -r dd_hd_s="$1"
+  local -r dd_hd_n="${#dd_hd_s}"
+  local dd_hd_i=0 dd_hd_c dd_hd_q="" dd_hd_rest dd_hd_len dd_hd_ar=0
+  local -r dd_hd_bs=$'\\'
+  # The opening of an arithmetic expansion, built so it is a literal and not an expansion.
+  local -r dd_hd_ar_open="\$(("
+  local -r dd_hd_re='^(-?)(["'"'"']?)([A-Za-z_][A-Za-z0-9_]*)'
+
+  while ((dd_hd_i < dd_hd_n)); do
+    dd_hd_c="${dd_hd_s:dd_hd_i:1}"
+    # A backslash escapes the next character outside single quotes (`\"`, `don\'t`), so it opens no quote.
+    if [[ "$dd_hd_c" == "$dd_hd_bs" && "$dd_hd_q" != "'" ]]; then
+      dd_hd_i=$((dd_hd_i + 2)); continue
+    fi
+    if [[ -n "$dd_hd_q" ]]; then
+      if [[ "$dd_hd_c" == "$dd_hd_q" ]]; then dd_hd_q=""; fi
+      dd_hd_i=$((dd_hd_i + 1)); continue
+    fi
+    if [[ "$dd_hd_c" == '"' || "$dd_hd_c" == "'" ]]; then
+      dd_hd_q="$dd_hd_c"; dd_hd_i=$((dd_hd_i + 1)); continue
+    fi
+    # Inside `$(( ... ))` a `<<` is a shift: track the parenthesis depth of an arithmetic expansion.
+    if [[ "${dd_hd_s:dd_hd_i:3}" == "$dd_hd_ar_open" ]]; then
+      dd_hd_ar=2; dd_hd_i=$((dd_hd_i + 3)); continue
+    fi
+    if ((dd_hd_ar > 0)); then
+      if [[ "$dd_hd_c" == "(" ]]; then dd_hd_ar=$((dd_hd_ar + 1)); fi
+      if [[ "$dd_hd_c" == ")" ]]; then dd_hd_ar=$((dd_hd_ar - 1)); fi
+      dd_hd_i=$((dd_hd_i + 1)); continue
+    fi
+    # A here-string (`<<<`) is not a heredoc, and its third `<` must not start one at the next offset.
+    if [[ "${dd_hd_s:dd_hd_i:3}" == '<<<' ]]; then
+      dd_hd_i=$((dd_hd_i + 3)); continue
+    fi
+    if [[ "${dd_hd_s:dd_hd_i:2}" == '<<' ]]; then
+      dd_hd_rest="${dd_hd_s:dd_hd_i + 2}"
+      if [[ "$dd_hd_rest" =~ $dd_hd_re ]]; then
+        if [[ -n "${BASH_REMATCH[1]}" ]]; then printf -- '-\t%s\n' "${BASH_REMATCH[3]}"; else printf '+\t%s\n' "${BASH_REMATCH[3]}"; fi
+        dd_hd_len=${#BASH_REMATCH[0]}
+        # A quoted delimiter (`<<"A"`) also consumes its closing quote, which must not open a quote.
+        if [[ -n "${BASH_REMATCH[2]}" && "${dd_hd_rest:dd_hd_len:1}" == "${BASH_REMATCH[2]}" ]]; then dd_hd_len=$((dd_hd_len + 1)); fi
+        dd_hd_i=$((dd_hd_i + 2 + dd_hd_len)); continue
+      fi
+    fi
+    dd_hd_i=$((dd_hd_i + 1))
+  done
 }
