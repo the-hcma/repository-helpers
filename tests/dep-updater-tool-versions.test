@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# Tests for tool-version pins (#918): .python-version, .nvmrc, .tool-versions and rust-toolchain
+# files are read and reported (NOTE: TOOL_VERSION_PIN, discovery.tool_versions in --report-json) but
+# never rewritten, because a floating pin such as `3.12` has no patch to bump.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+# shellcheck disable=SC1091  # library under test
+source "${script_dir}/../scripts/lib/dep-discovery"
+
+updater_script="${script_dir}/../scripts/dep-updater"
+readonly updater_script
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+pins() { dep_discovery_tool_version_pins "$1"; }
+
+printf '\n=== parser: dep_discovery_tool_version_pins ===\n'
+assert_contains "a .python-version names the python tool and its value" \
+  "$(printf '3.12\n' | pins .python-version | tr '\t' ' ')" 'python 3.12'
+assert_contains "a comment line before the .python-version value is ignored" \
+  "$(printf '# runtime\n3.14\n' | pins .python-version | tr '\t' ' ')" 'python 3.14'
+assert_contains "an .nvmrc keeps its leading v" \
+  "$(printf 'v24\n' | pins .nvmrc | tr '\t' ' ')" 'nodejs v24'
+assert_contains "an .nvmrc line keeps only its first word, as nvm reads it" \
+  "$(printf '22 extra\n' | pins .nvmrc | tr '\t' ' ')" 'nodejs 22'
+if grep -qF 'extra' <<<"$(printf '22 extra\n' | pins .nvmrc)"; then
+  fail_case "trailing words of an .nvmrc line are not part of the value"
+else
+  pass_case "trailing words of an .nvmrc line are not part of the value"
+fi
+assert_contains "an .nvmrc alias such as lts/* is returned as written" \
+  "$(printf 'lts/*\n' | pins .nvmrc | tr '\t' ' ')" 'nodejs lts/*'
+assert_contains "a CRLF line ending does not end up in the value" \
+  "$(printf '3.12\r\n' | pins .python-version | od -c | head -1)" '3   .   1   2  \n'
+tv_out="$(printf 'nodejs 22.4.0 # lts\npython 3.12.1 3.11\n\n# only a comment\n' | pins .tool-versions | tr '\t' ' ')"
+assert_contains "a .tool-versions line names its tool and first version" "$tv_out" 'nodejs 22.4.0'
+assert_contains "a .tool-versions line with two versions reports the first" "$tv_out" 'python 3.12.1'
+assert_contains "a .tool-versions line with two versions reports the second too" "$tv_out" 'python 3.11'
+# A glob character in a value is data, not a pattern: run in a directory with files that would match.
+glob_dir="${work}/globdir"
+mkdir -p "$glob_dir"
+: >"${glob_dir}/matched-file"
+glob_out="$(cd "$glob_dir" && printf 'nodejs lts/*\nfoo [a-z]* ?\n' | dep_discovery_tool_version_pins .tool-versions | tr '\t' ' ')"
+assert_contains "a .tool-versions value with a star is reported as written" "$glob_out" 'nodejs lts/*'
+assert_contains "a .tool-versions value with brackets and a question mark is reported as written" "$glob_out" 'foo [a-z]*'
+if grep -qF 'matched-file' <<<"$glob_out"; then
+  fail_case "a glob in a .tool-versions value is not expanded against the directory"
+else
+  pass_case "a glob in a .tool-versions value is not expanded against the directory"
+fi
+assert_contains "a .python-version line keeps only its first word, as pyenv reads it" \
+  "$(printf '3.12 3.11\n3.10\textra\n' | pins .python-version | tr '\t' ' ' | paste -sd, -)" 'python 3.12,python 3.10'
+assert_contains "a .python-version with several lines reports every version" \
+  "$(printf '3.12\n3.11\n' | pins .python-version | tr '\t' ' ' | paste -sd, -)" 'python 3.12,python 3.11'
+assert_contains "a rust-toolchain.toml channel is reported" \
+  "$(printf '[toolchain]\nchannel = "1.80.0"\ncomponents = ["clippy"]\n' | pins rust-toolchain.toml | tr '\t' ' ')" 'rust 1.80.0'
+assert_contains "a quoted channel key in rust-toolchain.toml is read" \
+  "$(printf '[toolchain]\n"channel" = "1.80.0"\n' | pins rust-toolchain.toml | tr '\t' ' ')" 'rust 1.80.0'
+assert_contains "a single-quoted channel key in a TOML rust-toolchain is read" \
+  "$(printf "[toolchain]\n'channel' = '1.81.0'\n" | pins rust-toolchain | tr '\t' ' ')" 'rust 1.81.0'
+if [[ -z "$(printf '[toolchain]\nchannels = "1.80.0"\n' | pins rust-toolchain.toml)" ]]; then
+  pass_case "a key that only starts with channel is not the channel"
+else
+  fail_case "a key that only starts with channel is not the channel"
+fi
+none_case() { # <name> <file> <content>: the parser reports no pin
+  if [[ -z "$(printf '%s' "$3" | pins "$2")" ]]; then pass_case "$1"; else fail_case "$1"; fi
+}
+none_case "a dotted channel key is not read, so no wrong pin is reported" rust-toolchain.toml $'toolchain.channel = "1.80.0"\n'
+none_case "an inline toolchain table is not read, so no wrong pin is reported" rust-toolchain.toml $'toolchain = { channel = "1.82.0" }\n'
+none_case "a channel key outside the toolchain table is not the pin" rust-toolchain.toml $'other.channel = "nightly"\n[other]\nchannel = "beta"\n'
+none_case "a multiline string channel reports no pin instead of an empty one" rust-toolchain.toml $'[toolchain]\nchannel = """\n1.80.0"""\n'
+none_case "an empty channel string reports no pin" rust-toolchain.toml $'[toolchain]\nchannel = ""\n'
+for tv_f in rust-toolchain rust-toolchain.toml; do
+  none_case "a channel line inside a multiline string is not a pin (${tv_f})" "$tv_f" $'[toolchain]\nchannel = """\nchannel = "nightly"\n"""\n'
+  none_case "a TOML escape in the channel is not reported undecoded (${tv_f})" "$tv_f" $'[toolchain]\nchannel = "\\u0031.80.0"\n'
+  none_case "a single-quote multiline string hides its lines (${tv_f})" "$tv_f" $"[toolchain]\nchannel = '''\nnightly\n'''\n"
+done
+none_case "a bare word inside a multiline string is not a legacy pin" rust-toolchain $'[toolchain]\nchannel = """\nnightly\n"""\n'
+none_case "a bare word in a file that has a TOML header is not a legacy pin" rust-toolchain $'[toolchain]\nnightly\n'
+assert_contains "a table header after a closed multiline string is still read" \
+  "$(printf '[toolchain]\ndescription = """\n[other]\n"""\nchannel = "1.80.0"\n' | pins rust-toolchain.toml | tr '\t' ' ')" 'rust 1.80.0'
+assert_contains "a toolchain table after another key is still read" \
+  "$(printf 'other.channel = "nightly"\n[toolchain]\nchannel = "1.80.0"\n' | pins rust-toolchain.toml | tr '\t' ' ')" 'rust 1.80.0'
+assert_contains "a floating rust channel is returned as written" \
+  "$(printf '[toolchain]\nchannel = "stable"\n' | pins rust-toolchain.toml | tr '\t' ' ')" 'rust stable'
+assert_contains "a TOML rust-toolchain with a components array before the channel reports the channel" \
+  "$(printf '[toolchain]\ncomponents = [\n  "rustfmt",\n  "clippy",\n]\nchannel = "1.80.0"\n' | pins rust-toolchain | tr '\t' ' ' | paste -sd, -)" 'rust 1.80.0'
+assert_contains "an .nvmrc skips key=value metadata lines before the version" \
+  "$(printf 'foo=bar\nv24\n' | pins .nvmrc | tr '\t' ' ' | paste -sd, -)" 'nodejs v24'
+assert_contains "a one-line rust-toolchain file is read" \
+  "$(printf '1.80.0\n' | pins rust-toolchain | tr '\t' ' ')" 'rust 1.80.0'
+if [[ -z "$(printf '[toolchain]\ncomponents = ["clippy"]\n' | pins rust-toolchain.toml)" ]]; then
+  pass_case "a rust-toolchain.toml with no channel reports no pin"
+else
+  fail_case "a rust-toolchain.toml with no channel reports no pin"
+fi
+if [[ -z "$(printf '\n# nothing\n' | pins .python-version)" ]]; then
+  pass_case "an empty .python-version reports no pin"
+else
+  fail_case "an empty .python-version reports no pin"
+fi
+
+printf '\n=== discovery: tool-version files are reported, not updated ===\n'
+rows="$(printf '.python-version\n.nvmrc\nrust-toolchain.toml\n.tool-versions\n' | dep_discovery_classify)"
+assert_contains "a .python-version is reported but not updated" \
+  "$(awk -F'\t' '$2 == ".python-version" { print $1 " " $3 " " $4 }' <<<"$rows")" \
+  'tool-version unsupported tool_version_pin_reported_not_updated'
+
+printf '\n=== reader: dep_updater_read_tool_versions ===\n'
+# shellcheck disable=SC2317,SC2329  # stub for the runner wrapper the extracted functions call
+runner_exec() { shift; if [[ "${1:-}" == --probe ]]; then shift; fi; if [[ "${1:-}" == -- ]]; then shift; fi; "$@"; }
+# shellcheck disable=SC2317,SC2329  # stub for the runner wrapper the extracted functions call
+runner_exec_stdout() { runner_exec "$@"; }
+# shellcheck disable=SC1090  # extracts one function so the test loads it without running the CLI
+source <(awk '/^dep_runner_git_c_stdout\(\)/,/^}$/' "$updater_script")
+# shellcheck disable=SC1090  # extracts one function so the test loads it without running the CLI
+source <(awk '/^dep_updater_read_tool_versions\(\)/,/^}$/' "$updater_script")
+
+repo="${work}/repo"
+git init -q "$repo"
+git -C "$repo" config user.email t@example.com
+git -C "$repo" config user.name t
+git -C "$repo" config commit.gpgsign false
+printf '3.12\n' >"${repo}/.python-version"
+printf 'nodejs 22.4.0\n' >"${repo}/.tool-versions"
+mkdir -p "${repo}/svc"
+printf 'v24\n' >"${repo}/svc/.nvmrc"
+printf '[toolchain]\nchannel = """\n1.80.0"""\n' >"${repo}/rust-toolchain.toml"
+git -C "$repo" add -A
+git -C "$repo" commit -q -m fixtures
+
+# shellcheck disable=SC2034  # read by the sourced dep_updater_read_tool_versions
+discovery_tool_versions=""
+# shellcheck disable=SC2034  # read by the sourced dep_updater_read_tool_versions
+discovered_places="$(printf 'tool-version\t.python-version\tunsupported\tx\ntool-version\t.tool-versions\tunsupported\tx\ntool-version\tsvc/.nvmrc\tunsupported\tx\ntool-version\tgone/.nvmrc\tunsupported\tx\ntool-version\trust-toolchain.toml\tunsupported\tx\ntool-version\tskipme/.nvmrc\texcluded\tx\ndocker\tDockerfile\tunsupported\tx\n')"
+read_err="${work}/read.err"
+dep_updater_read_tool_versions "$repo" worktree 2>"$read_err"
+read_text="$(<"$read_err")"
+assert_contains "a .python-version pin is one NOTE line" "$read_text" \
+  'NOTE: TOOL_VERSION_PIN path=.python-version tool=python value=3.12'
+assert_contains "a .tool-versions pin is one NOTE line" "$read_text" \
+  'NOTE: TOOL_VERSION_PIN path=.tool-versions tool=nodejs value=22.4.0'
+assert_contains "a nested .nvmrc is read" "$read_text" 'NOTE: TOOL_VERSION_PIN path=svc/.nvmrc tool=nodejs value=v24'
+assert_contains "a listed file that is missing is named unreadable, not silently dropped" "$read_text" \
+  'NOTE: TOOL_VERSION_UNREADABLE path=gone/.nvmrc'
+assert_contains "a TOML file with no readable channel is named unreadable, not reported empty" "$read_text" \
+  'NOTE: TOOL_VERSION_UNREADABLE path=rust-toolchain.toml'
+if grep -qF 'TOOL_VERSION_PIN path=rust-toolchain.toml' <<<"$read_text"; then
+  fail_case "a multiline TOML channel is not reported as a pin"
+else
+  pass_case "a multiline TOML channel is not reported as a pin"
+fi
+if grep -qF 'skipme' <<<"$read_text"; then
+  fail_case "an excluded tool-version file is not read"
+else
+  pass_case "an excluded tool-version file is not read"
+fi
+# shellcheck disable=SC2154  # assigned by the sourced dep_updater_read_tool_versions
+assert_contains "the pins are kept as path, tool and value rows for the report" \
+  "$(tr '\t' ' ' <<<"$discovery_tool_versions")" '.python-version python 3.12'
+if grep -qF 'Dockerfile' <<<"$read_text"; then
+  fail_case "a file of another kind is not read as a tool-version file"
+else
+  pass_case "a file of another kind is not read as a tool-version file"
+fi
+
+# The origin/main read: the pin comes from the ref, not from the work tree.
+git -C "$repo" update-ref refs/remotes/origin/main HEAD
+printf '3.99\n' >"${repo}/.python-version"
+discovery_tool_versions=""
+dep_updater_read_tool_versions "$repo" origin/main 2>/dev/null
+assert_contains "the origin/main read uses the committed value, not the edited work tree" \
+  "$(tr '\t' ' ' <<<"$discovery_tool_versions")" '.python-version python 3.12'
+
+# A nested file is read from the ref too: the tree-mode lookup and `git show` both take a subdirectory path.
+printf 'v18\n' >"${repo}/svc/.nvmrc"
+git -C "$repo" add -A
+git -C "$repo" commit -q -m nested-nvmrc-v18
+git -C "$repo" update-ref refs/remotes/origin/main HEAD
+printf 'v99\n' >"${repo}/svc/.nvmrc"
+discovery_tool_versions=""
+dep_updater_read_tool_versions "$repo" origin/main 2>/dev/null
+assert_contains "a nested file is read from origin/main, not the edited work tree" \
+  "$(tr '\t' ' ' <<<"$discovery_tool_versions")" 'svc/.nvmrc nodejs v18'
+git -C "$repo" checkout -q -- svc/.nvmrc
+
+# A symlink committed to the ref is a blob holding its target: it must not read as a pin.
+printf '3.12\n' >"${repo}/.python-version"
+git -C "$repo" rm -q --cached .python-version
+rm -f "${repo}/.python-version"
+ln -s runtimes/python "${repo}/.python-version"
+git -C "$repo" add -A
+git -C "$repo" commit -q -m symlinked-python-version
+git -C "$repo" update-ref refs/remotes/origin/main HEAD
+discovery_tool_versions=""
+dep_updater_read_tool_versions "$repo" origin/main 2>"$read_err"
+assert_contains "a committed symlink is named unreadable on the origin/main path" "$(<"$read_err")" \
+  'NOTE: TOOL_VERSION_UNREADABLE path=.python-version'
+if grep -qF 'runtimes/python' "$read_err"; then
+  fail_case "a committed symlink target is not reported as a version"
+else
+  pass_case "a committed symlink target is not reported as a version"
+fi
+git -C "$repo" rm -q --cached .python-version
+rm -f "${repo}/.python-version"
+printf '3.12\n' >"${repo}/.python-version"
+git -C "$repo" add -A
+git -C "$repo" commit -q -m regular-python-version
+git -C "$repo" update-ref refs/remotes/origin/main HEAD
+
+# A symlinked file is not followed in a work tree read.
+rm -f "${repo}/.python-version"
+printf '3.77\n' >"${work}/outside"
+ln -s "${work}/outside" "${repo}/.python-version"
+discovery_tool_versions=""
+dep_updater_read_tool_versions "$repo" worktree 2>"$read_err"
+assert_contains "a symlinked tool-version file is named unreadable" "$(<"$read_err")" \
+  'NOTE: TOOL_VERSION_UNREADABLE path=.python-version'
+
+# A symlinked parent that points back inside the repository is rejected too.
+mkdir -p "${repo}/real-runtime"
+printf 'v77\n' >"${repo}/real-runtime/.nvmrc"
+rm -rf "${repo}/svc"
+ln -s real-runtime "${repo}/svc"
+discovery_tool_versions=""
+dep_updater_read_tool_versions "$repo" worktree 2>"$read_err"
+assert_contains "a file below a directory symlinked to another place inside the repository is named unreadable" \
+  "$(<"$read_err")" 'NOTE: TOOL_VERSION_UNREADABLE path=svc/.nvmrc'
+rm -f "${repo}/svc"
+mkdir -p "${repo}/svc"
+git -C "$repo" checkout -q -- svc/.nvmrc
+
+# The origin/main read uses the commit discovery named, not whatever the ref points at now.
+old_commit="$(git -C "$repo" rev-parse HEAD)"
+git -C "$repo" rm -q --cached svc/.nvmrc
+rm -f "${repo}/svc/.nvmrc"
+ln -s elsewhere "${repo}/svc/.nvmrc"
+git -C "$repo" add -A
+git -C "$repo" commit -q -m svc-nvmrc-becomes-symlink
+git -C "$repo" update-ref refs/remotes/origin/main HEAD
+# shellcheck disable=SC2034  # read by the sourced dep_updater_read_tool_versions
+discovery_ref="origin/main@${old_commit}"
+discovery_tool_versions=""
+dep_updater_read_tool_versions "$repo" origin/main 2>"$read_err"
+assert_contains "the read uses the commit discovery named, where the file was still regular" \
+  "$(tr '\t' ' ' <<<"$discovery_tool_versions")" 'svc/.nvmrc nodejs v18'
+# shellcheck disable=SC2034  # read by the sourced dep_updater_read_tool_versions
+discovery_ref=""
+dep_updater_read_tool_versions "$repo" origin/main 2>"$read_err"
+assert_contains "with no named commit the moving ref is used and the symlink is rejected" \
+  "$(<"$read_err")" 'NOTE: TOOL_VERSION_UNREADABLE path=svc/.nvmrc'
+
+# A tracked file below a directory that is now a symlink to somewhere else is not read either.
+mkdir -p "${work}/elsewhere"
+printf '3.55\n' >"${work}/elsewhere/.nvmrc"
+rm -rf "${repo}/svc"
+ln -s "${work}/elsewhere" "${repo}/svc"
+discovery_tool_versions=""
+dep_updater_read_tool_versions "$repo" worktree 2>"$read_err"
+assert_contains "a tool-version file below a symlinked directory is named unreadable" "$(<"$read_err")" \
+  'NOTE: TOOL_VERSION_UNREADABLE path=svc/.nvmrc'
+if grep -qF '3.55' "$read_err"; then
+  fail_case "a file outside the repository is not read through a symlinked directory"
+else
+  pass_case "a file outside the repository is not read through a symlinked directory"
+fi
+
+printf '\n=== static: the report and the run wire the pins in ===\n'
+# shellcheck disable=SC2016  # the needle is literal source text
+assert_contains "discover_places reads the pins after the place notes" \
+  "$(awk '/^dep_updater_discover_places\(\)/,/^}$/' "$updater_script")" 'dep_updater_read_tool_versions "$git_dir" "$ref"'
+# shellcheck disable=SC2016  # the needle is literal source text
+assert_contains "--report-json carries a tool_versions array under discovery" \
+  "$(<"$updater_script")" 'tool_versions: [rows($toolversions)[]'
+
+test_summary

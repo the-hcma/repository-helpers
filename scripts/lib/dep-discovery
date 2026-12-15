@@ -23,6 +23,15 @@
 #   skipped when cargo is not enabled), only when it matches a members glob and no exclude glob. Only paths under node_modules,
 #   .git and .worktrees are dropped without a row.
 #
+# dep_discovery_tool_version_pins <basename>
+#   stdin: the text of a tool-version file (`.python-version`, `.nvmrc`, `.tool-versions`,
+#   `rust-toolchain`, `rust-toolchain.toml`). stdout: `tool <TAB> value` per pinned tool, with tool
+#   `python`, `nodejs` or `rust` for the files that name one tool and the tool each line names
+#   (`nodejs`, `python`, `uv`, ...) for the `.tool-versions` entries. A value such as `lts/*`, `stable` or `system` is printed as it is; the
+#   caller decides it is floating. Comments and blank lines are ignored, a leading `v` is kept, and a
+#   file that declares several versions (one per line in `.python-version`, several per line in
+#   `.tool-versions`) gives one row each; `.nvmrc` and the rust files name one version.
+#
 # dep_discovery_dependabot_entries [excludes]
 #   with `excludes`: `directory <TAB> glob` per `exclude-paths` item of each entry directory.
 #   stdin: the text of dependabot.yml. stdout: `ecosystem <TAB> directory` per configured directory,
@@ -150,7 +159,9 @@ dep_discovery_classify() {
               fi
             fi ;;
           .tool-versions|.nvmrc|.python-version|rust-toolchain|rust-toolchain.toml)
-            dd_kind="tool-version"; dd_reason="tool_version_pin_not_scanned" ;;
+            # Read and reported, never rewritten: a floating pin (`3.12`, `24`) has no patch to bump
+            # and moving its minor or major is a support-policy decision (dep_discovery_tool_version_pins).
+            dd_kind="tool-version"; dd_reason="tool_version_pin_reported_not_updated" ;;
           .pre-commit-config.yaml|.pre-commit-config.yml)
             dd_kind="pre-commit"
             if [[ "$dd_parent" == "." ]]; then
@@ -780,4 +791,84 @@ dep_discovery_config_rules() {
       flush()
     }
   '
+}
+
+dep_discovery_tool_version_pins() {
+  local -r dd_tv_base="$1"
+  local dd_tv_line dd_tv_value
+  # A rustup channel is read only as a `channel` key (bare or quoted) at the start of a line inside the
+  # `[toolchain]` table, with a non-empty single-line string value. Dotted keys, inline tables, keys of
+  # another table and multiline strings (`"""`) give no pin, so the parser never reports a wrong one.
+  local -r dd_tv_channel_dq_re='^["'"'"']?channel["'"'"']?[[:space:]]*=[[:space:]]*"([^"]+)"'
+  local -r dd_tv_channel_sq_re="^[\"']?channel[\"']?[[:space:]]*=[[:space:]]*'([^']+)'"
+  local dd_tv_in_toolchain=0 dd_tv_ml="" dd_tv_toml_seen=0 dd_tv_chan dd_tv_rest dd_tv_delim dd_tv_n
+  local -a dd_tv_fields=()
+
+  while IFS= read -r dd_tv_line || [[ -n "$dd_tv_line" ]]; do
+    dd_tv_line="${dd_tv_line%%#*}"
+    dd_tv_line="${dd_tv_line#"${dd_tv_line%%[![:space:]]*}"}"
+    dd_tv_line="${dd_tv_line%"${dd_tv_line##*[![:space:]]}"}"
+    [[ -n "$dd_tv_line" ]] || continue
+    if [[ "$dd_tv_base" == rust-toolchain* ]]; then
+      # Lines inside a multiline TOML string (`"""` or `'''`) are text, never keys, headers or a legacy
+      # version; the string ends at the next line holding its delimiter.
+      if [[ -n "$dd_tv_ml" ]]; then
+        if [[ "$dd_tv_line" == *"$dd_tv_ml"* ]]; then dd_tv_ml=""; fi
+        continue
+      fi
+      for dd_tv_delim in '"""' "'''"; do
+        dd_tv_rest="$dd_tv_line"
+        dd_tv_n=0
+        while [[ "$dd_tv_rest" == *"$dd_tv_delim"* ]]; do
+          dd_tv_rest="${dd_tv_rest#*"$dd_tv_delim"}"
+          dd_tv_n=$((dd_tv_n + 1))
+        done
+        if ((dd_tv_n % 2 == 1)); then dd_tv_ml="$dd_tv_delim"; fi
+      done
+      # Any header or key=value line makes the file TOML, so the legacy bare-word form no longer applies.
+      if [[ "$dd_tv_line" == "["* || "$dd_tv_line" == *=* ]]; then dd_tv_toml_seen=1; fi
+    fi
+    if [[ "$dd_tv_line" == "["* ]]; then
+      if [[ "$dd_tv_line" =~ ^\[[[:space:]]*toolchain[[:space:]]*\]$ ]]; then dd_tv_in_toolchain=1; else dd_tv_in_toolchain=0; fi
+      continue
+    fi
+    case "$dd_tv_base" in
+      .python-version)
+        # pyenv reads the first word of each line, so `3.12 extra` is the version 3.12.
+        printf 'python\t%s\n' "${dd_tv_line%%[[:space:]]*}" ;;
+      .nvmrc)
+        # nvm ignores `key=value` metadata lines; the version is the first bare word line.
+        [[ "$dd_tv_line" == *=* ]] && continue
+        printf 'nodejs\t%s\n' "${dd_tv_line%%[[:space:]]*}"; return 0 ;;
+      rust-toolchain)
+        # Either the one-line form (`1.80.0`) or the TOML form kept under the same name.
+        if ((dd_tv_in_toolchain)) && [[ "$dd_tv_line" =~ $dd_tv_channel_dq_re || "$dd_tv_line" =~ $dd_tv_channel_sq_re ]]; then
+          dd_tv_chan="${BASH_REMATCH[1]}"
+          # A TOML escape (`\u0031`) would be reported undecoded: no pin, so the reader says unreadable.
+          [[ "$dd_tv_chan" == *\\* ]] && continue
+          printf 'rust\t%s\n' "$dd_tv_chan"
+        elif ((dd_tv_toml_seen == 0)) && [[ "$dd_tv_line" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+          # The legacy one-line form: a channel or version only, so no TOML fragment (`"clippy",`).
+          printf 'rust\t%s\n' "$dd_tv_line"
+        else
+          continue
+        fi
+        return 0 ;;
+      rust-toolchain.toml)
+        if ((dd_tv_in_toolchain)) && [[ "$dd_tv_line" =~ $dd_tv_channel_dq_re || "$dd_tv_line" =~ $dd_tv_channel_sq_re ]]; then
+          dd_tv_chan="${BASH_REMATCH[1]}"
+          [[ "$dd_tv_chan" == *\\* ]] && continue
+          printf 'rust\t%s\n' "$dd_tv_chan"
+          return 0
+        fi ;;
+      .tool-versions)
+        # A line may declare several versions (`python 3.12.1 3.11`): each one is a pin.
+        # Split into an array: an unquoted expansion would also glob `lts/*` against the cwd.
+        read -r -a dd_tv_fields <<<"$dd_tv_line"
+        for dd_tv_value in "${dd_tv_fields[@]:1}"; do
+          printf '%s\t%s\n' "${dd_tv_fields[0]}" "$dd_tv_value"
+        done ;;
+    esac
+  done
+  return 0
 }

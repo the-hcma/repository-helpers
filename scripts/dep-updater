@@ -141,6 +141,7 @@ has_rust=0
 has_gha=0
 # Set by dep_updater_discover_places: TSV rows (kind, path, status, reason) and Dependabot cross-check rows.
 discovered_places=""
+discovery_tool_versions=""
 discovery_crosscheck=""
 discovery_dependabot_state="ok"
 discovery_ref=""
@@ -3573,6 +3574,82 @@ dep_updater_load_exclude_rules_for_repo() {
   dep_updater_load_exclude_rules "$git_dir" "$ref" "$dependabot_text"
 }
 
+# dep_updater_read_tool_versions <git-dir> <ref>
+# Reads every tool-version file discovery found (`.python-version`, `.nvmrc`, `.tool-versions`,
+# `rust-toolchain(.toml)`), from the same ref the file list came from, and sets
+# discovery_tool_versions to `path<TAB>tool<TAB>value` rows. Each pin is one
+# `NOTE: TOOL_VERSION_PIN path=... tool=... value=...` line: it is reported, never rewritten (a
+# floating pin such as `3.12` has no patch to bump, and moving its minor or major is a support
+# decision). A file that cannot be read is `NOTE: TOOL_VERSION_UNREADABLE`, never an empty result.
+dep_updater_read_tool_versions() {
+  local -r git_dir="$1"
+  local -r ref="$2"
+  local tv_kind tv_path tv_status tv_text tv_tool tv_value tv_rc tv_mode tv_real tv_root tv_dir tv_found
+  local tv_commit tv_walk tv_part tv_linked
+  local -a tv_parts=()
+
+  tv_root="$(cd "$git_dir" 2>/dev/null && pwd -P)" || tv_root=""
+  # Read from the commit discovery named (`origin/main@<sha>`), not from the moving ref: another
+  # fetch between the mode check and the read could otherwise swap a regular file for a symlink.
+  tv_commit="origin/main"
+  if [[ "${discovery_ref:-}" == origin/main@* && "${discovery_ref#origin/main@}" =~ ^[0-9a-f]{40}$ ]]; then
+    tv_commit="${discovery_ref#origin/main@}"
+  fi
+  while IFS=$'\t' read -r tv_kind tv_path tv_status _; do
+    [[ "$tv_kind" == 'tool-version' && "$tv_status" != 'excluded' ]] || continue
+    tv_rc=0
+    if [[ "$ref" == 'origin/main' ]]; then
+      # A committed symlink is a blob holding the link target: `git show` would print that text and
+      # it would read as a pin. Only a regular file (mode 100644 or 100755) is read.
+      tv_mode="$(dep_runner_git_c_stdout "git ls-tree ${tv_path}" "$git_dir" -- \
+        ls-tree "$tv_commit" -- "$tv_path" 2>/dev/null | awk '{print $1}')" || tv_mode=""
+      if [[ "$tv_mode" == '100644' || "$tv_mode" == '100755' ]]; then
+        tv_text="$(dep_runner_git_c_stdout "git show ${tv_path}" "$git_dir" -- \
+          show "${tv_commit}:${tv_path}" 2>/dev/null)" || tv_rc=$?
+      else
+        tv_rc=1
+      fi
+    else
+      # The file itself and every directory above it must stay inside the repository: a symlinked
+      # parent would read a file elsewhere on the disk into the notes and the report.
+      tv_dir="."
+      if [[ "$tv_path" == */* ]]; then tv_dir="${tv_path%/*}"; fi
+      tv_real="$(cd "${git_dir}/${tv_dir}" 2>/dev/null && pwd -P)" || tv_real=""
+      # No component of the path may be a symlink, even one that points back into the repository:
+      # the file would be reported under a path that is not where its content lives.
+      tv_linked=0
+      tv_walk="$git_dir"
+      IFS=/ read -ra tv_parts <<<"$tv_path"
+      for tv_part in "${tv_parts[@]}"; do
+        tv_walk="${tv_walk}/${tv_part}"
+        if [[ -L "$tv_walk" ]]; then tv_linked=1; fi
+      done
+      if (( tv_linked == 0 )) && [[ -n "$tv_root" && -n "$tv_real" && "${tv_real}/" == "${tv_root}/"* \
+        && -f "${tv_real}/${tv_path##*/}" ]]; then
+        tv_text="$(<"${git_dir}/${tv_path}")" || tv_rc=$?
+      else
+        tv_rc=1
+      fi
+    fi
+    if (( tv_rc != 0 )); then
+      printf 'NOTE: TOOL_VERSION_UNREADABLE path=%s\n' "$tv_path" >&2
+      continue
+    fi
+    tv_found=0
+    while IFS=$'\t' read -r tv_tool tv_value; do
+      [[ -n "$tv_tool" ]] || continue
+      tv_found=1
+      discovery_tool_versions+="${tv_path}"$'\t'"${tv_tool}"$'\t'"${tv_value}"$'\n'
+      printf 'NOTE: TOOL_VERSION_PIN path=%s tool=%s value=%s\n' "$tv_path" "$tv_tool" "$tv_value" >&2
+    done < <(dep_discovery_tool_version_pins "${tv_path##*/}" <<<"$tv_text")
+    # A file with content but no readable pin (a multiline TOML string, an unsupported spelling) is
+    # said so, never silently empty.
+    if (( tv_found == 0 )) && [[ "$tv_text" == *[![:space:]]* ]]; then
+      printf 'NOTE: TOOL_VERSION_UNREADABLE path=%s\n' "$tv_path" >&2
+    fi
+  done <<<"$discovered_places"
+}
+
 # dep_updater_discover_places <git-dir> <ref>
 # Lists every dependency-bearing file in the repository (workflows, composite actions, Dockerfiles,
 # Compose files, manifests at any depth, tool-version files, pre-commit config, deploy YAML), says
@@ -3587,8 +3664,10 @@ dep_updater_discover_places() {
   local -r ref="$2"
   local files_text entries_text tmp_dir dd_kind dd_path dd_status dd_reason gap_kind a b c
   local enabled probe_exit dependabot_name cargo_text workspace_spec
+  local tree_ref="origin/main"
 
   discovered_places=""
+  discovery_tool_versions=""
   discovery_crosscheck=""
   discovery_dependabot_state="ok"
   discovery_ref="$ref"
@@ -3598,8 +3677,11 @@ dep_updater_discover_places() {
     # The report scan fetches again when it builds its worktree, so origin/main can have moved since
     # this read; naming the commit makes that visible instead of silent.
     discovery_ref="origin/main@$(dep_runner_git_rev_parse "git rev-parse origin/main" "$git_dir" "origin/main" 2>/dev/null || printf unknown)"
+    # Every read below uses this one commit, so the file list, dependabot.yml, Cargo.toml and the tool
+    # version files all come from the tree `discovery.ref` names even if a fetch moves origin/main.
+    if [[ "${discovery_ref#origin/main@}" =~ ^[0-9a-f]{40}$ ]]; then tree_ref="${discovery_ref#origin/main@}"; fi
     files_text="$(dep_runner_git_c_stdout "git ls-tree places" "$git_dir" -- \
-      -c core.quotePath=false ls-tree -r --name-only origin/main)" || probe_exit=$?
+      -c core.quotePath=false ls-tree -r --name-only "$tree_ref")" || probe_exit=$?
     if (( probe_exit != 0 )); then
       discovery_dependabot_state="unavailable"
       printf 'NOTE: DEP_DISCOVERY_UNAVAILABLE reason=file_list_unreadable ref=%s exit=%s\n' "$ref" "$probe_exit" >&2
@@ -3608,10 +3690,10 @@ dep_updater_discover_places() {
     discovery_dependabot_state="missing"
     for dependabot_name in dependabot.yml dependabot.yaml; do
       if runner_exec "git probe ${dependabot_name}" --probe \
-          -- git -C "$git_dir" cat-file -e "origin/main:.github/${dependabot_name}" >/dev/null 2>&1; then
+          -- git -C "$git_dir" cat-file -e "${tree_ref}:.github/${dependabot_name}" >/dev/null 2>&1; then
         discovery_dependabot_state="ok"
         entries_text="$(dep_runner_git_c_stdout "git show dependabot.yml" "$git_dir" -- \
-          show "origin/main:.github/${dependabot_name}")" || discovery_dependabot_state="unreadable"
+          show "${tree_ref}:.github/${dependabot_name}")" || discovery_dependabot_state="unreadable"
         break
       fi
     done
@@ -3654,7 +3736,7 @@ dep_updater_discover_places() {
     if grep -qxF 'Cargo.toml' <<<"$files_text"; then
       # A failed read is not an empty workspace: the members would be called unsupported and the
       # cross-check would report gaps that are not real, so the discovery says it is unavailable.
-      cargo_text="$(dep_runner_git_c_stdout "git show Cargo.toml" "$git_dir" -- show origin/main:Cargo.toml 2>/dev/null)" || {
+      cargo_text="$(dep_runner_git_c_stdout "git show Cargo.toml" "$git_dir" -- show "${tree_ref}:Cargo.toml" 2>/dev/null)" || {
         cargo_text=""
         discovery_dependabot_state="unavailable"
         printf 'NOTE: DEP_DISCOVERY_UNAVAILABLE reason=cargo_manifest_unreadable ref=%s\n' "$ref" >&2
@@ -3679,7 +3761,7 @@ dep_updater_discover_places() {
     precommit_mode=""
     if [[ "$ref" == 'origin/main' ]]; then
       precommit_mode="$(dep_runner_git_c_stdout "git ls-tree ${precommit_link}" "$git_dir" -- \
-        ls-tree origin/main -- "$precommit_link" 2>/dev/null | awk '{print $1}')" || precommit_mode=""
+        ls-tree "$tree_ref" -- "$precommit_link" 2>/dev/null | awk '{print $1}')" || precommit_mode=""
     elif [[ -L "${git_dir}/${precommit_link}" ]]; then
       precommit_mode="120000"
     fi
@@ -3695,6 +3777,7 @@ dep_updater_discover_places() {
       printf 'NOTE: DEP_PLACE_%s kind=%s path=%s reason=%s\n' "${dd_status^^}" "$dd_kind" "$dd_path" "$dd_reason" >&2
     fi
   done <<<"$discovered_places"
+  dep_updater_read_tool_versions "$git_dir" "$ref"
 
   case "$discovery_dependabot_state" in
     missing)
@@ -11580,6 +11663,7 @@ _emit_report_json() {
   report_tmp="$(mktemp -d)"
   printf '%s\n' "${discovered_places:-}" >"${report_tmp}/places"
   printf '%s\n' "${discovery_crosscheck:-}" >"${report_tmp}/crosscheck"
+  printf '%s' "${discovery_tool_versions:-}" >"${report_tmp}/toolversions"
 
   # shellcheck disable=SC2016  # jq -n emit object uses jq variables, not shell expansion
   dep_runner_jq_n "dep-updater report-json emit" \
@@ -11588,6 +11672,7 @@ _emit_report_json() {
     --argjson updates "$updates_json" \
     --rawfile places "${report_tmp}/places" \
     --rawfile crosscheck "${report_tmp}/crosscheck" \
+    --rawfile toolversions "${report_tmp}/toolversions" \
     --arg dstate "${discovery_dependabot_state:-ok}" \
     --arg dref "${discovery_ref:-}" \
     'def rows($t): [$t | split("\n")[] | select(length > 0) | split("\t")];
@@ -11595,6 +11680,7 @@ _emit_report_json() {
       repo: $repo,
       discovery: {
         places: [rows($places)[] | {kind: .[0], path: .[1], status: .[2], reason: .[3]}],
+        tool_versions: [rows($toolversions)[] | {path: .[0], tool: .[1], value: .[2]}],
         ref: $dref,
         dependabot_config: $dstate,
         dependabot: [rows($crosscheck)[] | {result: .[0], ecosystem: .[1], path_or_dir: .[2], dir: (.[3] // null)}]
