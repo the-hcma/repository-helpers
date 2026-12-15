@@ -3631,6 +3631,92 @@ dep_updater_read_place_file() {
   return "$pf_rc"
 }
 
+# _docker_hub_repo <image>
+# Prints the Docker Hub repository path (`library/<name>` for an official image, else `<ns>/<name>`) of an
+# image reference, or nothing (return 1) for an image on another registry (the first component holds a `.`
+# or `:`, or is `localhost`) or a path with more than two components. Only Docker Hub is looked up.
+_docker_hub_repo() {
+  local image="$1"
+  local first
+
+  image="${image#docker.io/}"
+  image="${image#index.docker.io/}"
+  first="${image%%/*}"
+  if [[ "$image" == */* && ( "$first" == *.* || "$first" == *:* || "$first" == localhost ) ]]; then
+    return 1
+  fi
+  case "$image" in
+    */*/*) return 1 ;;
+    */*) printf '%s' "$image" ;;
+    *) printf 'library/%s' "$image" ;;
+  esac
+}
+
+# _docker_tag_parts <tag>
+# Prints `<v-prefix>|<version>|<suffix>` for a versioned tag (`v1.2.3-slim` gives `v`, `1.2.3`,
+# `-slim`), or returns 1 when the tag is not dotted-numeric with an empty or `-`-led suffix.
+_docker_tag_parts() {
+  local -r tag="$1"
+  local -r re='^(v?)([0-9]+(\.[0-9]+)*)((-[A-Za-z0-9._-]+)?)$'
+
+  [[ "$tag" =~ $re ]] || return 1
+  printf '%s|%s|%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]}"
+}
+
+# docker_pick_eligible_tags <image> <tag>
+# Looks the image up on Docker Hub (first page of 100 tags, newest pushed first) and prints up to two lines:
+# `patch<TAB><tag>`, the newest tag with the same v-prefix, component count and suffix and the same
+# major.minor as <tag> that is newer than it and at least the release-age window old (a floating `3.12` has
+# no newer tag of its own major.minor, so it gets none), and `minor<TAB><tag>`, the newest tag of the same
+# shape in a newer minor or major that is old enough, reported but never applied. Prints nothing and
+# returns 0 when nothing qualifies; fails open (nothing, with one log line) when Docker Hub cannot be read,
+# for an image on another registry, and for a tag it cannot parse.
+# DEP_UPDATER_SKIP_DOCKER_REGISTRY=1 turns the lookup off.
+docker_pick_eligible_tags() {
+  local -r image="$1"
+  local -r tag="$2"
+  local repo body pref cur suf cpref cver csuf now_epoch created_epoch age_minutes name created
+  local -a cur_parts=() c_parts=()
+  local patch='' minor='' exit_code=0
+
+  [[ "${DEP_UPDATER_SKIP_DOCKER_REGISTRY:-0}" != '1' ]] || return 0
+  repo="$(_docker_hub_repo "$image")" || return 0
+  IFS='|' read -r pref cur suf < <(_docker_tag_parts "$tag") || return 0
+  IFS=. read -r -a cur_parts <<<"$cur"
+  runner_exec "docker hub tags ${repo}" -- curl --silent --fail --max-time 15 --retry 2 --retry-delay 2 \
+    "https://hub.docker.com/v2/repositories/${repo}/tags?page_size=100&ordering=last_updated&name=${cur_parts[0]}." \
+    || exit_code=$?
+  body="$(dep_runner_last_stdout)"
+  if [[ "$exit_code" != 0 || -z "$body" ]]; then
+    log "[docker] ${image}: Docker Hub lookup failed; release-age gate not applied, proposing nothing."
+    return 0
+  fi
+  now_epoch="$(time_log_now_utc_epoch)"
+  while IFS=$'\t' read -r name created; do
+    [[ -n "$name" ]] || continue
+    IFS='|' read -r cpref cver csuf < <(_docker_tag_parts "$name") || continue
+    [[ "$cpref" == "$pref" && "$csuf" == "$suf" ]] || continue
+    IFS=. read -r -a c_parts <<<"$cver"
+    (( ${#c_parts[@]} == ${#cur_parts[@]} )) || continue
+    _rust_version_gt "$cver" "$cur" || continue
+    created_epoch="$(npm_parse_iso8601_to_epoch "$created" 2>/dev/null || true)"
+    if [[ -n "$created_epoch" ]]; then
+      age_minutes=$(( (now_epoch - created_epoch) / 60 ))
+      (( age_minutes >= dep_updater_minimum_release_age_minutes )) || continue
+    fi
+    if [[ "${c_parts[0]}.${c_parts[1]:-}" == "${cur_parts[0]}.${cur_parts[1]:-}" ]]; then
+      if [[ -z "$patch" ]] || _rust_version_gt "$cver" "${patch%%$'\t'*}"; then
+        patch="${cver}"$'\t'"${name}"
+      fi
+    elif [[ -z "$minor" ]] || _rust_version_gt "$cver" "${minor%%$'\t'*}"; then
+      minor="${cver}"$'\t'"${name}"
+    fi
+  done < <(dep_runner_jq_string "docker hub tags" "$body" \
+    '.results[]? | [.name, (.tag_last_pushed // "")] | join("\t")' 2>/dev/null)
+  [[ -z "$patch" ]] || printf 'patch\t%s\n' "${patch#*$'\t'}"
+  [[ -z "$minor" ]] || printf 'minor\t%s\n' "${minor#*$'\t'}"
+}
+
 # dep_updater_read_dockerfiles <git-dir> <ref>
 # Reads every Dockerfile discovery found (not an `excluded` one), the same way as the tool-version
 # files (a regular file only, from the commit discovery named), and sets discovery_docker_images to
@@ -3643,6 +3729,7 @@ dep_updater_read_dockerfiles() {
   local -r git_dir="$1"
   local -r ref="$2"
   local df_kind df_path df_status df_rc df_found df_image df_tag df_digest df_class place_file_text
+  local df_upd_kind df_upd_tag
 
   while IFS=$'\t' read -r df_kind df_path df_status _; do
     [[ "$df_kind" == 'docker' && "$df_status" != 'excluded' ]] || continue
@@ -3659,6 +3746,13 @@ dep_updater_read_dockerfiles() {
       discovery_docker_images+="${df_path}"$'\t'"${df_image}"$'\t'"${df_tag}"$'\t'"${df_digest}"$'\t'"${df_class}"$'\n'
       printf 'NOTE: DOCKER_BASE_IMAGE path=%s image=%s tag=%s digest=%s kind=%s\n' \
         "$df_path" "$df_image" "$df_tag" "$df_digest" "$df_class" >&2
+      if [[ "$df_class" == 'versioned' && "$df_digest" == '-' ]]; then
+        while IFS=$'\t' read -r df_upd_kind df_upd_tag; do
+          [[ -n "$df_upd_kind" ]] || continue
+          printf 'NOTE: DOCKER_BASE_IMAGE_UPDATE path=%s image=%s tag=%s available=%s change=%s\n' \
+            "$df_path" "$df_image" "$df_tag" "$df_upd_tag" "$df_upd_kind" >&2
+        done < <(docker_pick_eligible_tags "$df_image" "$df_tag")
+      fi
     done < <(dep_discovery_dockerfile_images <<<"$place_file_text")
     if (( df_found == 0 )); then
       printf 'NOTE: DOCKER_BASE_IMAGE_UNREADABLE path=%s\n' "$df_path" >&2
