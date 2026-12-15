@@ -3663,7 +3663,9 @@ _docker_tag_parts() {
   printf '%s|%s|%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]}"
 }
 
-# docker_pick_eligible_tags <image> <tag>
+# docker_pick_eligible_tags <image> <tag> [cache_dir]
+# A cache directory shares one Docker Hub request (or one failure) between the base images of a repository
+# within a scan, because the reader asks once per `FROM` and its callers run in subshells.
 # Looks the image up on Docker Hub (first page of 100 tags, newest pushed first) and prints up to two lines:
 # `patch<TAB><tag>`, the newest tag with the same v-prefix, component count and suffix and the same
 # major.minor as <tag> that is newer than it and at least the release-age window old (a floating `3.12` has
@@ -3680,7 +3682,8 @@ _docker_tag_parts() {
 docker_pick_eligible_tags() {
   local -r image="$1"
   local -r tag="$2"
-  local repo body rows pref cur suf cpref cver csuf now_epoch created_epoch age_minutes name created
+  local -r cache_dir="${3:-}"
+  local repo body rows cache_key='' pref cur suf cpref cver csuf now_epoch created_epoch age_minutes name created
   local -a cur_parts=() c_parts=()
   local patch='' minor='' exit_code=0
 
@@ -3688,18 +3691,31 @@ docker_pick_eligible_tags() {
   repo="$(_docker_hub_repo "$image")" || return 0
   IFS='|' read -r pref cur suf < <(_docker_tag_parts "$tag") || return 0
   IFS=. read -r -a cur_parts <<<"$cur"
-  runner_exec "docker hub tags ${repo}" -- curl --silent --fail --max-time 15 --retry 2 --retry-delay 2 \
-    "https://hub.docker.com/v2/repositories/${repo}/tags?page_size=100&ordering=last_updated" \
-    || exit_code=$?
-  body="$(dep_runner_last_stdout)"
-  if [[ "$exit_code" != 0 || -z "$body" ]]; then
-    log "[docker] ${image}: Docker Hub lookup failed; release-age gate not applied, proposing nothing."
+  if [[ -n "$cache_dir" && -d "$cache_dir" ]]; then
+    cache_key="${cache_dir}/${repo//\//__}"
+  fi
+  if [[ -n "$cache_key" && -e "${cache_key}.fail" ]]; then
     return 0
   fi
-  if ! rows="$(dep_runner_jq_string "docker hub tags" "$body" \
-    '.results[]? | [.name, (.tag_last_pushed // "")] | join("\t")' 2>/dev/null)"; then
-    log "[docker] ${image}: Docker Hub response could not be decoded; proposing nothing."
-    return 0
+  if [[ -n "$cache_key" && -e "${cache_key}.rows" ]]; then
+    rows="$(<"${cache_key}.rows")"
+  else
+    runner_exec "docker hub tags ${repo}" -- curl --silent --fail --max-time 15 --retry 2 --retry-delay 2 \
+      "https://hub.docker.com/v2/repositories/${repo}/tags?page_size=100&ordering=last_updated" \
+      || exit_code=$?
+    body="$(dep_runner_last_stdout)"
+    if [[ "$exit_code" != 0 || -z "$body" ]]; then
+      log "[docker] ${image}: Docker Hub lookup failed; release-age gate not applied, proposing nothing."
+      [[ -z "$cache_key" ]] || : >"${cache_key}.fail"
+      return 0
+    fi
+    if ! rows="$(dep_runner_jq_string "docker hub tags" "$body" \
+      '.results[]? | [.name, (.tag_last_pushed // "")] | join("\t")' 2>/dev/null)"; then
+      log "[docker] ${image}: Docker Hub response could not be decoded; proposing nothing."
+      [[ -z "$cache_key" ]] || : >"${cache_key}.fail"
+      return 0
+    fi
+    [[ -z "$cache_key" ]] || printf '%s' "$rows" >"${cache_key}.rows"
   fi
   now_epoch="$(time_log_now_utc_epoch)"
   while IFS=$'\t' read -r name created; do
@@ -3740,8 +3756,9 @@ dep_updater_read_dockerfiles() {
   local -r git_dir="$1"
   local -r ref="$2"
   local df_kind df_path df_status df_rc df_found df_image df_tag df_digest df_class place_file_text
-  local df_upd_kind df_upd_tag
+  local df_upd_kind df_upd_tag docker_cache
 
+  docker_cache="$(mktemp -d)" || docker_cache=''
   while IFS=$'\t' read -r df_kind df_path df_status _; do
     [[ "$df_kind" == 'docker' && "$df_status" != 'excluded' ]] || continue
     df_rc=0
@@ -3762,13 +3779,14 @@ dep_updater_read_dockerfiles() {
           [[ -n "$df_upd_kind" ]] || continue
           printf 'NOTE: DOCKER_BASE_IMAGE_UPDATE path=%s image=%s tag=%s available=%s change=%s\n' \
             "$df_path" "$df_image" "$df_tag" "$df_upd_tag" "$df_upd_kind" >&2
-        done < <(docker_pick_eligible_tags "$df_image" "$df_tag")
+        done < <(docker_pick_eligible_tags "$df_image" "$df_tag" "$docker_cache")
       fi
     done < <(dep_discovery_dockerfile_images <<<"$place_file_text")
     if (( df_found == 0 )); then
       printf 'NOTE: DOCKER_BASE_IMAGE_UNREADABLE path=%s\n' "$df_path" >&2
     fi
   done <<<"$discovered_places"
+  [[ -z "$docker_cache" ]] || rm -rf "$docker_cache"
 }
 
 # dep_updater_read_tool_versions <git-dir> <ref>
