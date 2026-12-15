@@ -6306,6 +6306,18 @@ rp_prepare_candidate_worktree() {
     if [[ ! -e "${worktree_path}/.git" ]]; then
       rp_die "candidate fix path is not a git worktree, refusing to reset it: ${worktree_path}"
     fi
+    # Refresh origin/<default> before the caller rebuilds the branch; a kept recovery worktree
+    # otherwise checks out a stale tip and can open a PR on an outdated base (or report no changes).
+    # Check the exit explicitly: this function is often captured with $(...), so set -e does not
+    # propagate a failed fetch to the caller.
+    local fetch_exit=0
+    runner_exec "repo-practices git fetch origin reuse candidate" \
+      -- git -C "$repo_dir" fetch --prune origin \
+      || fetch_exit=$?
+    if (( fetch_exit != 0 )); then
+      rp_log_warn "could not fetch origin for candidate worktree reuse at ${worktree_path}"
+      return 1
+    fi
     status=""
     set +e
     status="$(rp_runner_exec_stdout "repo-practices git status porcelain candidate" \
@@ -6314,17 +6326,29 @@ rp_prepare_candidate_worktree() {
     status="${status//$'\n'/}"
     if [[ -n "$status" ]]; then
       # Scratch worktree owned by this tool (a failed earlier run leaves it dirty): reset it.
+      # Check exits explicitly: $(...) capture drops errexit, same as the fetch above.
+      local reset_exit=0 clean_exit=0
       rp_log_warn "resetting leftover changes in candidate fix worktree: ${worktree_path}"
       runner_exec "repo-practices git reset leftover candidate" \
-        -- git -C "$worktree_path" reset --hard
+        -- git -C "$worktree_path" reset --hard \
+        || reset_exit=$?
+      if (( reset_exit != 0 )); then
+        rp_log_warn "could not reset candidate worktree at ${worktree_path}"
+        return 1
+      fi
       runner_exec "repo-practices git clean leftover candidate" \
-        -- git -C "$worktree_path" clean --force -d
+        -- git -C "$worktree_path" clean --force -d \
+        || clean_exit=$?
+      if (( clean_exit != 0 )); then
+        rp_log_warn "could not clean candidate worktree at ${worktree_path}"
+        return 1
+      fi
     fi
     printf '%s\n' "$worktree_path"
     return 0
   fi
 
-  local wt_list
+  local wt_list fetch_exit=0 add_exit=0
 
   runner_exec "repo-practices git worktree prune" \
     -- git -C "$repo_dir" worktree prune || true
@@ -6341,9 +6365,19 @@ rp_prepare_candidate_worktree() {
   rm -rf "$worktree_path"
 
   runner_exec "repo-practices git fetch origin" \
-    -- git -C "$repo_dir" fetch --prune origin
+    -- git -C "$repo_dir" fetch --prune origin \
+    || fetch_exit=$?
+  if (( fetch_exit != 0 )); then
+    rp_log_warn "could not fetch origin before creating candidate worktree at ${worktree_path}"
+    return 1
+  fi
   runner_exec "repo-practices git worktree add" \
-    -- git -C "$repo_dir" worktree add --detach "$worktree_path" "origin/${default_branch}"
+    -- git -C "$repo_dir" worktree add --detach "$worktree_path" "origin/${default_branch}" \
+    || add_exit=$?
+  if (( add_exit != 0 )) || [[ ! -e "${worktree_path}/.git" ]]; then
+    rp_log_warn "could not create candidate worktree at ${worktree_path}"
+    return 1
+  fi
   printf '%s\n' "$worktree_path"
 }
 
@@ -6365,8 +6399,8 @@ rp_apply_candidate_fix_stack() {
   local slug="$1"
   local repo_dir default_branch worktree_path key key_slug path message single_message
   local branch created_any status have_clone apply_count verb detail blocked
-  local apply_exit_code
-  local show_ref_exit_code diff_exit_code quoted_wt
+  local apply_exit_code submit_exit_code edit_failed keep_recovery
+  local show_ref_exit_code diff_exit_code quoted_wt prepare_exit
   local pr_number pr_list_exit_code pr_edit_exit_code pr_body
   local pr_body_file mktemp_exit_code open_pr_url open_pr_exit_code
   local -a paths=()
@@ -6392,6 +6426,8 @@ rp_apply_candidate_fix_stack() {
     # Without a local clone the real run takes the API path, which only writes API-eligible files, so
     # the preview names what it cannot do and counts only what it would. --print counts the same way
     # and stays quiet unless --dry-run is also set.
+    # Count eligibility first, then the open-PR guard, then emit per-file lines — so a blocked
+    # preview never prints "would add" next to "would not add" / status=failed.
     have_clone=0
     apply_count=0
     blocked=0
@@ -6399,22 +6435,61 @@ rp_apply_candidate_fix_stack() {
       have_clone=1
     fi
     for path in "${paths[@]}"; do
-      verb="$(rp_candidate_fix_verb "$slug" "$path")"
       if (( have_clone == 0 )) && ! rp_candidate_fix_path_is_api_eligible "$path"; then
         blocked=1
+      else
+        apply_count=$(( apply_count + 1 ))
+      fi
+    done
+    # Match apply: an open candidate PR blocks the write. Check before any "would" lines,
+    # the API plan, or the "would open" summary so a preview never claims both outcomes.
+    if (( apply_count > 0 )); then
+      open_pr_url=''
+      open_pr_exit_code=0
+      open_pr_url="$(github_api_exec_with_rate_limit_retry "repo-practices gh pr list open candidate preview" \
+        -- gh pr list --repo "$slug" --head "$rp_candidate_batch_branch" --state open --json url \
+          --jq '.[0].url // empty')" \
+        || open_pr_exit_code=$?
+      open_pr_url="${open_pr_url//$'\n'/}"
+      if (( open_pr_exit_code != 0 )); then
+        if (( rp_dry_run )); then
+          rp_log_warn "[dry-run] ${slug}: could not check for an open PR on ${rp_candidate_batch_branch}"
+        elif (( rp_apply_print )); then
+          rp_log_warn "${slug}: could not check for an open PR on ${rp_candidate_batch_branch}"
+        fi
+        rp_apply_group_note_failed "$slug" candidate-files
+        return 0
+      fi
+      if [[ -n "$open_pr_url" ]]; then
+        if (( rp_dry_run )); then
+          detail="[dry-run] ${slug}: candidate fixes PR already exists: ${open_pr_url};"
+          detail+=" would not add ${paths[*]}"
+          rp_log_warn "$detail"
+        elif (( rp_apply_print )); then
+          detail="${slug}: candidate fixes PR already exists: ${open_pr_url};"
+          detail+=" not adding ${paths[*]} (merge or close it, then re-run --apply-fix)"
+          rp_log_warn "$detail"
+        fi
+        rp_apply_group_note_failed "$slug" candidate-files
+        return 0
+      fi
+    fi
+    for path in "${paths[@]}"; do
+      verb="$(rp_candidate_fix_verb "$slug" "$path")"
+      if (( have_clone == 0 )) && ! rp_candidate_fix_path_is_api_eligible "$path"; then
         if (( rp_dry_run )); then
           detail="[dry-run] ${slug}: cannot ${verb} ${path}"
           detail+=" without a local clone (run --apply-fix from the clone)"
           rp_log_warn "$detail"
         fi
-      else
-        if (( rp_dry_run )); then
-          detail="[dry-run] ${slug}: would ${verb} ${path} in ${rp_candidate_batch_branch}"
-          rp_log_warn "$detail"
-        fi
-        apply_count=$(( apply_count + 1 ))
+      elif (( rp_dry_run )); then
+        detail="[dry-run] ${slug}: would ${verb} ${path} in ${rp_candidate_batch_branch}"
+        rp_log_warn "$detail"
       fi
     done
+    if (( have_clone == 0 && apply_count > 0 && rp_apply_print )); then
+      rp_apply_print_candidate_api_writes "$slug"
+    fi
     if (( rp_dry_run )); then
       if (( apply_count == 0 )); then
         detail="[dry-run] ${slug}: no candidate PR would open"
@@ -6422,7 +6497,6 @@ rp_apply_candidate_fix_stack() {
         rp_log_warn "$detail"
       else
         detail="[dry-run] ${slug}: would open one PR for ${apply_count} file(s)"
-        detail+=" (unless a candidate PR is already open)"
         rp_log_warn "$detail"
       fi
     fi
@@ -6471,7 +6545,18 @@ rp_apply_candidate_fix_stack() {
   fi
 
   default_branch="$(rp_runner_gh_api_stream "repo-practices default branch" "repos/${slug}" --jq '.default_branch // "main"')"
+  # Capture exit explicitly: $(...) drops errexit without inherit_errexit (fetch failure must stop).
+  prepare_exit=0
+  set +e
   worktree_path="$(rp_prepare_candidate_worktree "$repo_dir" "$default_branch")"
+  prepare_exit=$?
+  set -e
+  worktree_path="${worktree_path//$'\n'/}"
+  if (( prepare_exit != 0 )) || [[ -z "$worktree_path" ]]; then
+    rp_apply_group_note_failed "$slug" candidate-files
+    rp_log_warn "${slug}: could not prepare candidate worktree; skipping candidate fixes"
+    return 0
+  fi
   branch="$rp_candidate_batch_branch"
   message="$(rp_candidate_batch_message "$slug" "${#paths[@]}" "$single_message")"
 
@@ -6509,70 +6594,103 @@ rp_apply_candidate_fix_stack() {
     rp_log_warn "${slug}: candidate fixes produce no file changes (${paths[*]})"
   fi
 
+  keep_recovery=0
+  edit_failed=0
   if [[ "$created_any" -eq 1 ]]; then
     # The candidate PR is always submitted as a gh stack (Graphite is retired, #772), whatever
     # the target repo's marker says; a leftover graphite marker is reported by the audit itself.
     quoted_wt="$(printf '%q' "$worktree_path")"
     # Keep runner_sh label+script on one line for the runner-adoption ratchet.
     runner_sh "repo-practices gh stack init" "cd ${quoted_wt} && gh stack init --base $(printf '%q' "$default_branch") $(printf '%q' "$branch")"
-    stacking_tool_submit_as "$stacking_tool_value_gh_stack" "$worktree_path"
-    status=""
-    set +e
-    status="$(rp_runner_exec_stdout "repo-practices git status after submit" \
-      -- git -C "$worktree_path" status --porcelain)"
-    set -e
-    status="${status//$'\n'/}"
-    if [[ -n "$status" ]]; then
-      rp_die "candidate fix worktree is dirty after submit: ${worktree_path}"
-    fi
-
-    # `gh stack submit` generates its own minimal PR body (just a tool footer) and does
-    # not read the commit message body. Overwrite the PR body
-    # directly so the rollout notice actually reaches the PR, not just the commit history.
-    # The title is set here too: gh stack derives it from the branch name ("repo practices/candidate fixes"), and
-    # a repo whose squash title is not a release signal never gets it corrected by the Conventional Commits check.
-    pr_number=''
-    pr_list_exit_code=0
-    pr_number="$(github_api_exec_with_rate_limit_retry "repo-practices gh pr list candidate stack branch" \
-      -- gh pr list --repo "$slug" --head "$branch" --state open --json number \
-        --jq '.[0].number // empty')" \
-      || pr_list_exit_code=$?
-    pr_number="${pr_number//$'\n'/}"
-    if (( pr_list_exit_code != 0 )) || [[ -z "$pr_number" ]]; then
-      rp_log_warn "${slug}: could not resolve PR number for candidate branch ${branch} — skipping the title and rollout-notice body edit (the PR keeps its branch-name title)"
+    submit_exit_code=0
+    stacking_tool_submit_as "$stacking_tool_value_gh_stack" "$worktree_path" \
+      || submit_exit_code=$?
+    if (( submit_exit_code != 0 )); then
+      detail="${slug}: candidate stack submit failed (exit ${submit_exit_code});"
+      detail+=" leaving ${worktree_path} (cd there, gh stack init --base ${default_branch} ${branch},"
+      detail+=" then gh stack submit --auto --open; if a PR is already open, gh pr edit <n> --repo ${slug}"
+      detail+=" --title … --body-file … for the rollout notice)."
+      detail+=" A fresh --apply-fix rebuilds the branch instead."
+      rp_log_warn "$detail"
+      rp_apply_group_note_failed "$slug" candidate-files
+      keep_recovery=1
     else
-      pr_body="$(rp_candidate_batch_body "$branch" "${paths[@]}")"
-      pr_body_file=''
-      mktemp_exit_code=0
-      pr_body_file="$(rp_runner_exec_stdout "repo-practices mktemp candidate stack pr body" -- mktemp)" \
-        || mktemp_exit_code=$?
-      pr_body_file="${pr_body_file//$'\n'/}"
-      if (( mktemp_exit_code != 0 )) || [[ -z "$pr_body_file" ]]; then
-        rp_log_warn "${slug}: could not create a temp file for the rollout-notice body — skipping the title and body edit on PR #${pr_number} (${branch}); it keeps its branch-name title"
+      status=""
+      set +e
+      status="$(rp_runner_exec_stdout "repo-practices git status after submit" \
+        -- git -C "$worktree_path" status --porcelain)"
+      set -e
+      status="${status//$'\n'/}"
+      if [[ -n "$status" ]]; then
+        rp_die "candidate fix worktree is dirty after submit: ${worktree_path}"
+      fi
+
+      # `gh stack submit` generates its own minimal PR body (just a tool footer) and does
+      # not read the commit message body. Overwrite the PR body
+      # directly so the rollout notice actually reaches the PR, not just the commit history.
+      # The title is set here too: gh stack derives it from the branch name ("repo practices/candidate fixes"), and
+      # a repo whose squash title is not a release signal never gets it corrected by the Conventional Commits check.
+      pr_number=''
+      pr_list_exit_code=0
+      pr_number="$(github_api_exec_with_rate_limit_retry "repo-practices gh pr list candidate stack branch" \
+        -- gh pr list --repo "$slug" --head "$branch" --state open --json number \
+          --jq '.[0].number // empty')" \
+        || pr_list_exit_code=$?
+      pr_number="${pr_number//$'\n'/}"
+      if (( pr_list_exit_code != 0 )) || [[ -z "$pr_number" ]]; then
+        detail="${slug}: could not resolve PR number for candidate branch ${branch} after submit;"
+        detail+=" leaving ${worktree_path} (if the PR is open, gh pr edit <n> --repo ${slug}"
+        detail+=" --title … --body-file … for the title and rollout notice;"
+        detail+=" else cd there, gh stack init --base ${default_branch} ${branch},"
+        detail+=" then gh stack submit --auto --open, or re-run --apply-fix to rebuild)."
+        rp_log_warn "$detail"
+        rp_apply_group_note_failed "$slug" candidate-files
+        keep_recovery=1
       else
-        printf '%s' "$pr_body" >"$pr_body_file"
-        pr_edit_exit_code=0
-        github_api_exec_with_rate_limit_retry "repo-practices gh pr edit candidate stack rollout notice" \
-          -- gh pr edit "$pr_number" --repo "$slug" --title "$message" --body-file "$pr_body_file" \
-          >/dev/null || pr_edit_exit_code=$?
-        rm -f "$pr_body_file"
-        if (( pr_edit_exit_code != 0 )); then
-          rp_log_warn "${slug}: failed to set the title and rollout-notice body on PR #${pr_number} (${branch})"
+        pr_body="$(rp_candidate_batch_body "$branch" "${paths[@]}")"
+        pr_body_file=''
+        mktemp_exit_code=0
+        pr_body_file="$(rp_runner_exec_stdout "repo-practices mktemp candidate stack pr body" -- mktemp)" \
+          || mktemp_exit_code=$?
+        pr_body_file="${pr_body_file//$'\n'/}"
+        if (( mktemp_exit_code != 0 )) || [[ -z "$pr_body_file" ]]; then
+          rp_log_warn "${slug}: could not create a temp file for the rollout-notice body on PR #${pr_number} (${branch})"
+          edit_failed=1
+        else
+          printf '%s' "$pr_body" >"$pr_body_file"
+          pr_edit_exit_code=0
+          github_api_exec_with_rate_limit_retry "repo-practices gh pr edit candidate stack rollout notice" \
+            -- gh pr edit "$pr_number" --repo "$slug" --title "$message" --body-file "$pr_body_file" \
+            >/dev/null || pr_edit_exit_code=$?
+          rm -f "$pr_body_file"
+          if (( pr_edit_exit_code != 0 )); then
+            rp_log_warn "${slug}: failed to set the title and rollout-notice body on PR #${pr_number} (${branch})"
+            edit_failed=1
+          fi
+        fi
+        if (( edit_failed == 1 )); then
+          rp_apply_group_note_failed "$slug" candidate-files
+        else
+          rp_log_warn "${slug}: submitted candidate fixes PR from ${worktree_path}"
+          rp_apply_note_candidate_files_written "$slug" 1
         fi
       fi
     fi
-    rp_log_warn "${slug}: submitted candidate fixes PR from ${worktree_path}"
+  else
+    rp_apply_note_candidate_files_written "$slug" 0
   fi
-  rp_apply_note_candidate_files_written "$slug" "$created_any"
 
-  # The PR lives on the remote now: drop the scratch worktree and local branch so the consumer
-  # clone is left as it was found.
+  # Drop local gh-stack tracking even when keeping the worktree: otherwise the next --apply-fix
+  # aborts at gh stack init on the same branch name. --local leaves the remote alone. A kept
+  # worktree is for a manual gh stack init + submit from that path; a fresh --apply-fix deletes
+  # the stale branch and restages every queued file.
   if [[ "$created_any" -eq 1 ]]; then
-    # Deleting the git branch would leave gh-stack's local tracking behind and confuse the next
-    # run on the same fixed branch name; --local leaves the remote stack alone.
     # Keep runner_sh label+script on one line for the runner-adoption ratchet.
     runner_sh "repo-practices gh stack unstack candidate" --probe "cd ${quoted_wt} && gh stack unstack --local" \
       || rp_log_warn "${slug}: could not remove local gh-stack tracking for ${branch}"
+  fi
+  if (( keep_recovery == 1 )); then
+    return 0
   fi
   runner_exec "repo-practices git worktree remove candidate" \
     -- git -C "$repo_dir" worktree remove --force "$worktree_path" \
@@ -6584,22 +6702,53 @@ rp_apply_candidate_fix_stack() {
 
 rp_apply_codeowners_pr() {
   local slug="$1"
+  local print_exit=0 login login_exit=0
+  local default_branch base_sha branch_name existing_sha content encoded_content pr_url
+  local -a put_args=()
 
   rp_apply_group_begin "$slug" codeowners
   if (( rp_apply_print )); then
-    rp_apply_print_codeowners "$slug"
+    rp_apply_print_codeowners "$slug" || print_exit=$?
+    if (( print_exit != 0 )); then
+      rp_apply_group_note_failed "$slug" codeowners
+      if (( ! rp_dry_run )); then
+        return 0
+      fi
+    fi
   fi
   if (( rp_dry_run || rp_apply_print )); then
+    if (( print_exit != 0 )); then
+      if (( rp_dry_run )); then
+        rp_log_warn "[dry-run] ${slug}: would not open a CODEOWNERS PR (authenticated login unavailable)"
+      fi
+      rp_apply_group_note_failed "$slug" codeowners
+      return 0
+    fi
+    # Plain --dry-run (no --print) still needs the login: apply would refuse an empty one.
+    if (( rp_dry_run && ! rp_apply_print )); then
+      login_exit=0
+      login="$(rp_authenticated_github_login)" || login_exit=$?
+      login="${login//$'\n'/}"
+      if (( login_exit != 0 )) || [[ -z "$login" ]]; then
+        rp_log_warn "[dry-run] ${slug}: would not open a CODEOWNERS PR (authenticated login unavailable)"
+        rp_apply_group_note_failed "$slug" codeowners
+        return 0
+      fi
+    fi
     if (( rp_dry_run )); then
       rp_log_warn "[dry-run] ${slug}: would open a PR adding CODEOWNERS"
     fi
     rp_apply_group_note_applied "$slug" codeowners
     return 0
   fi
-  local login default_branch base_sha branch_name existing_sha content encoded_content pr_url
-  local -a put_args=()
 
-  login="$(rp_authenticated_github_login)"
+  login="$(rp_authenticated_github_login)" || login_exit=$?
+  login="${login//$'\n'/}"
+  if (( login_exit != 0 )) || [[ -z "$login" ]]; then
+    rp_log_warn "${slug}: could not read the authenticated GitHub login; skipping CODEOWNERS remediation"
+    rp_apply_group_note_failed "$slug" codeowners
+    return 1
+  fi
   default_branch="$(rp_runner_gh_api_stream "repo-practices codeowners default branch" "repos/${slug}" --jq '.default_branch // "main"')"
   base_sha="$(rp_runner_gh_api_stream "repo-practices codeowners base sha" "repos/${slug}/git/ref/heads/${default_branch}" --jq '.object.sha')"
   branch_name='repo-practices/add-codeowners'
@@ -8650,6 +8799,22 @@ rp_apply_selected() {
   rp_apply_group_wanted "$group"
 }
 
+# rp_apply_clear_group_outcomes <slug>
+# Drop prior touched/failed/checked markers for this slug so a second audit of the same
+# --repo does not keep a stale failed status from the first pass.
+rp_apply_clear_group_outcomes() {
+  local slug="$1"
+  local group key
+
+  [[ -n "$slug" ]] || return 0
+  for group in "${rp_apply_groups[@]}"; do
+    key="${slug}|${group}"
+    unset "rp_apply_group_checked[${key}]"
+    unset "rp_apply_group_failed[${key}]"
+    unset "rp_apply_group_touched[${key}]"
+  done
+}
+
 # rp_apply_group_note_applied <slug> <group>
 rp_apply_group_note_applied() {
   local slug="$1"
@@ -8807,14 +8972,65 @@ rp_apply_print_queued_candidate_files() {
   printf 'NOTE: APPLY_PRINT repo=%s group=candidate-files\n' "$slug" >&2
 }
 
+# rp_apply_print_candidate_api_writes <slug>
+# Print the Contents API branch + PUT plan used when --apply-fix has no local clone.
+# BASE_SHA is a placeholder; resolve it with the printed tip lookup before running the POST.
+rp_apply_print_candidate_api_writes() {
+  local slug="$1"
+  local key key_slug path content message encoded_content branch_name
+  local -a api_paths=()
+
+  branch_name="$rp_candidate_batch_branch"
+  rp_apply_active_group="candidate-files"
+  rp_apply_active_slug="$slug"
+  for key in "${rp_candidate_fix_keys[@]}"; do
+    key_slug="${key%%|*}"
+    [[ "$key_slug" == "$slug" ]] || continue
+    path="${rp_candidate_fix_paths[$key]}"
+    rp_candidate_fix_path_is_api_eligible "$path" || continue
+    content="${rp_candidate_fix_contents[$key]}"
+    [[ "$content" != "$rp_candidate_delete_marker" ]] || continue
+    api_paths+=("$path")
+  done
+  (( ${#api_paths[@]} > 0 )) || return 0
+
+  message="$(rp_candidate_batch_message "$slug" "${#api_paths[@]}" \
+    "${rp_candidate_fix_messages[${slug}|${api_paths[0]}]:-chore: apply repo-practices candidate fix}")"
+  rp_apply_print_out "# group=candidate-files repo=${slug} action=api-plan"
+  rp_apply_print_out "# No local clone: apply uses the Contents API. Substitute BASE_SHA with the"
+  rp_apply_print_out "# default-branch tip (gh api repos/${slug}/git/ref/heads/<default> --jq .object.sha)."
+  rp_apply_print_out "# If refs/heads/${branch_name} already exists: DELETE it when its tip differs"
+  rp_apply_print_out "# from BASE_SHA, then POST; skip the POST when the tip already matches BASE_SHA."
+  rp_apply_print_out "# For a path that already exists on the branch, add -f sha=<blob> from"
+  rp_apply_print_out "# repos/${slug}/contents/<path>?ref=${branch_name} --jq .sha (create needs no sha)."
+  rp_apply_print_out "# Optional stale-ref cleanup (only when the tip differs from BASE_SHA):"
+  rp_apply_print_gh_api_command -X DELETE "repos/${slug}/git/refs/heads/${branch_name}"
+  rp_apply_print_gh_api_command -X POST "repos/${slug}/git/refs" \
+    -f "ref=refs/heads/${branch_name}" -f 'sha=BASE_SHA'
+  for path in "${api_paths[@]}"; do
+    content="${rp_candidate_fix_contents[${slug}|${path}]}"
+    encoded_content="$(printf '%s' "$content" | base64 | tr -d '\n')"
+    rp_apply_print_gh_api_command -X PUT "repos/${slug}/contents/${path}" \
+      -f "message=${message}" \
+      -f "content=${encoded_content}" \
+      -f "branch=${branch_name}"
+  done
+  rp_apply_print_out "# Then open one PR from ${branch_name} onto the default branch."
+}
+
 # rp_apply_print_codeowners <slug>
 # Same body rp_apply_codeowners_pr would commit: the authenticated login as the global owner.
 rp_apply_print_codeowners() {
   local slug="$1"
   local login content
+  local login_exit=0
 
-  login="$(rp_authenticated_github_login)"
+  login="$(rp_authenticated_github_login)" || login_exit=$?
   login="${login//$'\n'/}"
+  if (( login_exit != 0 )) || [[ -z "$login" ]]; then
+    rp_log_warn "${slug}: could not read the authenticated GitHub login; CODEOWNERS preview skipped"
+    return 1
+  fi
   content="# Repository ownership"$'\n'"* @${login}"$'\n'
   rp_apply_active_group=codeowners
   rp_apply_active_slug="$slug"
@@ -8824,6 +9040,7 @@ rp_apply_print_codeowners() {
   printf '%s' "$content" >&"${rp_apply_print_fd}"
   rp_apply_print_out '----- END .github/CODEOWNERS -----'
   printf 'NOTE: APPLY_PRINT repo=%s group=codeowners\n' "$slug" >&2
+  return 0
 }
 
 # rp_apply_add_groups <only|skip> <comma-separated names>
@@ -11251,7 +11468,9 @@ rp_check_deployment_env_protection() {
 # is advisory (a repo falls back to copilot then coderabbit); a malformed value FAILS.
 # ---------------------------------------------------------------------------
 
-rp_agent_reviewers_schema_applied=0
+# org → 1 defined this run, 2 tried and failed. Keyed by org so a multi-org --all run
+# does not treat one org's result as another's (repository-helpers#990 follow-up).
+declare -A rp_agent_reviewers_schema_applied=()
 
 # rp_agent_reviewers_allowed_json — JSON array of the reviewers the multi-select accepts.
 rp_agent_reviewers_allowed_json() {
@@ -11274,20 +11493,21 @@ rp_agent_reviewers_put_schema() {
     --method PUT "orgs/${org}/properties/schema/${name}"
 }
 
-# rp_apply_agent_reviewers_schema <org> — define the three agent review org properties once per run.
+# rp_apply_agent_reviewers_schema <org> — define the three agent review org properties once per org.
 # GitHub rejects default_value on an optional property, so an unset value is the default.
 rp_apply_agent_reviewers_schema() {
   local -r org="$1"
   local allowed payload
   local put_exit_code=0
+  local cached="${rp_agent_reviewers_schema_applied[$org]:-0}"
 
-  # 0: not tried, 1: defined, 2: tried and failed. A failed try is not repeated (no retry
-  # storm across repos) but still reports failure, so every repo gets the settings suggestion.
-  if (( rp_agent_reviewers_schema_applied == 1 )); then
+  # 0: not tried, 1: defined, 2: tried and failed. A failed try is not repeated for the same
+  # org (no retry storm across repos) but still reports failure, so every repo gets the suggestion.
+  if (( cached == 1 )); then
     rp_apply_group_note_applied "$rp_current_slug" agent-review-properties
     return 0
   fi
-  if (( rp_agent_reviewers_schema_applied == 2 )); then
+  if (( cached == 2 )); then
     rp_apply_group_note_failed "$rp_current_slug" agent-review-properties
     return 1
   fi
@@ -11318,11 +11538,11 @@ rp_apply_agent_reviewers_schema() {
   fi
   if (( put_exit_code != 0 )); then
     rp_log_warn "${org}: could not define the agent review custom properties (the gh token needs the admin:org scope); define them in the org settings instead"
-    rp_agent_reviewers_schema_applied=2
+    rp_agent_reviewers_schema_applied["$org"]=2
     rp_apply_group_note_failed "$rp_current_slug" agent-review-properties
     return 1
   fi
-  rp_agent_reviewers_schema_applied=1
+  rp_agent_reviewers_schema_applied["$org"]=1
   rp_apply_group_note_applied "$rp_current_slug" agent-review-properties
   return 0
 }
@@ -11423,6 +11643,19 @@ rp_check_agent_reviewers_property() {
     fi
   fi
   rp_agent_reviewers_schema_defined "${slug%%/*}" || defined_exit=$?
+  if (( defined_exit == 2 )); then
+    # Schema unread: leave the group not-checked. Invalid repo values still fail the audit.
+    # Surface the unread schema so audits do not silently drop the agent-reviewers line.
+    if [[ "$rp_suggest" -eq 1 ]]; then
+      rp_log_suggest "${slug}: could not read org custom property schema"
+    else
+      rp_log_warn "${slug}: could not read org custom property schema"
+    fi
+    if (( value_invalid != 0 )); then
+      return 1
+    fi
+    return 0
+  fi
   if (( defined_exit == 1 )); then
     if rp_apply_selected agent-review-properties; then
       if ! rp_apply_agent_reviewers_schema "${slug%%/*}"; then
@@ -11647,6 +11880,10 @@ rp_check_one_repo() {
   # audit. Reset once, here, so that mark survives and the previous repo's flag does not leak.
   # Merge-only never reaches the file audit (repository-helpers#980).
   rp_apply_candidate_reads_failed=0
+  # A repeated --repo slug must not keep a prior failed/applied marker from an earlier pass.
+  if (( rp_apply_fix )); then
+    rp_apply_clear_group_outcomes "$slug"
+  fi
 
   # A sweep of the whole org outlives a one-hour GitHub App installation token: renew it between repositories
   # (a no-op unless the caller activated github-app-auth).
@@ -11714,11 +11951,12 @@ rp_check_one_repo() {
     if ! rp_check_stacking_tool "$slug"; then
       total_fail=$(( total_fail + 1 ))
     fi
-    rp_apply_candidate_audit_open=0
-    if ! rp_check_secret_audit_intake "$slug"; then
+    # stacking-docs can queue a pr-ship refresh; keep its gating reads inside the window.
+    if ! rp_check_stacking_docs_consistency "$slug"; then
       total_fail=$(( total_fail + 1 ))
     fi
-    if ! rp_check_stacking_docs_consistency "$slug"; then
+    rp_apply_candidate_audit_open=0
+    if ! rp_check_secret_audit_intake "$slug"; then
       total_fail=$(( total_fail + 1 ))
     fi
     rp_apply_candidate_audit_open=1
