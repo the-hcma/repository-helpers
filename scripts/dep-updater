@@ -2673,12 +2673,17 @@ dep_runner_jq_string() {
   local -r label="$1"
   local -r json="$2"
   local -r filter="$3"
+  local -r mode="${4:-}"
   local tmp_json exit_code
+  local -a probe_args=()
+
+  # An optional lookup passes --probe so a failure is not recorded as a command failure of the run.
+  [[ "$mode" != '--probe' ]] || probe_args=(--probe)
 
   tmp_json="$(mktemp)"
   printf '%s' "$json" >"$tmp_json"
   exit_code=0
-  runner_exec "$label" --stream-stdout -- jq -r "$filter" "$tmp_json" || exit_code=$?
+  runner_exec "$label" "${probe_args[@]}" --stream-stdout -- jq -r "$filter" "$tmp_json" || exit_code=$?
   rm -f "$tmp_json"
   return "$exit_code"
 }
@@ -3631,19 +3636,134 @@ dep_updater_read_place_file() {
   return "$pf_rc"
 }
 
+# _docker_hub_repo <image>
+# Prints the Docker Hub repository path (`library/<name>` for an official image, else `<ns>/<name>`) of an
+# image reference, or nothing (return 1) for an image on another registry (the first component holds a `.`
+# or `:`, or is `localhost`) or a path with more than two components. Only Docker Hub is looked up.
+_docker_hub_repo() {
+  local image="$1"
+  local first
+
+  image="${image#docker.io/}"
+  image="${image#index.docker.io/}"
+  first="${image%%/*}"
+  if [[ "$image" == */* && ( "$first" == *.* || "$first" == *:* || "$first" == localhost ) ]]; then
+    return 1
+  fi
+  case "$image" in
+    */*/*) return 1 ;;
+    */*) printf '%s' "$image" ;;
+    *) printf 'library/%s' "$image" ;;
+  esac
+}
+
+# _docker_tag_parts <tag>
+# Prints `<v-prefix>|<version>|<suffix>` for a versioned tag (`v1.2.3-slim` gives `v`, `1.2.3`,
+# `-slim`), or returns 1 when the tag is not dotted-numeric with an empty or `-`-led suffix.
+_docker_tag_parts() {
+  local -r tag="$1"
+  local -r re='^(v?)([0-9]+(\.[0-9]+)*)((-[A-Za-z0-9._-]+)?)$'
+
+  [[ "$tag" =~ $re ]] || return 1
+  printf '%s|%s|%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]}"
+}
+
+# docker_pick_eligible_tags <image> <tag> [cache_dir]
+# A cache directory shares one Docker Hub request (or one failure) between the base images of a repository
+# within a scan, because the reader asks once per `FROM` and its callers run in subshells.
+# Looks the image up on Docker Hub (first page of 100 tags, newest pushed first) and prints up to two lines:
+# `patch<TAB><tag>`, the newest tag with the same v-prefix, component count and suffix and the same
+# major.minor as <tag> that is newer than it and at least the release-age window old (a floating `3.12` has
+# no newer tag of its own major.minor, so it gets none), and `minor<TAB><tag>`, the newest tag of the same
+# shape in a newer minor or major that is old enough, reported but never applied. Prints nothing and
+# returns 0 when nothing qualifies, silently for an image on another registry or a tag it cannot parse, and
+# with one log line when Docker Hub cannot be read. A tag with no usable push time is not proposed. The age
+# is Docker Hub's `tag_last_pushed`, the last push and not the first publication (Hub exposes no other
+# date): an image that is rebuilt and re-pushed under the same tag looks younger than it is, so a frequently
+# rebuilt current patch may never pass the gate and a busy image can fill the newest-100 page with recent
+# pushes. Both only withhold a proposal, never hasten one, and the output is report-only; the slice that
+# writes the bump must settle a better age source first.
+# DEP_UPDATER_SKIP_DOCKER_REGISTRY=1 turns the lookup off.
+docker_pick_eligible_tags() {
+  local -r image="$1"
+  local -r tag="$2"
+  local -r cache_dir="${3:-}"
+  local repo body rows cache_key='' pref cur suf cpref cver csuf now_epoch created_epoch age_minutes name created
+  local -a cur_parts=() c_parts=()
+  local patch='' minor='' exit_code=0
+
+  [[ "${DEP_UPDATER_SKIP_DOCKER_REGISTRY:-0}" != '1' ]] || return 0
+  repo="$(_docker_hub_repo "$image")" || return 0
+  IFS='|' read -r pref cur suf < <(_docker_tag_parts "$tag") || return 0
+  IFS=. read -r -a cur_parts <<<"$cur"
+  if [[ -n "$cache_dir" && -d "$cache_dir" ]]; then
+    cache_key="${cache_dir}/${repo//\//__}"
+  fi
+  if [[ -n "$cache_key" && -e "${cache_key}.fail" ]]; then
+    return 0
+  fi
+  if [[ -n "$cache_key" && -e "${cache_key}.rows" ]]; then
+    rows="$(<"${cache_key}.rows")"
+  else
+    runner_exec "docker hub tags ${repo}" --probe -- curl --silent --fail --max-time 15 --retry 2 --retry-delay 2 \
+      "https://hub.docker.com/v2/repositories/${repo}/tags?page_size=100&ordering=last_updated" \
+      || exit_code=$?
+    body="$(dep_runner_last_stdout)"
+    if [[ "$exit_code" != 0 || -z "$body" ]]; then
+      printf 'NOTE: DOCKER_HUB_LOOKUP_FAILED image=%s reason=request; release-age gate not applied, proposing nothing\n' "$image" >&2
+      [[ -z "$cache_key" ]] || : >"${cache_key}.fail"
+      return 0
+    fi
+    if ! rows="$(dep_runner_jq_string "docker hub tags" "$body" \
+      'if (.results | type) == "array" then .results[] | [.name, (.tag_last_pushed // "")] | join("\t") else error("results is not an array") end' --probe 2>/dev/null)"; then
+      printf 'NOTE: DOCKER_HUB_LOOKUP_FAILED image=%s reason=undecodable-response; proposing nothing\n' "$image" >&2
+      [[ -z "$cache_key" ]] || : >"${cache_key}.fail"
+      return 0
+    fi
+    [[ -z "$cache_key" ]] || printf '%s' "$rows" >"${cache_key}.rows"
+  fi
+  now_epoch="$(time_log_now_utc_epoch)"
+  while IFS=$'\t' read -r name created; do
+    [[ -n "$name" ]] || continue
+    IFS='|' read -r cpref cver csuf < <(_docker_tag_parts "$name") || continue
+    [[ "$cpref" == "$pref" && "$csuf" == "$suf" ]] || continue
+    IFS=. read -r -a c_parts <<<"$cver"
+    (( ${#c_parts[@]} == ${#cur_parts[@]} )) || continue
+    _rust_version_gt "$cver" "$cur" || continue
+    created_epoch="$(npm_parse_iso8601_to_epoch "$created" 2>/dev/null || true)"
+    # No usable push time: the age cannot be shown, so the tag is not proposed (the registry-wide fail-open
+    # applies to a lookup that fails, not to a tag we cannot date).
+    [[ -n "$created_epoch" ]] || continue
+    age_minutes=$(( (now_epoch - created_epoch) / 60 ))
+    (( age_minutes >= dep_updater_minimum_release_age_minutes )) || continue
+    if [[ "${c_parts[0]}.${c_parts[1]:-}" == "${cur_parts[0]}.${cur_parts[1]:-}" ]]; then
+      if [[ -z "$patch" ]] || _rust_version_gt "$cver" "${patch%%$'\t'*}"; then
+        patch="${cver}"$'\t'"${name}"
+      fi
+    elif [[ -z "$minor" ]] || _rust_version_gt "$cver" "${minor%%$'\t'*}"; then
+      minor="${cver}"$'\t'"${name}"
+    fi
+  done <<<"$rows"
+  [[ -z "$patch" ]] || printf 'patch\t%s\n' "${patch#*$'\t'}"
+  [[ -z "$minor" ]] || printf 'minor\t%s\n' "${minor#*$'\t'}"
+}
+
 # dep_updater_read_dockerfiles <git-dir> <ref>
 # Reads every Dockerfile discovery found (not an `excluded` one), the same way as the tool-version
 # files (a regular file only, from the commit discovery named), and sets discovery_docker_images to
 # `path<TAB>image<TAB>tag<TAB>digest<TAB>kind` rows, one per `FROM` base image. Each is one
 # `NOTE: DOCKER_BASE_IMAGE path=... image=... tag=... digest=... kind=...` line (`-` for an empty tag
-# or digest): reported, never rewritten, because moving a base image needs a registry lookup and a
-# support decision. A file that cannot be read, or that has no `FROM` line, is
+# or digest): reported, never rewritten, because moving a base image is a support decision. A `versioned`
+# image with no digest is also looked up (docker_pick_eligible_tags) and each newer tag is one
+# `NOTE: DOCKER_BASE_IMAGE_UPDATE path=... image=... tag=... available=... change=patch|minor`. A file that cannot be read, or that has no `FROM` line, is
 # `NOTE: DOCKER_BASE_IMAGE_UNREADABLE`, never an empty result.
 dep_updater_read_dockerfiles() {
   local -r git_dir="$1"
   local -r ref="$2"
   local df_kind df_path df_status df_rc df_found df_image df_tag df_digest df_class place_file_text
+  local df_upd_kind df_upd_tag docker_cache
 
+  docker_cache="$(mktemp -d)" || docker_cache=''
   while IFS=$'\t' read -r df_kind df_path df_status _; do
     [[ "$df_kind" == 'docker' && "$df_status" != 'excluded' ]] || continue
     df_rc=0
@@ -3659,11 +3779,19 @@ dep_updater_read_dockerfiles() {
       discovery_docker_images+="${df_path}"$'\t'"${df_image}"$'\t'"${df_tag}"$'\t'"${df_digest}"$'\t'"${df_class}"$'\n'
       printf 'NOTE: DOCKER_BASE_IMAGE path=%s image=%s tag=%s digest=%s kind=%s\n' \
         "$df_path" "$df_image" "$df_tag" "$df_digest" "$df_class" >&2
+      if [[ "$df_class" == 'versioned' && "$df_digest" == '-' ]]; then
+        while IFS=$'\t' read -r df_upd_kind df_upd_tag; do
+          [[ -n "$df_upd_kind" ]] || continue
+          printf 'NOTE: DOCKER_BASE_IMAGE_UPDATE path=%s image=%s tag=%s available=%s change=%s\n' \
+            "$df_path" "$df_image" "$df_tag" "$df_upd_tag" "$df_upd_kind" >&2
+        done < <(docker_pick_eligible_tags "$df_image" "$df_tag" "$docker_cache")
+      fi
     done < <(dep_discovery_dockerfile_images <<<"$place_file_text")
     if (( df_found == 0 )); then
       printf 'NOTE: DOCKER_BASE_IMAGE_UNREADABLE path=%s\n' "$df_path" >&2
     fi
   done <<<"$discovered_places"
+  [[ -z "$docker_cache" ]] || rm -rf "$docker_cache"
 }
 
 # dep_updater_read_tool_versions <git-dir> <ref>
