@@ -29,6 +29,7 @@ stub_gh() {
   : >"$calls_file"
   # One line per GitHub call: the endpoint. The reply depends on the path:
   #   present.yml -> a file with the text "hello"; missing.yml -> 404; flaky.yml -> a 503.
+  # Default: no recursive tree (so path checks fall back to Contents). Use stub_gh_with_tree for #944.
   rp_runner_gh_api_stream() {
     local endpoint
     for endpoint in "$@"; do
@@ -51,6 +52,43 @@ stub_gh() {
     case "$(tail -n 1 "$calls_file")" in
       */flaky.yml) printf 'HTTP 503: Service Unavailable' ;;
       */missing.yml) printf 'HTTP 404: Not Found' ;;
+    esac
+  }
+  rp_gh_api_retry_sleep() { return 125; }
+  rp_gh_api_max_attempts() { printf '1\n'; }
+}
+
+# shellcheck disable=SC2034,SC2317,SC2329
+stub_gh_with_tree() {
+  # Persist across the inner stub: a local would be gone when path_check runs later.
+  printf '%s\n' "${1:-false}" >"${work_dir}/tree-truncated"
+  : >"$calls_file"
+  rp_runner_gh_api_stream() {
+    local endpoint
+    for endpoint in "$@"; do
+      [[ "$endpoint" == repos/* ]] && break
+    done
+    printf '%s\n' "$endpoint" >>"$calls_file"
+    case "$endpoint" in
+      repos/o/r)
+        printf 'main\n'
+        ;;
+      repos/o/r/git/trees/*)
+        printf '{"truncated":%s,"tree":[{"path":"present.yml","type":"blob"},{"path":"dir","type":"tree"},{"path":".github/workflows/ci.yml","type":"blob"}]}\n' \
+          "$(<"${work_dir}/tree-truncated")"
+        ;;
+      */present.yml*)
+        printf '{"content":"%s"}\n' "$(printf 'hello' | base64)"
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  }
+  rp_runner_last_stderr_summary() {
+    case "$(tail -n 1 "$calls_file")" in
+      */missing.yml) printf 'HTTP 404: Not Found' ;;
+      repos/o/r/git/trees/*) printf 'HTTP 503: Service Unavailable' ;;
     esac
   }
   rp_gh_api_retry_sleep() { return 125; }
@@ -102,11 +140,12 @@ rc=0
 rp_gh_path_check o/r missing.yml || rc=$?
 rp_gh_path_check o/r missing.yml || rc=$?
 check 'a missing path stays missing (exit 1)' [ "$rc" = 1 ]
-check 'a missing path is checked once' [ "$(call_count)" = 1 ]
+# Tree ensure tries the repo endpoint once, then one Contents probe; the second check is cached.
+check 'a missing path is checked once after a failed tree load' [ "$(call_count)" = 2 ]
 rc=0
 rp_fetch_github_text_file o/r missing.yml >/dev/null || rc=$?
 check 'a path known to be missing reads as missing (exit 1)' [ "$rc" = 1 ]
-check 'a path known to be missing is not fetched' [ "$(call_count)" = 1 ]
+check 'a path known to be missing is not fetched' [ "$(call_count)" = 2 ]
 
 stub_gh
 rc=0
@@ -115,6 +154,7 @@ first_rc="$rc"
 rc=0
 rp_gh_path_check o/r flaky.yml || rc=$?
 check 'a GitHub error (exit 2) is reported' [ "$first_rc" = 2 ]
+# tree.state is already miss from the earlier path check in this cache dir; two Contents probes only.
 check 'a GitHub error is not cached and is read again' [ "$(call_count)" = 2 ]
 
 stub_gh
@@ -131,6 +171,7 @@ check 'a text read that failed with empty stderr is read again' [ "$(call_count)
 stub_gh
 rp_gh_path_check o/r dir
 rp_fetch_github_text_file o/r dir >/dev/null || true
+# tree.state already miss: one Contents existence probe + one text fetch.
 check 'a directory found by an existence check is still read when its text is asked for' \
   [ "$(call_count)" = 2 ]
 
@@ -179,6 +220,61 @@ check 'an existing path does not look missing after a missing one when keys fail
 eval "$real_key_function"
 rp_contents_cache_end
 rp_contents_cache_begin
+
+printf '\n=== a recursive tree answers existence without per-path Contents probes ===\n'
+rp_contents_cache_end
+rp_contents_cache_begin
+stub_gh_with_tree false
+rc=0
+rp_gh_path_check o/r present.yml || rc=$?
+check 'a blob path present in the tree exists' [ "$rc" = 0 ]
+rc=0
+rp_gh_path_check o/r present.yml || rc=$?
+check 'a repeated tree hit stays present' [ "$rc" = 0 ]
+rc=0
+rp_gh_path_check o/r '.github/workflows/ci.yml' || rc=$?
+check 'a nested blob path present in the tree exists' [ "$rc" = 0 ]
+rc=0
+rp_gh_path_check o/r dir || rc=$?
+check 'a directory path present in the tree exists' [ "$rc" = 0 ]
+rc=0
+rp_gh_path_check o/r absent.yml || rc=$?
+check 'a path absent from the tree is missing (exit 1)' [ "$rc" = 1 ]
+# default branch + one recursive tree; no Contents probes for those paths.
+check 'existence checks share one tree load' [ "$(call_count)" = 2 ]
+check 'tree.state records a usable tree' [ "$(<"${rp_contents_cache_dir}/tree.state")" = ok ]
+check 'tree.paths lists the blob and directory entries' \
+  grep -Fxq -- 'present.yml' "${rp_contents_cache_dir}/tree.paths"
+
+rp_contents_cache_end
+rp_contents_cache_begin
+stub_gh_with_tree true
+rc=0
+rp_gh_path_check o/r present.yml || rc=$?
+check 'a truncated tree falls back to a Contents probe' [ "$rc" = 0 ]
+check 'a truncated tree marks miss' [ "$(<"${rp_contents_cache_dir}/tree.state")" = miss ]
+check 'a truncated tree still finds the file via Contents after the tree calls' \
+  [ "$(call_count)" = 3 ]
+
+rp_contents_cache_end
+rp_contents_cache_begin
+RP_CONTENTS_TREE_CACHE=0
+stub_gh_with_tree false
+rc=0
+rp_gh_path_check o/r present.yml || rc=$?
+check 'RP_CONTENTS_TREE_CACHE=0 skips the tree and uses Contents' [ "$rc" = 0 ]
+check 'RP_CONTENTS_TREE_CACHE=0 does not call the tree endpoint' \
+  bash -c '! grep -q /git/trees/ "$1"' bash "$calls_file"
+unset RP_CONTENTS_TREE_CACHE
+
+# shellcheck disable=SC2016
+check 'rp_gh_path_check consults the recursive tree before a Contents probe' \
+  awk '
+    /^rp_gh_path_check\(\) \{/ { inside = 1 }
+    inside && /rp_contents_tree_ensure/ { ensure = NR }
+    inside && /rp_gh_path_check_uncached/ { uncached = NR }
+    inside && /^}/ { exit(ensure && uncached && ensure < uncached ? 0 : 1) }
+  ' "${rh_root}/scripts/lib/repo-practices"
 
 printf '\n=== the cache is per repository and removed afterwards ===\n'
 session_dir="$(mktemp -d "${work_dir}/session.XXXXXX")"

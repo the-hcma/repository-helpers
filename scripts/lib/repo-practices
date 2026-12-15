@@ -908,6 +908,11 @@ rp_gh_path_check_uncached() {
 # ended "exists" or "not found" is answered from files in that directory, which also work across the
 # $(...) subshells the callers use. An API error (exit 2) is never cached, and with the variable unset every
 # read goes to GitHub, as before.
+#
+# Existence checks also load the default-branch git tree once (recursive) into tree.state / tree.paths under
+# that same directory, so dozens of path probes become two API calls (default branch + tree). A truncated
+# tree, a failed fetch, or RP_CONTENTS_TREE_CACHE=0 leaves tree.state as "miss" and falls back to per-path
+# Contents probes for the rest of the audit.
 rp_contents_cache_dir=''
 
 rp_contents_cache_begin() {
@@ -973,11 +978,124 @@ rp_contents_cache_last_was_not_found() {
   [[ -n "$detail" ]] && rp_gh_api_detail_is_not_found "$detail"
 }
 
+# rp_contents_tree_ensure <slug> — load the default-branch recursive tree into the contents cache directory once.
+# Exit 0 when tree.paths is usable; exit 1 when the tree is unavailable (miss) so callers fall back to per-path
+# Contents probes. The cache directory is one repository's audit, so the files need no slug in their names.
+rp_contents_tree_ensure() {
+  local -r slug="$1"
+  local state_file paths_file branch tree_json truncated attempt max_attempts exit_code class_ec sleep_ec
+  local tree_api_path
+
+  [[ -n "$rp_contents_cache_dir" && -d "$rp_contents_cache_dir" ]] || return 1
+  case "${RP_CONTENTS_TREE_CACHE:-1}" in
+    0|false|FALSE|no|NO) printf 'miss\n' >"${rp_contents_cache_dir}/tree.state" 2>/dev/null || true; return 1 ;;
+  esac
+
+  state_file="${rp_contents_cache_dir}/tree.state"
+  paths_file="${rp_contents_cache_dir}/tree.paths"
+  if [[ -f "$state_file" ]]; then
+    if [[ "$(<"$state_file")" == ok && -f "$paths_file" ]]; then
+      return 0
+    fi
+    return 1
+  fi
+
+  branch=''
+  exit_code=0
+  branch="$(rp_runner_gh_api_stream "repo-practices default branch for tree cache" \
+    "repos/${slug}" --jq '.default_branch // "main"')" || exit_code=$?
+  branch="${branch//$'\n'/}"
+  if (( exit_code != 0 )) || [[ -z "$branch" ]]; then
+    printf 'miss\n' >"$state_file" 2>/dev/null || true
+    return 1
+  fi
+
+  # GitHub accepts a branch name as the tree_sha; encode so a slash in the ref stays one path segment.
+  tree_api_path=''
+  tree_api_path="repos/${slug}/git/trees/$(jq -nr --arg b "$branch" '$b|@uri')?recursive=1" || tree_api_path=''
+  if [[ -z "$tree_api_path" || "$tree_api_path" != repos/* ]]; then
+    printf 'miss\n' >"$state_file" 2>/dev/null || true
+    return 1
+  fi
+
+  tree_json=''
+  tree_json="$(mktemp "${rp_contents_cache_dir}/tree-json.XXXXXX")" || {
+    printf 'miss\n' >"$state_file" 2>/dev/null || true
+    return 1
+  }
+
+  max_attempts="$(rp_gh_api_max_attempts)"
+  attempt=1
+  exit_code=0
+  while (( attempt <= max_attempts )); do
+    exit_code=0
+    rp_runner_gh_api_stream "repo-practices git tree recursive" --probe \
+      "$tree_api_path" >"$tree_json" || exit_code=$?
+    if (( exit_code == 0 )); then
+      break
+    fi
+    class_ec=0
+    rp_gh_api_classify_contents_failure "$attempt" || class_ec=$?
+    if (( class_ec == 3 )); then
+      sleep_ec=0
+      rp_gh_api_retry_sleep "$attempt" || sleep_ec=$?
+      if (( sleep_ec == 124 || sleep_ec == 125 )); then
+        rm -f -- "$tree_json"
+        printf 'miss\n' >"$state_file" 2>/dev/null || true
+        return 1
+      fi
+      attempt=$(( attempt + 1 ))
+      continue
+    fi
+    rm -f -- "$tree_json"
+    printf 'miss\n' >"$state_file" 2>/dev/null || true
+    return 1
+  done
+  if (( exit_code != 0 )); then
+    rm -f -- "$tree_json"
+    printf 'miss\n' >"$state_file" 2>/dev/null || true
+    return 1
+  fi
+
+  truncated=''
+  truncated="$(jq -r 'if .truncated == true then "1" else "0" end' "$tree_json" 2>/dev/null)" || truncated='1'
+  if [[ "$truncated" != 0 ]]; then
+    rm -f -- "$tree_json"
+    printf 'miss\n' >"$state_file" 2>/dev/null || true
+    return 1
+  fi
+  if ! jq -r '.tree[]?.path // empty' "$tree_json" >"$paths_file" 2>/dev/null; then
+    rm -f -- "$tree_json" "$paths_file"
+    printf 'miss\n' >"$state_file" 2>/dev/null || true
+    return 1
+  fi
+  rm -f -- "$tree_json"
+  printf 'ok\n' >"$state_file" 2>/dev/null || true
+  return 0
+}
+
+# rp_contents_tree_lookup <path> — 0 exists, 1 missing, 2 no usable tree (caller falls back).
+# Requires tree.state == ok and tree.paths from rp_contents_tree_ensure.
+rp_contents_tree_lookup() {
+  local -r path="$1"
+  local state_file paths_file
+
+  [[ -n "$rp_contents_cache_dir" && -d "$rp_contents_cache_dir" ]] || return 2
+  state_file="${rp_contents_cache_dir}/tree.state"
+  paths_file="${rp_contents_cache_dir}/tree.paths"
+  [[ -f "$state_file" && -f "$paths_file" && "$(<"$state_file")" == ok ]] || return 2
+  # Exact path match only (blob or tree entry). grep -F avoids regex metacharacters in paths.
+  if grep -Fxq -- "$path" "$paths_file"; then
+    return 0
+  fi
+  return 1
+}
+
 # rp_gh_path_check <slug> <path> — see rp_gh_path_check_uncached for the exit codes.
 rp_gh_path_check() {
   local -r slug="$1"
   local -r path="$2"
-  local key text_key rc=0
+  local key text_key rc=0 tree_rc=0
 
   if [[ -z "$rp_contents_cache_dir" ]]; then
     rp_gh_path_check_uncached "$slug" "$path"
@@ -996,6 +1114,17 @@ rp_gh_path_check() {
   if [[ -f "${rp_contents_cache_dir}/${text_key}.rc" && "$(<"${rp_contents_cache_dir}/${text_key}.rc")" == 0 ]]; then
     return 0
   fi
+
+  # Prefer the recursive tree (one load per repository) over a Contents probe per path (#944).
+  if rp_contents_tree_ensure "$slug"; then
+    tree_rc=0
+    rp_contents_tree_lookup "$path" || tree_rc=$?
+    if (( tree_rc == 0 || tree_rc == 1 )); then
+      rp_contents_cache_store "$key" "$tree_rc"
+      return "$tree_rc"
+    fi
+  fi
+
   rp_gh_path_check_uncached "$slug" "$path" || rc=$?
   if (( rc == 0 )) || { (( rc == 1 )) && rp_contents_cache_last_was_not_found; }; then
     rp_contents_cache_store "$key" "$rc"
@@ -11892,8 +12021,9 @@ rp_check_one_repo() {
     return 1
   fi
 
-  # Read-only audits share one cache of contents reads. An --apply-fix run reads again after it has changed
-  # something and must see the repository as it is then, so it reads from GitHub every time (#944).
+  # Read-only audits share one cache of contents reads and (lazily) one recursive default-branch tree for
+  # existence checks. An --apply-fix run reads again after it has changed something and must see the
+  # repository as it is then, so it reads from GitHub every time (#944).
   if (( ! rp_apply_fix )); then
     rp_contents_cache_begin
   fi
