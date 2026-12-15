@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Tests for Dockerfile base images (#918): every `FROM` image is read and reported
+# (NOTE: DOCKER_BASE_IMAGE, discovery.docker_images in --report-json) but never rewritten.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+# shellcheck disable=SC1091  # library under test
+source "${script_dir}/../scripts/lib/dep-discovery"
+
+updater_script="${script_dir}/../scripts/dep-updater"
+readonly updater_script
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+images() { dep_discovery_dockerfile_images | tr '\t' ' ' | paste -sd, -; }
+eq_case() { # <name> <dockerfile text> <expected rows joined by commas>
+  local got
+  got="$(printf '%s' "$2" | images)"
+  if [[ "$got" == "$3" ]]; then pass_case "$1"; else fail_case "$1 (got [${got}], want [${3}])"; fi
+}
+
+printf '\n=== parser: dep_discovery_dockerfile_images ===\n'
+eq_case "a tagged image is versioned" $'FROM python:3.12-slim\n' 'python 3.12-slim - versioned'
+eq_case "an image with no tag is floating" $'FROM alpine\n' 'alpine - - floating'
+eq_case "a latest tag is floating" $'FROM nginx:latest\n' 'nginx latest - floating'
+eq_case "a name tag such as bookworm is floating" $'FROM debian:bookworm-slim\n' 'debian bookworm-slim - floating'
+eq_case "a v-prefixed numeric tag is versioned" $'FROM localhost:5000/team/app:v1.2.3\n' 'localhost:5000/team/app v1.2.3 - versioned'
+eq_case "a registry port without a tag is not read as a tag" $'FROM localhost:5000/app\n' 'localhost:5000/app - - floating'
+eq_case "a digest is split from the tag" $'FROM python:3.12-slim@sha256:abc123\n' 'python 3.12-slim sha256:abc123 versioned'
+eq_case "a digest with no tag is split from the name" $'FROM python@sha256:abc123\n' 'python - sha256:abc123 floating'
+eq_case "a platform flag and a stage name are skipped" $'FROM --platform=linux/amd64 node:22 AS web\n' 'node 22 - versioned'
+eq_case "the FROM keyword is read in any case" $'from node:22 as web\n' 'node 22 - versioned'
+eq_case "scratch is not an image" $'FROM scratch\n' ''
+eq_case "a later FROM of an earlier stage is not an image" $'FROM node:22 AS build\nFROM build\n' 'node 22 - versioned'
+eq_case "a stage that shares an image name stays an image until it is declared" $'FROM build\nFROM node:22 AS build\n' 'build - - floating,node 22 - versioned'
+eq_case "a variable reference is reported as variable" $'ARG BASE=python:3.12\nFROM ${BASE}\n' '${BASE} - - variable'
+eq_case "a variable tag is reported as variable" $'FROM node:${NODE_VERSION}\n' 'node ${NODE_VERSION} - variable'
+eq_case "a comment between continued lines is dropped" $'FROM \\\n# pinned\n  ubuntu:22.04 \\\n  AS os\n' 'ubuntu 22.04 - versioned'
+eq_case "CRLF line endings are read" $'FROM python:3.12\r\n' 'python 3.12 - versioned'
+eq_case "a commented FROM is not an image" $'# FROM python:3.12\n' ''
+eq_case "every stage of a multi-stage file is one row" $'FROM golang:1.22 AS b\nFROM gcr.io/distroless/static:nonroot\n' 'golang 1.22 - versioned,gcr.io/distroless/static nonroot - floating'
+eq_case "a Dockerfile with no FROM gives no row" $'RUN echo hi\n' ''
+eq_case "a last line without a trailing newline is read" "FROM python:3.12" 'python 3.12 - versioned'
+eq_case "a RUN line mentioning FROM is not an image" $'RUN echo FROM python:3.12\n' ''
+
+printf '\n=== reader: dep_updater_read_dockerfiles ===\n'
+# shellcheck disable=SC2317,SC2329  # stub for the runner wrapper the extracted functions call
+runner_exec() { shift; if [[ "${1:-}" == --probe ]]; then shift; fi; if [[ "${1:-}" == -- ]]; then shift; fi; "$@"; }
+# shellcheck disable=SC2317,SC2329  # stub for the runner wrapper the extracted functions call
+runner_exec_stdout() { runner_exec "$@"; }
+# shellcheck disable=SC1090  # extracts one function so the test loads it without running the CLI
+source <(awk '/^dep_runner_git_c_stdout\(\)/,/^}$/' "$updater_script")
+# shellcheck disable=SC1090  # extracts one function so the test loads it without running the CLI
+source <(awk '/^dep_updater_read_place_file\(\)/,/^}$/' "$updater_script")
+# shellcheck disable=SC1090  # extracts one function so the test loads it without running the CLI
+source <(awk '/^dep_updater_read_dockerfiles\(\)/,/^}$/' "$updater_script")
+
+repo="${work}/repo"
+git init -q "$repo"
+git -C "$repo" config user.email t@example.com
+git -C "$repo" config user.name t
+git -C "$repo" config commit.gpgsign false
+printf 'FROM python:3.12-slim@sha256:abc AS build\nFROM alpine\n' >"${repo}/Dockerfile"
+mkdir -p "${repo}/svc"
+printf 'FROM node:22\n' >"${repo}/svc/Dockerfile.prod"
+printf 'RUN echo no base image\n' >"${repo}/Dockerfile.empty"
+git -C "$repo" add -A
+git -C "$repo" commit -q -m fixtures
+
+# shellcheck disable=SC2034  # read by the sourced dep_updater_read_dockerfiles
+discovery_docker_images=""
+# shellcheck disable=SC2034  # read by the sourced dep_updater_read_dockerfiles
+discovered_places="$(printf 'docker\tDockerfile\tunsupported\tx\ndocker\tsvc/Dockerfile.prod\tunsupported\tx\ndocker\tgone/Dockerfile\tunsupported\tx\ndocker\tDockerfile.empty\tunsupported\tx\ndocker\tskipme/Dockerfile\texcluded\tx\ntool-version\t.nvmrc\tunsupported\tx\n')"
+read_err="${work}/read.err"
+dep_updater_read_dockerfiles "$repo" worktree 2>"$read_err"
+read_text="$(<"$read_err")"
+assert_contains "a base image is one NOTE line" "$read_text" \
+  'NOTE: DOCKER_BASE_IMAGE path=Dockerfile image=python tag=3.12-slim digest=sha256:abc kind=versioned'
+assert_contains "a floating base image is one NOTE line" "$read_text" \
+  'NOTE: DOCKER_BASE_IMAGE path=Dockerfile image=alpine tag=- digest=- kind=floating'
+assert_contains "a nested Dockerfile is read" "$read_text" \
+  'NOTE: DOCKER_BASE_IMAGE path=svc/Dockerfile.prod image=node tag=22 digest=- kind=versioned'
+assert_contains "a listed Dockerfile that is missing is named unreadable" "$read_text" \
+  'NOTE: DOCKER_BASE_IMAGE_UNREADABLE path=gone/Dockerfile'
+assert_contains "a Dockerfile with no base image is named unreadable, not reported empty" "$read_text" \
+  'NOTE: DOCKER_BASE_IMAGE_UNREADABLE path=Dockerfile.empty'
+if grep -qF 'skipme' <<<"$read_text" || grep -qF '.nvmrc' <<<"$read_text"; then
+  fail_case "an excluded Dockerfile and a non-Docker place are not read"
+else
+  pass_case "an excluded Dockerfile and a non-Docker place are not read"
+fi
+# shellcheck disable=SC2154  # assigned by the sourced dep_updater_read_dockerfiles
+assert_contains "the rows keep the path, image, tag, digest and kind in tab-separated columns" \
+  "$(tr '\t' ' ' <<<"$discovery_docker_images")" 'Dockerfile python 3.12-slim sha256:abc versioned'
+
+# The origin/main read: the image comes from the ref, not from the work tree.
+git -C "$repo" update-ref refs/remotes/origin/main HEAD
+printf 'FROM python:9.99\n' >"${repo}/Dockerfile"
+discovery_docker_images=""
+dep_updater_read_dockerfiles "$repo" origin/main 2>/dev/null
+assert_contains "the origin/main read uses the committed image, not the edited work tree" \
+  "$(tr '\t' ' ' <<<"$discovery_docker_images")" 'Dockerfile python 3.12-slim'
+git -C "$repo" checkout -q -- Dockerfile
+
+# A symlinked Dockerfile committed to the ref is a blob holding its target: it is not read.
+git -C "$repo" rm -q --cached Dockerfile
+rm -f "${repo}/Dockerfile"
+ln -s svc/Dockerfile.prod "${repo}/Dockerfile"
+git -C "$repo" add -A
+git -C "$repo" commit -q -m symlinked-dockerfile
+git -C "$repo" update-ref refs/remotes/origin/main HEAD
+discovery_docker_images=""
+dep_updater_read_dockerfiles "$repo" origin/main 2>"$read_err"
+assert_contains "a committed symlink is named unreadable on the origin/main path" "$(<"$read_err")" \
+  'NOTE: DOCKER_BASE_IMAGE_UNREADABLE path=Dockerfile'
+if grep -qF 'path=Dockerfile image=' "$read_err"; then
+  fail_case "a committed symlink target is not reported as an image"
+else
+  pass_case "a committed symlink target is not reported as an image"
+fi
+
+printf '\n=== static: the report and the run wire the images in ===\n'
+# shellcheck disable=SC2016  # the needle is literal source text
+assert_contains "discover_places reads the Dockerfiles after the tool-version pins" \
+  "$(awk '/^dep_updater_discover_places\(\)/,/^}$/' "$updater_script")" 'dep_updater_read_dockerfiles "$git_dir" "$ref"'
+# shellcheck disable=SC2016  # the needle is literal source text
+assert_contains "--report-json carries a docker_images array under discovery" \
+  "$(<"$updater_script")" 'docker_images: [rows($dockerimages)[]'
+
+test_summary
