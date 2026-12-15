@@ -22,6 +22,8 @@ source "${rh_root}/scripts/lib/repo-practices"
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/rp-contents-cache.XXXXXX")"
 trap 'rm -rf "${work_dir:?}"' EXIT
 calls_file="${work_dir}/calls"
+# The commit the default branch's ref resolves to; the tree is requested by this SHA, never by branch name.
+tree_sha='0123456789abcdef0123456789abcdef01234567'
 
 # The stubs and counters are read by the sourced library, which shellcheck does not see.
 # shellcheck disable=SC2034,SC2317,SC2329
@@ -62,7 +64,9 @@ stub_gh() {
 # shellcheck disable=SC2034,SC2317,SC2329
 stub_gh_with_tree() {
   # Persist across the inner stub: a local would be gone when path_check runs later.
+  # $2: ok (default) | fail (every Trees call is a 503) | fail-once (only the first Trees call is a 503).
   printf '%s\n' "${1:-false}" >"${work_dir}/tree-truncated"
+  printf '%s\n' "${2:-ok}" >"${work_dir}/tree-mode"
   : >"$calls_file"
   rp_runner_gh_api_stream() {
     local endpoint
@@ -74,7 +78,14 @@ stub_gh_with_tree() {
       repos/o/r)
         printf 'main\n'
         ;;
-      'repos/o/r/git/trees/main?recursive=1')
+      repos/o/r/git/ref/heads/main)
+        printf '%s\n' "$tree_sha"
+        ;;
+      "repos/o/r/git/trees/${tree_sha}?recursive=1")
+        case "$(<"${work_dir}/tree-mode")" in
+          fail) return 1 ;;
+          fail-once) (( $(grep -c 'git/trees/' "$calls_file") > 1 )) || return 1 ;;
+        esac
         # \\n in the JSON string is a path that contains a newline (jq -r would split it).
         printf '{"truncated":%s,"tree":[{"path":"present.yml","type":"blob"},{"path":"dir","type":"tree"},{"path":".github/workflows/ci.yml","type":"blob"},{"path":"decoy\\n.github/workflows/cleanup-branch-on-merge.yml","type":"blob"}]}\n' \
           "$(<"${work_dir}/tree-truncated")"
@@ -245,8 +256,12 @@ check 'a path absent from the tree is missing (exit 1)' [ "$rc" = 1 ]
 rc=0
 rp_gh_path_check o/r '.github/workflows/cleanup-branch-on-merge.yml' || rc=$?
 check 'a newline-injected path fragment from the tree is not treated as present' [ "$rc" = 1 ]
-# default branch + one recursive tree; no Contents probes for those paths.
-check 'existence checks share one tree load' [ "$(call_count)" = 2 ]
+# default branch + its ref + one recursive tree; no Contents probes for those paths.
+check 'existence checks share one tree load' [ "$(call_count)" = 3 ]
+check 'the tree is requested by commit SHA, not by branch name' \
+  grep -Fxq -- "repos/o/r/git/trees/${tree_sha}?recursive=1" "$calls_file"
+check 'the branch is resolved through its heads ref, which a tag cannot shadow' \
+  grep -Fxq -- 'repos/o/r/git/ref/heads/main' "$calls_file"
 check 'tree.state records a usable tree' [ "$(<"${rp_contents_cache_dir}/tree.state")" = ok ]
 check 'tree.paths lists the blob and directory entries' \
   grep -Fxq -- 'present.yml' "${rp_contents_cache_dir}/tree.paths"
@@ -262,7 +277,7 @@ rp_gh_path_check o/r present.yml || rc=$?
 check 'a truncated tree falls back to a Contents probe' [ "$rc" = 0 ]
 check 'a truncated tree marks miss' [ "$(<"${rp_contents_cache_dir}/tree.state")" = miss ]
 check 'a truncated tree still finds the file via Contents after the tree calls' \
-  [ "$(call_count)" = 3 ]
+  [ "$(call_count)" = 4 ]
 
 rp_contents_cache_end
 rp_contents_cache_begin
@@ -278,6 +293,9 @@ rp_runner_gh_api_stream() {
   case "$endpoint" in
     repos/o/r)
       printf 'main\n'
+      ;;
+    repos/o/r/git/ref/heads/main)
+      printf '%s\n' "$tree_sha"
       ;;
     repos/o/r/git/trees/*)
       printf '{"allow_squash_merge":true}\n'
@@ -315,8 +333,37 @@ check 'the tree itself stays usable after a non-canonical path' \
 rc=0
 rp_gh_path_check o/r present.yml || rc=$?
 check 'a canonical path is still answered from the tree after a non-canonical one' [ "$rc" = 0 ]
-# default branch + tree + one Contents probe per non-canonical path; the canonical path adds nothing.
-check 'only the two non-canonical paths cost a Contents probe' [ "$(call_count)" = 4 ]
+# default branch + ref + tree + one Contents probe per non-canonical path; the canonical path adds nothing.
+check 'only the two non-canonical paths cost a Contents probe' [ "$(call_count)" = 5 ]
+
+printf '\n=== a failing Trees request falls back to Contents and may be retried ===\n'
+rp_contents_cache_end
+rp_contents_cache_begin
+stub_gh_with_tree false fail
+rc=0
+rp_gh_path_check o/r present.yml || rc=$?
+check 'a Trees failure still finds the file through the Contents probe' [ "$rc" = 0 ]
+check 'a Trees failure marks miss for the rest of the audit' [ "$(<"${rp_contents_cache_dir}/tree.state")" = miss ]
+check 'one attempt is made at the Trees request when retries are off' \
+  [ "$(grep -c 'git/trees/' "$calls_file")" = 1 ]
+rc=0
+rp_gh_path_check o/r absent.yml || rc=$?
+check 'after a Trees failure a missing path is still decided by Contents, not by the empty tree' [ "$rc" = 1 ]
+check 'after a Trees failure the Trees request is not repeated for later paths' \
+  [ "$(grep -c 'git/trees/' "$calls_file")" = 1 ]
+
+rp_contents_cache_end
+rp_contents_cache_begin
+stub_gh_with_tree false fail-once
+rp_gh_api_max_attempts() { printf '2\n'; }
+rp_gh_api_retry_sleep() { return 0; }
+rc=0
+rp_gh_path_check o/r present.yml || rc=$?
+check 'a transient Trees failure that clears on retry still finds the file' [ "$rc" = 0 ]
+check 'a Trees request that succeeds on retry leaves a usable tree' \
+  [ "$(<"${rp_contents_cache_dir}/tree.state")" = ok ]
+check 'the Trees request was made twice and no Contents probe was needed' \
+  [ "$(call_count)" = 4 ] && [ "$(grep -c 'contents/' "$calls_file")" = 0 ]
 
 printf '\n=== static: the optional tree load never reports a failure when it falls back ===\n'
 # SC2016: the awk program holds literal "$" and quotes that must not expand.
