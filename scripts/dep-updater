@@ -3713,8 +3713,8 @@ _docker_tag_parts() {
 # is Docker Hub's `tag_last_pushed`, the last push and not the first publication (Hub exposes no other
 # date): an image that is rebuilt and re-pushed under the same tag looks younger than it is, so a frequently
 # rebuilt current patch may never pass the gate and a busy image can fill the newest-100 page with recent
-# pushes. Both only withhold a proposal, never hasten one, and the output is report-only; the slice that
-# writes the bump must settle a better age source first.
+# pushes. Both only withhold a proposal, never hasten one, so the last-push date is a safe gate for the
+# patch tags docker_outdated now writes (a minor or major tag is still only reported).
 # DEP_UPDATER_SKIP_DOCKER_REGISTRY=1 turns the lookup off.
 docker_pick_eligible_tags() {
   local -r image="$1"
@@ -3778,6 +3778,357 @@ docker_pick_eligible_tags() {
   done <<<"$rows"
   [[ -z "$patch" ]] || printf 'patch\t%s\n' "${patch#*$'\t'}"
   [[ -z "$minor" ]] || printf 'minor\t%s\n' "${minor#*$'\t'}"
+}
+
+# docker_dockerfile_candidate <path>: succeeds for a tracked path the writer may edit by name: a Dockerfile
+# spelling, not under an exclude rule or a default test path, and not under a directory discovery always leaves
+# out (dependency stores, build output, fixtures).
+docker_dockerfile_candidate() {
+  local -r path="$1"
+
+  case "${path##*/}" in
+    Dockerfile | Dockerfile.* | *.Dockerfile) ;;
+    *) return 1 ;;
+  esac
+  if dep_discovery_path_excluded "${dep_exclude_rules:-}" "$path"; then return 1; fi
+  case "/${path%/*}/" in
+    */node_modules/* | */.git/* | */.worktrees/* | */vendor/* | */dist/* | */build/* | */coverage/* | */tmp/* | \
+      */out/* | */fixtures/* | */__fixtures__/* | */testdata/*) return 1 ;;
+  esac
+  return 0
+}
+
+# docker_dockerfile_present <git-dir> <ref>
+# Succeeds when the tracked files hold a Dockerfile the writer could edit: the same name, exclude and
+# always-skipped-directory rules as docker_dockerfile_paths, and not a symlink (mode 120000 in a tree, a link in
+# the work tree), so a repository with only a fixture or a symlinked Dockerfile does not enable the ecosystem.
+# <ref> is `worktree` (git ls-files) or a commit (git ls-tree), the one the rest of the discovery reads.
+docker_dockerfile_present() {
+  local -r git_dir="$1"
+  local -r ref="$2"
+  local path mode line
+
+  if [[ "$ref" == 'worktree' ]]; then
+    while IFS= read -r path; do
+      docker_dockerfile_candidate "$path" || continue
+      [[ -f "${git_dir}/${path}" && ! -L "${git_dir}/${path}" ]] || continue
+      return 0
+    done < <(dep_runner_git_c_stdout "git ls-files dockerfiles" "$git_dir" --probe -- \
+      -c core.quotePath=false ls-files 2>/dev/null)
+  else
+    while IFS= read -r line; do
+      mode="${line%% *}"
+      path="${line#*$'\t'}"
+      # Only a regular blob (100644, 100755): a symlink (120000) and a submodule (160000) are not editable.
+      [[ "$mode" == '100644' || "$mode" == '100755' ]] || continue
+      docker_dockerfile_candidate "$path" || continue
+      return 0
+    done < <(dep_runner_git_c_stdout "git ls-tree dockerfiles" "$git_dir" --probe -- \
+      -c core.quotePath=false ls-tree -r "$ref" 2>/dev/null)
+  fi
+  return 1
+}
+
+# docker_dockerfile_paths <root>
+# Lists the Dockerfiles the writer edits, one path per line: tracked, a regular file, no symlinked path
+# component, and docker_dockerfile_candidate. Returns 3 when the tracked files cannot be listed, so a caller
+# never takes a failed listing for an empty one.
+docker_dockerfile_paths() {
+  local -r scan_root="${1:-$dir}"
+  local path parent unsafe listing
+
+  # core.quotePath=false keeps non-ASCII names readable; a path with a control character, a double quote or a
+  # backslash is still quoted by git, fails the `[[ -f ]]` check below and is skipped: the safe side.
+  listing="$(dep_runner_git_c_stdout "git ls-files dockerfiles" "$scan_root" -- \
+    -c core.quotePath=false ls-files)" || return 3
+  while IFS= read -r path; do
+    docker_dockerfile_candidate "$path" || continue
+    unsafe=0
+    parent="$path"
+    while true; do
+      [[ ! -L "${scan_root}/${parent}" ]] || unsafe=1
+      [[ "$parent" == */* ]] || break
+      parent="${parent%/*}"
+    done
+    (( unsafe == 0 )) || continue
+    [[ -f "${scan_root}/${path}" ]] || continue
+    printf '%s\n' "$path"
+  done <<<"$listing"
+}
+
+# docker_heredoc_unsupported <text>: succeeds when the text holds a `<<` heredoc operator whose delimiter is
+# not one the reader (dep_discovery_dockerfile_images) reads exactly: a bare word [A-Za-z_][A-Za-z0-9_]* straight after the `<<` or `<<-` (white space between them is refused: the reader does not open that heredoc) or that
+# word wholly in single or double quotes, each followed by a space or the end of the line (an operator such as `;` after it is refused: the reader cuts the word there).
+# Anything else (<<EOT-1, <<.EOF, <<123, <<"EOF END", <<'EOF'-1) could make the reader close a heredoc early and
+# read a body line as an instruction, so the file is not written. Any line counts, a continuation line of a RUN
+# included, and so does a shift inside $(( )): refusing too much is the safe side. A here-string (<<<) is not one.
+docker_heredoc_scan() {
+  local rest after line
+  local -r ok_bare='^-?[A-Za-z_][A-Za-z0-9_]*([[:space:]]|$)'
+  local -r ok_dq='^-?"[A-Za-z_][A-Za-z0-9_]*"([[:space:]]|$)'
+  local -r ok_sq="^-?'[A-Za-z_][A-Za-z0-9_]*'([[:space:]]|\$)"
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    rest="$line"
+    while [[ "$rest" == *'<<'* ]]; do
+      after="${rest#*'<<'}"
+      if [[ "$after" == '<'* ]]; then
+        rest="${after#<}"
+        while [[ "$rest" == '<'* ]]; do rest="${rest#<}"; done
+        continue
+      fi
+      if [[ ! "$after" =~ $ok_bare && ! "$after" =~ $ok_dq && ! "$after" =~ $ok_sq ]]; then
+        return 0
+      fi
+      rest="$after"
+    done
+  done <<<"$1"
+  return 1
+}
+
+docker_heredoc_unsupported() {
+  local joined
+
+  # The raw text first: the escape character may be a backslash or a backtick, so a trailing backtick the
+  # join below removes can be a literal one (`RUN <<"EOF"` + backtick) that changes the delimiter.
+  if docker_heredoc_scan "$1"; then return 0; fi
+  # The text is checked as Docker reads it, continuation lines joined with no separator (the escape character
+  # is a backslash or a backtick, so both are joined: refusing too much is the safe side), because
+  # `COPY <\` then `<.EOF` opens a heredoc that neither physical line shows.
+  joined="$(awk '
+    { sub(/\r$/, "") }
+    cont && ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) { next }
+    {
+      if ($0 ~ /[\\`][ \t]*$/) { sub(/[\\`][ \t]*$/, ""); printf "%s", $0; cont = 1 }
+      else { print $0; cont = 0 }
+    }' <<<"$1")"
+  docker_heredoc_scan "$joined" && return 0
+  # A continuation that can split a `<<` (the line before it ends in `<` and the next starts with `<`) is
+  # refused whatever follows: the join and the reader can disagree about it. Refusing too much is the safe side.
+  if awk '
+    { sub(/\r$/, "") }
+    cont && ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) { next }
+    cont && prev ~ /<$/ && $0 ~ /^[ \t]*</ { found = 1 }
+    {
+      now = ($0 ~ /[\\`][ \t]*$/); frag = $0; sub(/[\\`][ \t]*$/, "", frag)
+      # A line holding only the continuation character leaves the fragment before it in place.
+      if (!(cont && frag ~ /^[ \t]*$/)) prev = frag
+      cont = now
+    }
+    END { exit !found }' <<<"$1"; then
+    return 0
+  fi
+  return 1
+}
+
+# docker_patch_file <file> <image> <cur-tag> <new-tag> [check]
+# Rewrites the tag of every `FROM <image>:<cur-tag>` base image of one Dockerfile to <new-tag>, touching
+# nothing else, and prints nothing. It refuses (returns 1, file unchanged, one
+# `NOTE: DOCKER_BUMP_SKIPPED path=... image=... tag=... reason=...`) unless the edit is exactly the intended
+# one: the reference must sit on one physical line, and re-reading the edited text with the same parser must
+# give the original rows with only those tags changed (so a `FROM` line inside a heredoc body, an
+# instruction split over lines or a digest pin never gets rewritten). Returns 0 with the file untouched when
+# the image is not there. With `check` the edit is verified but not written.
+docker_patch_file() {
+  local -r file="$1"
+  local -r image="$2"
+  local -r cur_tag="$3"
+  local -r new_tag="$4"
+  local -r mode="${5:-}"
+  local old_text new_text line out='' old_rows new_rows want_rows expected=0 replaced=0 had_newline=1
+  local row_image row_tag row_digest row_kind rel_path tmp_file
+
+  rel_path="${file#"${worktree_path:-}"/}"
+  rel_path="${rel_path#"${dir:-}"/}"
+
+  old_text="$(<"$file")" || return 1
+  [[ -z "$(tail -c1 "$file")" ]] || had_newline=0
+  old_rows="$(dep_discovery_dockerfile_images <<<"$old_text")"
+  while IFS=$'\t' read -r row_image row_tag row_digest row_kind; do
+    if [[ "$row_image" == "$image" && "$row_tag" == "$cur_tag" && "$row_digest" == '-' && "$row_kind" == 'versioned' ]]; then
+      expected=$((expected + 1))
+    fi
+  done <<<"$old_rows"
+  # Bytes the reader and Docker can disagree on: a byte order mark (Docker drops it before the escape
+  # directive, the reader does not), a vertical tab or form feed (Docker splits words on them) and a NUL
+  # (bash drops it when the file is read, so the rewrite would lose it). A file that names the reference
+  # and holds one is refused even when the reader found no match, because the reader may have missed the line.
+  if [[ "$old_text" == *"${image}:${cur_tag}"* ]]; then
+    if [[ "$old_text" == $'\xef\xbb\xbf'* ]]; then
+      printf 'NOTE: DOCKER_BUMP_SKIPPED path=%s image=%s tag=%s reason=byte-order-mark\n' \
+        "$rel_path" "$image" "$cur_tag" >&2
+      return 1
+    fi
+    if [[ "$old_text" == *$'\v'* || "$old_text" == *$'\f'* ]] || (( $(wc --bytes <"$file") != $(tr --delete '\000' <"$file" | wc --bytes) )); then
+      printf 'NOTE: DOCKER_BUMP_SKIPPED path=%s image=%s tag=%s reason=control-character\n' \
+        "$rel_path" "$image" "$cur_tag" >&2
+      return 1
+    fi
+  fi
+  (( expected > 0 )) || return 0
+  if docker_heredoc_unsupported "$old_text"; then
+    printf 'NOTE: DOCKER_BUMP_SKIPPED path=%s image=%s tag=%s reason=heredoc-delimiter-unsupported\n' \
+      "$rel_path" "$image" "$cur_tag" >&2
+    return 1
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^([[:space:]]*[Ff][Rr][Oo][Mm][[:space:]]+(--[^[:space:]]+[[:space:]]+)*)"$image":"$cur_tag"([[:space:]]|$)(.*)$ ]]; then
+      line="${BASH_REMATCH[1]}${image}:${new_tag}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+      replaced=$((replaced + 1))
+    fi
+    out+="${line}"$'\n'
+  done <"$file"
+  if (( had_newline == 0 )); then out="${out%$'\n'}"; fi
+  if (( replaced != expected )); then
+    printf 'NOTE: DOCKER_BUMP_SKIPPED path=%s image=%s tag=%s reason=reference-not-on-one-line-or-in-a-heredoc\n' \
+      "$rel_path" "$image" "$cur_tag" >&2
+    return 1
+  fi
+  new_text="${out%$'\n'}"
+  new_rows="$(dep_discovery_dockerfile_images <<<"$new_text")"
+  want_rows="$(awk -F'\t' -v OFS='\t' -v img="$image" -v cur="$cur_tag" -v new="$new_tag" \
+    '$1 == img && $2 == cur && $3 == "-" && $4 == "versioned" { $2 = new } { print }' <<<"$old_rows")"
+  if [[ "$new_rows" != "$want_rows" ]]; then
+    printf 'NOTE: DOCKER_BUMP_SKIPPED path=%s image=%s tag=%s reason=edit-not-verified\n' \
+      "$rel_path" "$image" "$cur_tag" >&2
+    return 1
+  fi
+  [[ "$mode" == 'check' ]] && return 0
+  # Write beside the file and rename it over the original, so a failed write leaves the original whole.
+  # The error text of a failed write is kept in docker_write_error, so the caller's failure reason carries it
+  # (a full disk is named `No space left on device`, which keeps the run's open PRs open).
+  docker_write_error=''
+  if ! tmp_file="$(mktemp "${file}.XXXXXX" 2>&1)"; then
+    docker_write_error="${tmp_file//$'\n'/ }"
+    printf 'NOTE: DOCKER_BUMP_SKIPPED path=%s image=%s tag=%s reason=write-failed\n' "$rel_path" "$image" "$cur_tag" >&2
+    return 2
+  fi
+  if ! docker_write_error="$({ printf '%s' "$out" >"$tmp_file" && chmod --reference="$file" "$tmp_file" \
+    && mv --force "$tmp_file" "$file"; } 2>&1)"; then
+    docker_write_error="${docker_write_error//$'\n'/ }"
+    rm --force "$tmp_file"
+    printf 'NOTE: DOCKER_BUMP_SKIPPED path=%s image=%s tag=%s reason=write-failed\n' "$rel_path" "$image" "$cur_tag" >&2
+    return 2
+  fi
+  # Staging takes only the Dockerfiles written here, never another modified Dockerfile in the worktree.
+  declare -gA docker_written
+  docker_written["$file"]=1
+  return 0
+}
+
+# docker_preview_plan <docker:image> <cur-tag> <new-tag>: the dry-run text for one docker row, the files
+# the update would read and the exact `FROM` reference it rewrites (verified per file before it writes).
+docker_preview_plan() {
+  local -r name="$1"
+  local -r cur_tag="$2"
+  local -r new_tag="$3"
+  local rel eligible='' paths rows
+
+  paths="$(docker_dockerfile_paths "${PWD}")" || { printf ': # the Dockerfiles could not be listed'; return 0; }
+  while IFS= read -r rel; do
+    [[ -n "$rel" ]] || continue
+    # Only a file that holds the reference and whose edit verifies is named (docker_patch_file check mode).
+    rows="$(dep_discovery_dockerfile_images <"$rel" | awk -F'\t' -v i="${name#docker:}" -v c="$cur_tag" \
+      '$1 == i && $2 == c && $3 == "-" && $4 == "versioned"')"
+    [[ -n "$rows" ]] || continue
+    docker_patch_file "${PWD}/${rel}" "${name#docker:}" "$cur_tag" "$new_tag" check 2>/dev/null || continue
+    eligible+="${rel} "
+  done <<<"$paths"
+  [[ -n "$eligible" ]] || { printf ': # no Dockerfile holds that reference'; return 0; }
+  printf '# in %s: FROM %s:%s becomes FROM %s:%s (a file whose edit does not verify is left alone)' \
+    "${eligible% }" "${name#docker:}" "$cur_tag" "${name#docker:}" "$new_tag"
+}
+
+# docker_patch_pins <root> <name> <cur-tag> <new-tag>
+# Rewrites <cur-tag> to <new-tag> for the base image <name> (`docker:<image>`) in every Dockerfile
+# docker_dockerfile_paths lists. A file that cannot be edited safely is left alone (docker_patch_file says why).
+docker_patch_pins() {
+  local -r scan_root="$1"
+  local -r name="$2"
+  local -r cur_tag="$3"
+  local -r new_tag="$4"
+  local rel rc worst=0 paths
+
+  # A listing that failed is a failure, not an empty list (it would report the row as applied).
+  paths="$(docker_dockerfile_paths "$scan_root")" || {
+    printf 'NOTE: DOCKER_BUMP_SKIPPED image=%s tag=%s reason=file-listing-failed\n' "${name#docker:}" "$cur_tag" >&2
+    return 2
+  }
+  while IFS= read -r rel; do
+    [[ -n "$rel" ]] || continue
+    rc=0
+    docker_patch_file "${scan_root}/${rel}" "${name#docker:}" "$cur_tag" "$new_tag" || rc=$?
+    # 1 is a refusal (named by its own note, the file is left alone); 2 is a write that failed.
+    (( rc != 2 )) || worst=2
+  done <<<"$paths"
+  return "$worst"
+}
+
+# docker_outdated <root>
+# Prints `docker:<image><TAB><cur-tag><TAB><new-tag>` for every versioned, digest-free base image of an
+# editable Dockerfile that has a newer patch tag (docker_pick_eligible_tags: the same release-age gate as the
+# other ecosystems), one row per image and current tag. A newer minor or major is only reported by discovery,
+# never proposed, and a digest-pinned, floating, variable or scratch base image is left alone. A row is
+# printed only when every file that holds the image can be edited safely (a dry run of the edit), so the PR
+# body never lists a bump that was not made. The rows ride the GitHub Actions rows (gha_outdated), so every
+# update path bumps them (#918).
+docker_outdated() {
+  local -r scan_root="${1:-$dir}"
+  local rel image tag digest kind upd_kind upd_tag cache key file_ok ok
+  local -A seen=()
+  local -a df_files=()
+  local -A cur_tags=()
+  local -a row_buf=()
+  local row row_name row_cur row_new row_key
+
+  local df_list
+  if ! df_list="$(docker_dockerfile_paths "$scan_root")"; then
+    printf 'NOTE: DOCKER_BUMP_SKIPPED reason=file-listing-failed\n' >&2
+    return 3
+  fi
+  local -A ftext=()
+  while IFS= read -r rel; do
+    [[ -z "$rel" ]] || df_files+=("$rel")
+  done <<<"$df_list"
+  (( ${#df_files[@]} > 0 )) || return 0
+  # Each file is read once; a file is checked for a row only when its text names `<image>:<tag>`, which
+  # is the same condition docker_patch_file uses before any refusal, so the others could only be no-ops.
+  for rel in "${df_files[@]}"; do
+    ftext["$rel"]="$(<"${scan_root}/${rel}")" || ftext["$rel"]=''
+  done
+  cache="$(mktemp -d)" || cache=''
+  for rel in "${df_files[@]}"; do
+    while IFS=$'\t' read -r image tag digest kind; do
+      [[ "$kind" == 'versioned' && "$digest" == '-' ]] || continue
+      key="${image}"$'\t'"${tag}"
+      [[ -z "${seen[$key]+x}" ]] || continue
+      seen[$key]=1
+      while IFS=$'\t' read -r upd_kind upd_tag; do
+        [[ "$upd_kind" == 'patch' ]] || continue
+        ok=1
+        for file_ok in "${df_files[@]}"; do
+          [[ "${ftext[$file_ok]}" == *"${image}:${tag}"* ]] || continue
+          docker_patch_file "${scan_root}/${file_ok}" "$image" "$tag" "$upd_tag" check || ok=0
+        done
+        (( ok == 1 )) || continue
+        row_buf+=("${image}"$'\t'"${tag}"$'\t'"${upd_tag}")
+        cur_tags["${image}"$'\t'"${tag}"]=1
+      done < <(docker_pick_eligible_tags "$image" "$tag" "$cache")
+    done < <(dep_discovery_dockerfile_images <"${scan_root}/${rel}")
+  done
+  [[ -z "$cache" ]] || rm -rf "$cache"
+  # Rows are applied one after the other to the same files: a row whose new tag is another row's current tag
+  # would be rewritten again by that row (3.12.1 to 3.12.3 and 3.12.3 to 3.12.4), so it waits for the next run.
+  for row in "${row_buf[@]}"; do
+    IFS=$'\t' read -r row_name row_cur row_new <<<"$row"
+    row_key="${row_name}"$'\t'"${row_new}"
+    if [[ -n "${cur_tags[$row_key]+x}" ]]; then
+      printf 'NOTE: DOCKER_BUMP_DEFERRED image=%s tag=%s available=%s reason=another-row-starts-at-that-tag\n' \
+        "$row_name" "$row_cur" "$row_new" >&2
+      continue
+    fi
+    printf 'docker:%s\t%s\t%s\n' "$row_name" "$row_cur" "$row_new"
+  done
 }
 
 # dep_updater_read_dockerfiles <git-dir> <ref>
@@ -4139,6 +4490,10 @@ detect_ecosystem() {
         has_gha=1
       fi
     done
+    # A Dockerfile is bumped with the Actions pins (#918).
+    if (( has_gha == 0 )) && docker_dockerfile_present "$dir" "$detect_ref"; then
+      has_gha=1
+    fi
     if (( has_gha == 1 )); then
       :
     elif [[ "$detect_ref" == "origin/main" ]]; then
@@ -4354,7 +4709,7 @@ sanitize_branch_name() {
   local -r input="$1"
   printf '%s' "$input" \
     | tr '[:upper:]' '[:lower:]' \
-    | sed 's|[@/._]|-|g; s|-\+|-|g; s|^-||; s|-$||'
+    | sed 's|[@/._:]|-|g; s|-\+|-|g; s|^-||; s|-$||'
 }
 
 # ---------------------------------------------------------------------------
@@ -8554,6 +8909,11 @@ _gha_stage_composite_changes() {
     case "${changed##*/}" in
       action.yml|action.yaml|.pre-commit-config.yaml|.pre-commit-config.yml)
         run_command "git worktree" git -C "$wt" add -- "$changed" ;;
+      Dockerfile|Dockerfile.*|*.Dockerfile)
+        # Only a Dockerfile the Docker updater wrote: an unrelated edit in a reused worktree stays unstaged.
+        if declare -p docker_written >/dev/null 2>&1 && [[ -n "${docker_written["${wt}/${changed}"]+x}" ]]; then
+          run_command "git worktree" git -C "$wt" add -- "$changed"
+        fi ;;
       *) ;;
     esac
   done < <(git -C "$wt" diff --name-only -z)
@@ -8822,6 +9182,8 @@ gha_outdated() {
   # `rev:` pins of a .pre-commit-config.yaml are GitHub tags too: same picker, same age gate, and
   # they ride the GitHub Actions rows so every update path bumps them (#918).
   precommit_outdated "$scan_root" "$gha_rows"
+  # Base images of the Dockerfiles ride the same rows: a patch tag with the release-age gate (#918).
+  docker_outdated "$scan_root"
 }
 
 # _gha_ere_escape <text>
@@ -8952,6 +9314,12 @@ gha_patch_workflow_pins() {
   local -r repo_root="${5:-}"
   local gnu_sed_bin pin_expr sibling_expr composite_file sed_script line_no
 
+  # A Dockerfile base image row (`docker:<image>`) is no `uses:` pin: it edits Dockerfiles only.
+  if [[ "$action" == docker:* ]]; then
+    [[ -z "$repo_root" ]] || docker_patch_pins "$repo_root" "$action" "$cur_ref" "$new_ref" \
+      || die "ERROR: DOCKER_WRITE_FAILED image=${action#docker:} tag=${cur_ref} ${docker_write_error:-} (see the DOCKER_BUMP_SKIPPED notes above)"
+    return 0
+  fi
   gnu_sed_bin="$(tooling_prereq_gnu_sed_path)"
   pin_expr="$(_gha_pin_sed_expr "$action" "$cur_ref" "$new_ref")"
   sibling_expr="$(_gha_tag_pin_sibling_sed_expr "$action" "$cur_ref" "$new_ref")"
@@ -9411,6 +9779,27 @@ _precommit_preview_plan() {
   printf ' rm -f "$f.new" "$f.changed"; done'
 }
 
+# gha_branch_name <action> <current-ref>: the branch one row is bumped on. An image can sit at several tags
+# in one repository (python:3.11.1 and python:3.12.1 are two rows), so a docker row names its current tag
+# too, and the two rows never share a branch.
+gha_branch_name() {
+  local -r action="$1"
+  local -r current_ref="$2"
+
+  if [[ "$action" == docker:* ]]; then
+    # The checksum keeps two tags that sanitise alike (1.2.3-alpine3.20, 1.2.3-alpine3_20) apart.
+    local sum
+    sum="$(printf '%s %s' "$action" "$current_ref" | cksum | cut -d' ' -f1)"
+    local slug
+    slug="$(sanitize_branch_name "${action}-${current_ref}")"
+    # A valid image name and tag can be 128 characters each: keep the readable part short enough for a
+    # file name (a ref is a file, with a .lock suffix while it is written); the checksum covers the whole.
+    printf 'dep-updates/gha-%s-%s' "${slug:0:80}" "$sum"
+  else
+    printf 'dep-updates/gha-%s' "$(sanitize_branch_name "$action")"
+  fi
+}
+
 # Update a single GitHub Actions action across all workflow files in the
 # .github/workflows/ directory, then create a stacked PR.
 # Args: $1=action (owner/repo), $2=current_ref, $3=new_ref
@@ -9418,9 +9807,8 @@ gha_update_one() {
   local -r action="$1"
   local -r current_ref="$2"
   local -r new_ref="$3"
-  local safe_name
-  safe_name="$(sanitize_branch_name "${action}")"
-  local -r branch="dep-updates/gha-${safe_name}"
+  local branch
+  branch="$(gha_branch_name "$action" "$current_ref")"
   local -r commit_msg="chore(deps): bump ${action} from ${current_ref} to ${new_ref}"
 
   if branch_exists_in_worktree "$branch"; then
@@ -9475,7 +9863,7 @@ gha_update_one() {
   local gha_body_file
   gha_body_file="$(mktemp)"
   write_pr_body "$action" "$current_ref" "$new_ref" \
-    "github-actions" ".github/workflows/, composite action.yml / action.yaml files and .pre-commit-config.yaml" "" "$gha_body_file"
+    "github-actions" ".github/workflows/, composite action.yml / action.yaml files, .pre-commit-config.yaml and Dockerfile base images" "" "$gha_body_file"
   dep_runner_gh_stdout "gh pr" -- pr edit "$pr_num" \
     --repo "${repo_owner}/${repo_name}" \
     --title "$commit_msg" \
@@ -10162,7 +10550,8 @@ batch_update_all() {
     run_command "git worktree" git -C "$worktree_path" add .github/workflows/ 2>/dev/null || true
     _gha_stage_composite_changes "$worktree_path"
     if ! git -C "$worktree_path" diff --cached --quiet -- .github/ ':(glob)**/action.yml' ':(glob)**/action.yaml' \
-        .pre-commit-config.yaml .pre-commit-config.yml; then
+        .pre-commit-config.yaml .pre-commit-config.yml \
+        ':(glob)**/Dockerfile' ':(glob)**/Dockerfile.*' ':(glob)**/*.Dockerfile'; then
       any_gha=1
     fi
   fi
@@ -13382,7 +13771,8 @@ if [[ "$dry_run" == '1' ]]; then
     rust_lines="$(rust_outdated "$audit_dir")"
   fi
   if [[ "$has_gha" == '1' ]]; then
-    gha_lines="$(gha_outdated "$audit_dir")"
+    gha_lines="$(gha_outdated "$audit_dir")" \
+      || die "ERROR: DOCKER_SCAN_FAILED the tracked Dockerfiles could not be listed, so nothing was scanned"
   fi
 
   # Normalize empty/null/'{}'
@@ -13554,7 +13944,7 @@ if [[ "$dry_run" == '1' ]]; then
     fi
 
     if [[ -n "$gha_lines" ]]; then
-      local safe_gha gha_branch gha_commit gha_sed_plan gha_sibling_expr gha_find_prefix gha_gnu_sed gha_composite_plan gha_pin_expr gha_uses_program
+      local gha_branch gha_commit gha_sed_plan gha_sibling_expr gha_find_prefix gha_gnu_sed gha_composite_plan gha_pin_expr gha_uses_program
       gha_find_prefix="find .github/workflows -maxdepth 1 \\( -name '*.yml' -o -name '*.yaml' \\)"
       # The same traversal the update runs for composite actions (same excluded directories). The real
       # update also restricts the rewrite to `uses:` step lines, which a one-line preview cannot show.
@@ -13564,9 +13954,20 @@ if [[ "$dry_run" == '1' ]]; then
       gha_gnu_sed="$(tooling_prereq_gnu_sed_path)"
       while IFS=$'\t' read -r action cur_ref new_ref; do
         [[ -z "$action" ]] && continue
-        safe_gha="$(sanitize_branch_name "$action")"
-        gha_branch="dep-updates/gha-${safe_gha}"
+        gha_branch="$(gha_branch_name "$action" "$cur_ref")"
         gha_commit="chore(deps): bump ${action} from ${cur_ref} to ${new_ref}"
+        if [[ "$action" == docker:* ]]; then
+          pr_index=$(( pr_index + 1 ))
+          print_dry_run_pr_plan \
+            "$pr_index" \
+            "github-actions/${action}" \
+            "$gha_branch" \
+            "$gha_commit" \
+            "Dockerfile base images" \
+            "${action} ${cur_ref} ${new_ref}" \
+            "$(docker_preview_plan "$action" "$cur_ref" "$new_ref")"
+          continue
+        fi
         gha_pin_expr="$(_gha_pin_sed_expr "$action" "$cur_ref" "$new_ref")"
         gha_sed_plan="${gha_find_prefix} -exec $(printf '%q' "$gha_gnu_sed") -i -E -e"
         gha_sed_plan+=" $(printf '%q' "$gha_pin_expr") {} +"
@@ -13677,7 +14078,8 @@ if [[ "$has_rust" == '1' ]]; then
   rust_lines="$(rust_outdated "$worktree_path")"
 fi
 if [[ "$has_gha" == '1' ]]; then
-  gha_lines="$(gha_outdated "$worktree_path")"
+  gha_lines="$(gha_outdated "$worktree_path")" \
+    || die "ERROR: DOCKER_SCAN_FAILED the tracked Dockerfiles could not be listed, so nothing was scanned"
 fi
 
 if [[ -z "$npm_lines" && -z "$py_lines" && -z "$rust_lines" && -z "$gha_lines" ]]; then
