@@ -1,0 +1,552 @@
+#!/usr/bin/env bash
+# Tests for writing Dockerfile base-image bumps (#918): docker_patch_file rewrites only the intended
+# `FROM image:tag` references and refuses an edit it cannot verify, docker_patch_pins and docker_outdated pick
+# the files and rows, and the rows reach gha_patch_workflow_pins and the staging step.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+script="${script_dir}/../scripts/dep-updater"
+readonly script
+disc="${script_dir}/../scripts/lib/dep-discovery"
+readonly disc
+
+work_dir="$(mktemp -d)"
+readonly work_dir
+trap 'rm -rf "${work_dir}"' EXIT
+
+# assert_eq <title> <actual> <expected> — one case; a mismatch prints both sides.
+assert_eq() {
+  if [[ "$2" == "$3" ]]; then
+    pass_case "$1"
+  else
+    fail_case "$1"
+    printf '    expected: %q\n    actual:   %q\n' "$3" "$2" >&2
+  fi
+}
+
+# shellcheck disable=SC1090  # loads the discovery library under test
+source "$disc"
+# The runner helper wraps git for the script; here it is plain git with the same arguments.
+dep_runner_git_c_stdout() {
+  local git_dir="$2"
+  shift 2
+  if [[ "${1:-}" == '--probe' ]]; then shift; fi
+  shift
+  git -C "$git_dir" "$@"
+}
+# shellcheck disable=SC1090  # each process substitution extracts one function so the test loads it without running the CLI
+source <(awk '/^docker_heredoc_scan\(\)/,/^}$/' "$script")
+# shellcheck disable=SC1090  # each process substitution extracts one function
+source <(awk '/^docker_heredoc_unsupported\(\)/,/^}$/' "$script")
+# shellcheck disable=SC1090  # each process substitution extracts one function so the test loads it without running the CLI
+source <(awk '/^docker_patch_file\(\)/,/^}$/' "$script")
+# shellcheck disable=SC1090  # each process substitution extracts one function so the test loads it without running the CLI
+source <(awk '/^docker_patch_pins\(\)/,/^}$/' "$script")
+# shellcheck disable=SC1090  # each process substitution extracts one function so the test loads it without running the CLI
+source <(awk '/^docker_dockerfile_candidate\(\)/,/^}$/' "$script")
+# shellcheck disable=SC1090  # each process substitution extracts one function
+source <(awk '/^docker_dockerfile_paths\(\)/,/^}$/' "$script")
+# shellcheck disable=SC1090  # each process substitution extracts one function so the test loads it without running the CLI
+source <(awk '/^docker_dockerfile_present\(\)/,/^}$/' "$script")
+# shellcheck disable=SC1090  # each process substitution extracts one function so the test loads it without running the CLI
+source <(awk '/^docker_outdated\(\)/,/^}$/' "$script")
+# shellcheck disable=SC1090  # each process substitution extracts one function so the test loads it without running the CLI
+source <(awk '/^gha_patch_workflow_pins\(\)/,/^}$/' "$script")
+# shellcheck disable=SC1090  # each process substitution extracts one function so the test loads it without running the CLI
+source <(awk '/^_gha_stage_composite_changes\(\)/,/^}$/' "$script")
+
+# shellcheck disable=SC2034  # read by the sourced functions
+dir="${work_dir}"
+# shellcheck disable=SC2034  # read by the sourced functions
+dep_exclude_rules=""
+run_command() { shift; "$@"; }
+
+# patch <content> <image> <cur> <new> [check] — writes the file, runs docker_patch_file; sets rc, out, err, got.
+patch() {
+  printf '%b' "$1" >"${work_dir}/Dockerfile.t"
+  rc=0
+  docker_patch_file "${work_dir}/Dockerfile.t" "$2" "$3" "$4" "${5:-}" 2>"${work_dir}/err" || rc=$?
+  err="$(<"${work_dir}/err")"
+  got="$(cat "${work_dir}/Dockerfile.t"; printf x)"
+  got="${got%x}"
+}
+
+printf '\n=== docker_patch_file rewrites exactly the intended references ===\n'
+patch 'FROM python:3.12.1-slim\nRUN echo hi\n' python 3.12.1-slim 3.12.2-slim
+assert_eq 'a plain FROM is rewritten and the rest is untouched' "$got" $'FROM python:3.12.2-slim\nRUN echo hi\n'
+assert_eq 'a rewritten file exits 0' "$rc" '0'
+
+patch 'FROM --platform=linux/amd64 python:3.12.1 AS build\nFROM build\n' python 3.12.1 3.12.2
+assert_eq 'a platform flag and a stage name are kept' "$got" $'FROM --platform=linux/amd64 python:3.12.2 AS build\nFROM build\n'
+
+patch 'FROM python:3.12.1 AS a\nFROM node:22.1.0 AS b\nFROM python:3.12.1\n' python 3.12.1 3.12.2
+assert_eq 'every reference to the image at that tag is rewritten and another image is not' "$got" \
+  $'FROM python:3.12.2 AS a\nFROM node:22.1.0 AS b\nFROM python:3.12.2\n'
+
+patch 'from python:3.12.1\n' python 3.12.1 3.12.2
+assert_eq 'the keyword in lower case is read' "$got" $'from python:3.12.2\n'
+
+patch '# FROM python:3.12.1 is old\nFROM python:3.12.1\n' python 3.12.1 3.12.2
+assert_eq 'a comment that names the image is not rewritten' "$got" $'# FROM python:3.12.1 is old\nFROM python:3.12.2\n'
+
+patch 'FROM python:3.12.1\nFROM python:3.11.4\n' python 3.12.1 3.12.2
+assert_eq 'another tag of the same image is not rewritten' "$got" $'FROM python:3.12.2\nFROM python:3.11.4\n'
+
+patch 'FROM python:3.12.1' python 3.12.1 3.12.2
+assert_eq 'a file with no final newline keeps none' "$got" 'FROM python:3.12.2'
+
+patch 'FROM python:3.12.1\r\nRUN a\r\n' python 3.12.1 3.12.2
+assert_eq 'CRLF line endings are kept' "$got" $'FROM python:3.12.2\r\nRUN a\r\n'
+
+patch 'FROM python:3.12.1 \\\n  AS build\n' python 3.12.1 3.12.2
+assert_eq 'a reference followed by a continued AS is rewritten' "$got" $'FROM python:3.12.2 \\\n  AS build\n'
+
+patch 'FROM python:3.12.1\n' python 3.12.1 3.12.2 check
+assert_eq 'check mode leaves the file as it was' "$got" $'FROM python:3.12.1\n'
+assert_eq 'check mode still succeeds for an edit it could make' "$rc" '0'
+
+printf '\n=== docker_patch_file leaves what it cannot verify alone ===\n'
+patch 'FROM python:3.12.1@sha256:abc\n' python 3.12.1 3.12.2
+assert_eq 'a digest pin is not rewritten' "$got" $'FROM python:3.12.1@sha256:abc\n'
+assert_eq 'a digest pin is not an error' "$rc" '0'
+
+# shellcheck disable=SC2016  # the text is a Dockerfile, not a shell expansion
+patch 'ARG V=3.12.1\nFROM python:${V}\n' python 3.12.1 3.12.2
+assert_eq 'a variable reference is not rewritten' "$got" $'ARG V=3.12.1\nFROM python:${V}\n'
+
+patch 'FROM python:3.12.1\nRUN <<EOF\nFROM python:3.12.1\nEOF\n' python 3.12.1 3.12.2
+assert_eq 'a FROM line inside a heredoc body makes the edit refused' "$rc" '1'
+assert_eq 'and the file is not changed' "$got" $'FROM python:3.12.1\nRUN <<EOF\nFROM python:3.12.1\nEOF\n'
+assert_contains 'and the refusal is named' "$err" 'NOTE: DOCKER_BUMP_SKIPPED path='
+assert_contains 'with its reason' "$err" 'reason=reference-not-on-one-line-or-in-a-heredoc'
+
+patch 'FROM \\\n  python:3.12.1\n' python 3.12.1 3.12.2
+assert_eq 'a reference on a continued line is refused' "$rc" '1'
+assert_eq 'and the file is not changed when it is' "$got" $'FROM \\\n  python:3.12.1\n'
+
+patch 'RUN <<EOF\nFROM python:3.12.1\nEOF\nFROM \\\n  python:3.12.1\n' python 3.12.1 3.12.2
+assert_eq 'a heredoc line standing in for a continued reference is caught by the re-read' "$rc" '1'
+assert_contains 'and named as unverified' "$err" 'reason=edit-not-verified'
+assert_eq 'and nothing is written for it' "$got" $'RUN <<EOF\nFROM python:3.12.1\nEOF\nFROM \\\n  python:3.12.1\n'
+
+patch 'FROM node:22.1.0\n' python 3.12.1 3.12.2
+assert_eq 'an image that is not in the file is a no-op' "$rc" '0'
+assert_eq 'and leaves the file as it was' "$got" $'FROM node:22.1.0\n'
+
+printf '\n=== docker_patch_pins picks the files ===\n'
+repo="${work_dir}/repo"
+mkdir -p "${repo}/svc" "${repo}/tests" "${repo}/legacy"
+git -C "$repo" init --quiet
+printf 'FROM python:3.12.1\n' >"${repo}/Dockerfile"
+printf 'FROM python:3.12.1\n' >"${repo}/svc/Dockerfile.dev"
+printf 'FROM python:3.12.1\n' >"${repo}/svc/app.Dockerfile"
+printf 'FROM python:3.12.1\n' >"${repo}/tests/Dockerfile"
+printf 'FROM python:3.12.1\n' >"${repo}/legacy/Dockerfile"
+printf 'FROM python:3.12.1\n' >"${repo}/notes.txt"
+printf 'FROM python:3.12.1\n' >"${repo}/real.Dockerfile"
+ln -s real.Dockerfile "${repo}/link.Dockerfile"
+mkdir -p "${repo}/realdir"
+printf 'FROM python:3.12.1\n' >"${repo}/realdir/Dockerfile"
+ln -s realdir "${repo}/linkdir"
+git -C "$repo" add -A >/dev/null
+# shellcheck disable=SC2034  # read by the sourced functions
+dep_exclude_rules=$'x:tests/**\nx:legacy/**\n'
+dir="$repo"
+docker_patch_pins "$repo" docker:python 3.12.1 3.12.2
+check_file() { printf '%s' "$(<"${repo}/$1")"; }
+assert_eq 'the root Dockerfile is bumped' "$(check_file Dockerfile)" 'FROM python:3.12.2'
+assert_eq 'Dockerfile.* is bumped' "$(check_file svc/Dockerfile.dev)" 'FROM python:3.12.2'
+assert_eq '*.Dockerfile is bumped' "$(check_file svc/app.Dockerfile)" 'FROM python:3.12.2'
+assert_eq 'a file under a test path rule is not bumped' "$(check_file tests/Dockerfile)" 'FROM python:3.12.1'
+assert_eq 'a file under an exclude rule is not bumped' "$(check_file legacy/Dockerfile)" 'FROM python:3.12.1'
+assert_eq 'a file that is not a Dockerfile is not bumped' "$(check_file notes.txt)" 'FROM python:3.12.1'
+assert_eq 'the target of a symlinked Dockerfile is bumped once, as itself' "$(check_file real.Dockerfile)" 'FROM python:3.12.2'
+assert_eq 'a symlinked Dockerfile is still a link to its target' "$(readlink "${repo}/link.Dockerfile")" 'real.Dockerfile'
+assert_eq 'a file in a symlinked directory is read once, through its real path' "$(check_file realdir/Dockerfile)" 'FROM python:3.12.2'
+
+# A tracked directory that was replaced by a symlink in the work tree is not followed.
+repo_link="${work_dir}/repo_link"
+mkdir -p "${repo_link}/svc" "${work_dir}/outside"
+git -C "$repo_link" init --quiet
+printf 'FROM python:3.12.1\n' >"${repo_link}/svc/Dockerfile"
+git -C "$repo_link" add -A >/dev/null
+rm -rf "${repo_link}/svc"
+printf 'FROM python:3.12.1\n' >"${work_dir}/outside/Dockerfile"
+ln -s "${work_dir}/outside" "${repo_link}/svc"
+dir="$repo_link"
+docker_patch_pins "$repo_link" docker:python 3.12.1 3.12.2
+assert_eq 'a Dockerfile under a symlinked directory is not rewritten' "$(<"${work_dir}/outside/Dockerfile")" 'FROM python:3.12.1'
+dir="$repo"
+
+printf '\n=== docker_outdated prints the rows ===\n'
+repo2="${work_dir}/repo2"
+mkdir -p "${repo2}/a" "${repo2}/b"
+git -C "$repo2" init --quiet
+printf 'FROM python:3.12.1-slim\nFROM node:22.1.0\nFROM alpine\nFROM busybox:1.36.0@sha256:abc\n' >"${repo2}/a/Dockerfile"
+printf 'FROM python:3.12.1-slim\nFROM nginx:1.27.0\n' >"${repo2}/b/Dockerfile"
+git -C "$repo2" add -A >/dev/null
+# shellcheck disable=SC2034  # read by the sourced functions
+dep_exclude_rules=""
+dir="$repo2"
+lookups="${work_dir}/lookups"
+: >"$lookups"
+# shellcheck disable=SC2317,SC2329  # called by the sourced docker_outdated
+docker_pick_eligible_tags() {
+  printf '%s %s\n' "$1" "$2" >>"$lookups"
+  case "$1" in
+    python) printf 'patch\t3.12.2-slim\nminor\t3.13.0-slim\n' ;;
+    node) printf 'minor\t23.0.0\n' ;;
+    nginx) printf 'patch\t1.27.1\n' ;;
+    *) ;;
+  esac
+}
+rows="$(docker_outdated "$repo2")"
+assert_eq 'a patch tag is a row and a minor tag is not, once per image and tag' "$rows" \
+  $'docker:python\t3.12.1-slim\t3.12.2-slim\ndocker:nginx\t1.27.0\t1.27.1'
+assert_eq 'the lookup runs once for an image and tag held by two files' "$(grep -c '^python ' "$lookups")" '1'
+assert_not_contains 'a digest-pinned image is not looked up' "$(<"$lookups")" 'busybox'
+assert_not_contains 'a floating image is not looked up' "$(<"$lookups")" 'alpine '
+
+printf 'ARG V=1\nRUN <<EOF\nFROM nginx:1.27.0\nEOF\nFROM nginx:1.27.0\n' >"${repo2}/b/Dockerfile"
+rows="$(docker_outdated "$repo2" 2>"${work_dir}/err")"
+assert_not_contains 'a bump no file can take safely is not a row' "$rows" 'docker:nginx'
+assert_contains 'the refusal is named on stderr' "$(<"${work_dir}/err")" 'DOCKER_BUMP_SKIPPED'
+assert_contains 'the other rows are still printed' "$rows" 'docker:python'
+
+printf '\n=== rows that would cascade are deferred ===\n'
+repo_casc="${work_dir}/repo_casc"
+mkdir -p "$repo_casc"
+git -C "$repo_casc" init --quiet
+printf 'FROM ruby:3.2.1\nFROM ruby:3.2.3\n' >"${repo_casc}/Dockerfile"
+git -C "$repo_casc" add -A >/dev/null
+dir="$repo_casc"
+# shellcheck disable=SC2317,SC2329  # called by the sourced docker_outdated
+docker_pick_eligible_tags() {
+  case "$2" in
+    3.2.1) printf 'patch\t3.2.3\n' ;;
+    3.2.3) printf 'patch\t3.2.4\n' ;;
+    *) ;;
+  esac
+}
+rows="$(docker_outdated "$repo_casc" 2>"${work_dir}/err_casc")"
+assert_eq 'a row whose new tag is another row current tag waits for the next run' "$rows" $'docker:ruby\t3.2.3\t3.2.4'
+assert_contains 'the deferred row is named' "$(<"${work_dir}/err_casc")" 'DOCKER_BUMP_DEFERRED image=ruby tag=3.2.1 available=3.2.3'
+dir="$repo2"
+
+printf '\n=== a numeric heredoc delimiter and a write failure through the patcher ===\n'
+patch $'FROM python:3.12.1\nCOPY <<123 /app/t.txt\nFROM python:3.12.1\n123\n' python 3.12.1 3.12.2
+assert_contains 'a numeric delimiter the reader does not open is refused' "$err" 'reason=heredoc-delimiter-unsupported'
+ro2="${work_dir}/ro2"
+mkdir -p "$ro2"
+git -C "$ro2" init --quiet
+printf 'FROM python:3.12.1\n' >"${ro2}/Dockerfile"
+git -C "$ro2" add -A >/dev/null
+chmod 555 "$ro2"
+if [[ ! -w "$ro2" ]]; then
+  rc=0
+  docker_patch_pins "$ro2" docker:python 3.12.1 3.12.2 2>/dev/null || rc=$?
+  assert_eq 'docker_patch_pins reports a failed write' "$rc" '2'
+fi
+chmod 755 "$ro2"
+# The per-file boundary: the real docker_patch_pins and dispatcher, docker_patch_file stubbed to a status.
+repo_d="${work_dir}/repo_d"
+mkdir -p "$repo_d"
+git -C "$repo_d" init --quiet
+printf 'FROM python:3.12.1\n' >"${repo_d}/Dockerfile"
+git -C "$repo_d" add -A >/dev/null
+dispatch_with() {
+  (
+    # shellcheck disable=SC2317,SC2329  # called by the sourced dispatcher
+    die() { printf 'DIED: %s\n' "$1"; exit 9; }
+    eval "docker_patch_file() { return $1; }"
+    gha_patch_workflow_pins "${repo_d}/.github/workflows" docker:python 3.12.1 3.12.2 "$repo_d"
+  ) >"${work_dir}/die_out" 2>&1
+}
+drc=0; dispatch_with 2 || drc=$?
+assert_eq 'the dispatcher stops when one file write fails' "$drc" '9'
+assert_contains 'the dispatcher names the failure' "$(<"${work_dir}/die_out")" 'DOCKER_WRITE_FAILED'
+drc=0; dispatch_with 1 || drc=$?
+assert_eq 'the dispatcher goes on after a refusal of one file' "$drc" '0'
+assert_not_contains 'a refusal does not die' "$(<"${work_dir}/die_out")" 'DIED'
+
+printf '\n=== a docker row goes through gha_patch_workflow_pins and the staging step ===\n'
+repo3="${work_dir}/repo3"
+mkdir -p "${repo3}/.github/workflows"
+git -C "$repo3" init --quiet
+printf 'FROM python:3.12.1\n' >"${repo3}/Dockerfile"
+printf 'FROM python:3.12.1\n' >"${repo3}/Dockerfile.dev"
+printf 'FROM python:3.12.1\n' >"${repo3}/app.Dockerfile"
+printf 'name: ci\n' >"${repo3}/.github/workflows/ci.yml"
+git -C "$repo3" add -A >/dev/null
+git -C "$repo3" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit --quiet -m init
+# shellcheck disable=SC2034  # read by the sourced functions
+dir="$repo3"
+gha_patch_workflow_pins "${repo3}/.github/workflows" docker:python 3.12.1 3.12.2 "$repo3"
+assert_eq 'a docker row edits the Dockerfile through the Actions patcher' "$(<"${repo3}/Dockerfile")" 'FROM python:3.12.2'
+printf 'FROM python:3.12.2\n' >"${repo3}/Dockerfile"
+printf 'FROM python:3.12.2\n' >"${repo3}/Dockerfile.dev"
+printf 'FROM python:3.12.2\n' >"${repo3}/app.Dockerfile"
+rc=0
+gha_patch_workflow_pins "${repo3}/.github/workflows" docker:python 3.12.2 3.12.3 || rc=$?
+assert_eq 'a docker row with no repository root is a no-op that succeeds' "${rc}:$(<"${repo3}/Dockerfile")" '0:FROM python:3.12.2'
+gha_patch_workflow_pins "${repo3}/.github/workflows" docker:python 3.12.2 3.12.3 "$repo3"
+_gha_stage_composite_changes "$repo3"
+assert_eq 'every changed Dockerfile spelling is staged' "$(git -C "$repo3" diff --cached --name-only | LC_ALL=C sort | tr '\n' ' ')" 'Dockerfile Dockerfile.dev app.Dockerfile '
+
+printf '\n=== a repository with an editable Dockerfile enables the ecosystem ===\n'
+repo4="${work_dir}/repo4"
+mkdir -p "${repo4}/tests" "${repo4}/deploy/api"
+git -C "$repo4" init --quiet
+printf 'FROM python:3.12.1\n' >"${repo4}/tests/Dockerfile"
+printf 'x\n' >"${repo4}/README.md"
+git -C "$repo4" add -A >/dev/null
+git -C "$repo4" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit --quiet -m one
+# shellcheck disable=SC2034  # read by the sourced functions
+dep_exclude_rules=$'x:tests/**\n'
+rc=0; docker_dockerfile_present "$repo4" worktree || rc=$?
+assert_eq 'a Dockerfile only under an excluded path does not count' "$rc" '1'
+printf 'FROM python:3.12.1\n' >"${repo4}/deploy/api/app.Dockerfile"
+git -C "$repo4" add -A >/dev/null
+git -C "$repo4" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit --quiet -m two
+rc=0; docker_dockerfile_present "$repo4" worktree || rc=$?
+assert_eq 'a nested *.Dockerfile counts, read from the tracked files' "$rc" '0'
+rc=0; docker_dockerfile_present "$repo4" HEAD~1 || rc=$?
+assert_eq 'a ref without it does not count' "$rc" '1'
+rc=0; docker_dockerfile_present "$repo4" HEAD || rc=$?
+assert_eq 'a ref that holds it counts' "$rc" '0'
+# shellcheck disable=SC2016  # the expected text is source code
+assert_contains 'detect_ecosystem asks for it' "$(awk '/^detect_ecosystem\(\)/,/^}$/' "$script")" 'docker_dockerfile_present "$dir" "$detect_ref"'
+
+printf '\n=== static: the wiring is in place ===\n'
+# shellcheck disable=SC2016  # the expected text is source code
+assert_contains 'gha_outdated adds the docker rows' "$(awk '/^gha_outdated\(\)/,/^}$/' "$script")" 'docker_outdated "$scan_root"'
+assert_contains 'the batch change check watches Dockerfiles' "$(<"$script")" "':(glob)**/Dockerfile'"
+
+printf '\n=== branch names and the dry-run plan of docker rows ===\n'
+# shellcheck disable=SC1090  # each process substitution extracts one function
+source <(awk '/^sanitize_branch_name\(\)/,/^}$/' "$script")
+# shellcheck disable=SC1090  # each process substitution extracts one function
+source <(awk '/^gha_branch_name\(\)/,/^}$/' "$script")
+# shellcheck disable=SC1090  # each process substitution extracts one function
+source <(awk '/^docker_preview_plan\(\)/,/^}$/' "$script")
+b1="$(gha_branch_name docker:python 3.11.1)"
+b2="$(gha_branch_name docker:python 3.12.1)"
+assert_eq 'a docker row gives a valid branch name' "$b1" 'dep-updates/gha-docker-python-3-11-1-3530280672'
+assert_not_contains 'two tags of one image do not share a branch' "$b1" "$b2"
+assert_eq 'an Actions row keeps its branch name' "$(gha_branch_name actions/checkout v4)" 'dep-updates/gha-actions-checkout'
+if git check-ref-format "refs/heads/${b1}"; then pass_case 'the docker branch name is a valid git ref'; else fail_case 'the docker branch name is a valid git ref'; fi
+repo_pv="${work_dir}/repo_pv"
+mkdir -p "${repo_pv}/svc" "${repo_pv}/other"
+git -C "$repo_pv" init --quiet
+printf 'FROM python:3.12.1\n' >"${repo_pv}/svc/Dockerfile.dev"
+printf 'FROM node:22.1.0\n' >"${repo_pv}/other/Dockerfile"
+git -C "$repo_pv" add -A >/dev/null
+plan="$(cd "$repo_pv" && docker_preview_plan docker:python 3.12.1 3.12.2)"
+assert_not_contains 'the plan leaves out a Dockerfile the row would not change' "$plan" 'other/Dockerfile'
+mkdir -p "${repo_pv}/refused"
+printf 'FROM python:3.12.1\nRUN cat <<EOT-1\nx\nEOT-1\n' >"${repo_pv}/refused/Dockerfile"
+git -C "$repo_pv" add -A >/dev/null
+plan="$(cd "$repo_pv" && docker_preview_plan docker:python 3.12.1 3.12.2)"
+assert_not_contains 'the plan leaves out a Dockerfile whose edit would be refused' "$plan" 'refused/Dockerfile'
+assert_contains 'the plan names the Dockerfiles it would edit' "$plan" 'svc/Dockerfile.dev'
+assert_contains 'the plan shows the reference change' "$plan" 'FROM python:3.12.1 becomes FROM python:3.12.2'
+# shellcheck disable=SC2016  # the expected text is source code
+assert_contains 'the dry-run loop builds the docker plan' "$(awk '/^# Update mode/{exit} {print}' "$script")" 'docker_preview_plan "$action"'
+assert_eq 'the update has no leftover temp file after a bump' "$(find "$repo" -name '*.??????' -not -path '*/.git/*' | wc -l | tr -d ' ')" '0'
+printf '\n=== a heredoc delimiter the reader cuts short, and a failed write ===\n'
+bad=$'FROM alpine:3.1\nRUN <<EOT-1\nEOT\nFROM python:3.12.1\nEOT-1\n'
+patch "$bad" python 3.12.1 3.12.2
+assert_eq 'a file with an unsupported heredoc delimiter is not written' "$got" "$bad"
+assert_contains 'the unsupported delimiter is named' "$err" 'reason=heredoc-delimiter-unsupported'
+patch $'FROM python:3.12.1\nRUN <<EOT\necho hi\nEOT\n' python 3.12.1 3.12.2
+assert_contains 'a plain delimiter is still written' "$got" 'FROM python:3.12.2'
+patch $'FROM python:3.12.1\nRUN cat <<<"a.b"\n' python 3.12.1 3.12.2
+assert_contains 'a here-string next to a bumpable FROM does not block the bump' "$got" 'FROM python:3.12.2'
+# A write that fails leaves the original whole and says so: a read-only directory fails the temp file.
+ro_dir="${work_dir}/ro"
+mkdir -p "$ro_dir"
+printf 'FROM python:3.12.1\n' >"${ro_dir}/Dockerfile"
+chmod 555 "$ro_dir"
+if [[ ! -w "$ro_dir" ]]; then
+  rc=0
+  docker_patch_file "${ro_dir}/Dockerfile" python 3.12.1 3.12.2 2>"${work_dir}/err_ro" || rc=$?
+  assert_eq 'a failed write returns 2' "$rc" '2'
+  assert_eq 'a failed write leaves the original whole' "$(<"${ro_dir}/Dockerfile")" 'FROM python:3.12.1'
+  assert_contains 'a failed write is named' "$(<"${work_dir}/err_ro")" 'reason=write-failed'
+fi
+chmod 755 "$ro_dir"
+# The rename step: a failing mv (stubbed) also leaves the original and names the failure.
+# shellcheck disable=SC2317,SC2329  # called by docker_patch_file
+mv() { return 1; }
+patch $'FROM python:3.12.1\n' python 3.12.1 3.12.2
+unset -f mv
+assert_eq 'a failed rename leaves the original whole' "$got" $'FROM python:3.12.1\n'
+assert_contains 'a failed rename is named' "$err" 'reason=write-failed'
+assert_eq 'a failed rename leaves no temp file' "$(find "$work_dir" -name 'Dockerfile.t.??????' | wc -l | tr -d ' ')" '0'
+# A heredoc on a continuation line of a RUN is covered too.
+bad2=$'FROM python:3.12.1\nRUN echo hi \\\n  <<EOT-1\nx\nEOT-1\n'
+patch "$bad2" python 3.12.1 3.12.2
+assert_contains 'an unsupported delimiter on a continuation line is refused' "$err" 'reason=heredoc-delimiter-unsupported'
+printf '\n=== fixtures paths, punctuation delimiters and image-name collisions ===\n'
+repo_fx="${work_dir}/repo_fx"
+mkdir -p "${repo_fx}/fixtures/app" "${repo_fx}/svc"
+git -C "$repo_fx" init --quiet
+printf 'FROM python:3.12.1\n' >"${repo_fx}/fixtures/app/Dockerfile"
+printf 'FROM python:3.12.1\n' >"${repo_fx}/svc/Dockerfile"
+git -C "$repo_fx" add -A >/dev/null
+# shellcheck disable=SC2034  # read by the sourced functions
+dep_exclude_rules=""
+assert_eq 'only the Dockerfile outside the always-skipped directories is listed' "$(docker_dockerfile_paths "$repo_fx")" 'svc/Dockerfile'
+patch $'FROM python:3.12.1\nCOPY <<.EOF /app/g\nFROM python:3.12.1\n.EOF\n' python 3.12.1 3.12.2
+assert_contains 'a punctuation-led heredoc delimiter is refused' "$err" 'reason=heredoc-delimiter-unsupported'
+assert_not_contains 'two images that sanitise alike do not share a branch' "$(gha_branch_name docker:acme/my_app 1.0.0)" "$(gha_branch_name docker:acme/my-app 1.0.0)"
+patch $'FROM python:3.12.1\nRUN <<"EOF END"\nEOF\nFROM python:3.12.1\nEOF END\n' python 3.12.1 3.12.2
+assert_contains 'a quoted delimiter with a space is refused' "$err" 'reason=heredoc-delimiter-unsupported'
+patch $'FROM python:3.12.1\nRUN <<\'EOF\'-1\nx\nEOF\n' python 3.12.1 3.12.2
+assert_contains 'a quoted delimiter with a suffix is refused' "$err" 'reason=heredoc-delimiter-unsupported'
+patch $'FROM python:3.12.1\nRUN <<-"EOF" cat\nx\nEOF\n' python 3.12.1 3.12.2
+assert_contains 'a fully quoted delimiter is still written' "$got" 'FROM python:3.12.2'
+patch $'FROM python:3.12.1\nRUN <<\'EOF\' cat\nx\nEOF\n' python 3.12.1 3.12.2
+assert_contains 'a single-quoted delimiter is still written' "$got" 'FROM python:3.12.2'
+patch $'FROM python:3.12.1\nCOPY <<EOF; /g.Dockerfile\nEOF\nFROM python:3.12.1\nEOF\n' python 3.12.1 3.12.2
+assert_contains 'an operator right after the delimiter is refused' "$err" 'reason=heredoc-delimiter-unsupported'
+patch $'FROM python:3.12.1\nCOPY <\\\n<.EOF /g\nFROM python:3.12.1\n.EOF\n' python 3.12.1 3.12.2
+assert_contains 'a heredoc operator split by a backslash continuation is refused' "$err" 'reason=heredoc-delimiter-unsupported'
+patch $'FROM python:3.12.1\nCOPY <`\n<.EOF /g\nFROM python:3.12.1\n.EOF\n' python 3.12.1 3.12.2
+assert_contains 'a heredoc operator split by a backtick continuation is refused' "$err" 'reason=heredoc-delimiter-unsupported'
+patch $'FROM python:3.12.1\nRUN echo a \\\n  && echo b\n' python 3.12.1 3.12.2
+assert_contains 'an ordinary continuation does not block the bump' "$got" 'FROM python:3.12.2'
+patch $'FROM python:3.12.1\nRUN cat << EOF\nFROM python:3.12.1\nEOF\n' python 3.12.1 3.12.2
+assert_contains 'white space between << and the delimiter is refused' "$err" 'reason=heredoc-delimiter-unsupported'
+patch $'FROM python:3.12.1\nRUN cat <<- EOF\nx\nEOF\n' python 3.12.1 3.12.2
+assert_contains 'white space after <<- is refused too' "$err" 'reason=heredoc-delimiter-unsupported'
+patch $'FROM python:3.12.1\r\nCOPY <\\\r\n<.EOF /g\r\nFROM python:3.12.1\r\n.EOF\r\n' python 3.12.1 3.12.2
+assert_contains 'a split heredoc operator with CRLF endings is refused' "$err" 'reason=heredoc-delimiter-unsupported'
+patch $'FROM python:3.12.1\nCOPY <\\\n# note\n\n<.EOF /g\nFROM python:3.12.1\n.EOF\n' python 3.12.1 3.12.2
+assert_contains 'a split heredoc operator across comment and blank lines is refused' "$err" 'reason=heredoc-delimiter-unsupported'
+patch $'FROM python:3.12.1\r\nRUN echo a\r\n' python 3.12.1 3.12.2
+assert_contains 'a CRLF file with no heredoc is still bumped' "$got" 'FROM python:3.12.2'
+patch $'FROM python:3.12.1\nRUN <<EOF`\nEOF\nFROM python:3.12.1\nEOF`\n' python 3.12.1 3.12.2
+assert_contains 'a literal trailing backtick after a quoted delimiter is refused' "$err" 'reason=heredoc-delimiter-unsupported'
+long_img="docker:$(printf 'a%.0s' {1..128})"
+long_tag="$(printf '1%.0s' {1..128})"
+long_branch="$(gha_branch_name "$long_img" "$long_tag")"
+assert_eq 'a branch name for the longest image and tag fits a file name' "$(( ${#long_branch} < 150 ))" '1'
+assert_not_contains 'two long tags that differ only past the cut keep distinct branches' "$long_branch" "$(gha_branch_name "$long_img" "${long_tag}2")"
+patch $'FROM python:3.12.1\nCOPY <\\\n<EOF`\nEOF\nFROM python:3.12.1\nEOF`\n' python 3.12.1 3.12.2
+assert_contains 'a split operator with a literal trailing backtick is refused' "$err" 'reason=heredoc-delimiter-unsupported'
+patch $'FROM python:3.12.1\nCOPY <`\n# c\n<EOF`\nEOF\nFROM python:3.12.1\nEOF`\n' python 3.12.1 3.12.2
+assert_contains 'a split operator across a comment line is refused' "$err" 'reason=heredoc-delimiter-unsupported'
+patch $'FROM python:3.12.1\nRUN echo a <\\\n  b\n' python 3.12.1 3.12.2
+assert_contains 'a continuation after a lone < that does not start a new < is still bumped' "$got" 'FROM python:3.12.2'
+patch $'FROM python:3.12.1\nRUN cat <\\\n\\\n<EOF`\nEOF\nFROM python:3.12.1\nEOF`\n' python 3.12.1 3.12.2
+assert_contains 'a continuation-only line does not hide a split operator' "$err" 'reason=heredoc-delimiter-unsupported'
+patch $'\xef\xbb\xbf# escape=`\nFROM python:3.12.1\n' python 3.12.1 3.12.2
+assert_contains 'a file that starts with a byte order mark is refused' "$err" 'reason=byte-order-mark'
+printf '\n=== review round 8: listing, BOM, control characters, quoting, detection ===\n'
+repo_u="${work_dir}/repo_u"
+cafe_dir="caf"$'\xc3\xa9'
+mkdir -p "${repo_u}/${cafe_dir}"
+git -C "$repo_u" init --quiet
+printf 'FROM python:3.12.1\n' >"${repo_u}/${cafe_dir}/Dockerfile"
+git -C "$repo_u" add -A >/dev/null
+assert_contains 'a non-ASCII directory name is listed unquoted' "$(docker_dockerfile_paths "$repo_u")" 'caf'
+assert_not_contains 'the listing has no quotes' "$(docker_dockerfile_paths "$repo_u")" '"'
+assert_eq 'a non-ASCII Dockerfile counts for detection' "$(docker_dockerfile_present "$repo_u" worktree && echo 0 || echo 1)" '0'
+repo_f="${work_dir}/repo_f"
+mkdir -p "${repo_f}/fixtures/app"
+git -C "$repo_f" init --quiet
+printf 'FROM python:3.12.1\n' >"${repo_f}/fixtures/app/Dockerfile"
+git -C "$repo_f" add -A >/dev/null
+assert_eq 'a fixture-only repository does not enable the ecosystem' "$(docker_dockerfile_present "$repo_f" worktree && echo 0 || echo 1)" '1'
+repo_s="${work_dir}/repo_s"
+mkdir -p "$repo_s"
+git -C "$repo_s" init --quiet
+printf 'FROM python:3.12.1\n' >"${repo_s}/real.txt"
+ln -s real.txt "${repo_s}/Dockerfile"
+git -C "$repo_s" add -A >/dev/null
+assert_eq 'a symlink-only repository does not enable the ecosystem' "$(docker_dockerfile_present "$repo_s" worktree && echo 0 || echo 1)" '1'
+git -C "$repo_s" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit --quiet -m one
+assert_eq 'a symlinked Dockerfile in a tree does not enable it either' "$(docker_dockerfile_present "$repo_s" HEAD && echo 0 || echo 1)" '1'
+# A failed listing is a failure, not an empty list.
+rc=0; docker_dockerfile_paths "${work_dir}/not-a-repo" >/dev/null 2>&1 || rc=$?
+assert_eq 'a failed listing returns 3' "$rc" '3'
+rc=0; docker_patch_pins "${work_dir}/not-a-repo" docker:python 3.12.1 3.12.2 2>"${work_dir}/err_l" || rc=$?
+assert_eq 'docker_patch_pins fails on a failed listing' "$rc" '2'
+assert_contains 'the failed listing is named' "$(<"${work_dir}/err_l")" 'reason=file-listing-failed'
+# A BOM before FROM hides the line from the reader: the file is refused, not reported as unchanged.
+patch $'\xef\xbb\xbfFROM python:3.12.1\n' python 3.12.1 3.12.2
+assert_contains 'a BOM before FROM is refused even though the reader found no match' "$err" 'reason=byte-order-mark'
+patch $'FROM python:3.12.1\nCOPY\v<<EOF /t\nFROM python:3.12.1\nEOF\n' python 3.12.1 3.12.2
+assert_contains 'a vertical tab is refused' "$err" 'reason=control-character'
+patch $'FROM python:3.12.1\nCOPY\f<<EOF /t\nx\nEOF\n' python 3.12.1 3.12.2
+assert_contains 'a form feed is refused' "$err" 'reason=control-character'
+printf 'FROM python:3.12.1\nRUN echo a\0b\n' >"${work_dir}/Dockerfile.t"
+rc=0; docker_patch_file "${work_dir}/Dockerfile.t" python 3.12.1 3.12.2 2>"${work_dir}/err_n" || rc=$?
+assert_contains 'a NUL byte is refused' "$(<"${work_dir}/err_n")" 'reason=control-character'
+assert_eq 'a NUL file is left untouched' "$(tr '\0' 'N' <"${work_dir}/Dockerfile.t")" $'FROM python:3.12.1\nRUN echo aNb'
+printf '\n=== review round 9: scan failure, submodule, staging, disk-full reason ===\n'
+# A failed listing during the scan is not an empty result.
+rc=0; docker_outdated "${work_dir}/not-a-repo" 2>/dev/null || rc=$?
+assert_eq 'docker_outdated fails when the files cannot be listed' "$rc" '3'
+# A submodule named Dockerfile (mode 160000) is no editable Dockerfile.
+repo_sm="${work_dir}/repo_sm"
+mkdir -p "${repo_sm}/sub"
+git -C "$repo_sm" init --quiet
+git -C "$repo_sm" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit --quiet --allow-empty -m one
+sub_sha="$(git -C "$repo_sm" rev-parse HEAD)"
+git -C "$repo_sm" update-index --add --cacheinfo "160000,${sub_sha},Dockerfile"
+git -C "$repo_sm" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit --quiet -m sm
+mkdir -p "${repo_sm}/Dockerfile"
+assert_eq 'a submodule named Dockerfile does not enable the ecosystem (tree)' "$(docker_dockerfile_present "$repo_sm" HEAD && echo 0 || echo 1)" '1'
+assert_eq 'a directory named Dockerfile does not enable the ecosystem (work tree)' "$(docker_dockerfile_present "$repo_sm" worktree && echo 0 || echo 1)" '1'
+# Staging takes only what the Docker updater wrote.
+repo_st="${work_dir}/repo_st"
+mkdir -p "${repo_st}/svc" "${repo_st}/other"
+git -C "$repo_st" init --quiet
+printf 'FROM python:3.12.1\n' >"${repo_st}/svc/Dockerfile"
+printf 'FROM node:22.1.0\n' >"${repo_st}/other/Dockerfile"
+git -C "$repo_st" add -A >/dev/null
+git -C "$repo_st" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit --quiet -m init
+# shellcheck disable=SC2034  # read by the sourced functions
+dir="$repo_st"
+unset docker_written
+docker_patch_pins "$repo_st" docker:python 3.12.1 3.12.2
+printf 'FROM node:22.1.1\n' >"${repo_st}/other/Dockerfile"
+_gha_stage_composite_changes "$repo_st"
+assert_eq 'only the Dockerfile the updater wrote is staged, not another modified one' "$(git -C "$repo_st" diff --cached --name-only)" 'svc/Dockerfile'
+# The failure reason of a write carries the system error text (a full disk keeps the PRs open).
+ro3="${work_dir}/ro3"
+mkdir -p "$ro3"
+printf 'FROM python:3.12.1\n' >"${ro3}/Dockerfile"
+chmod 555 "$ro3"
+if [[ ! -w "$ro3" ]]; then
+  docker_write_error=''
+  docker_patch_file "${ro3}/Dockerfile" python 3.12.1 3.12.2 2>/dev/null || true
+  assert_contains 'the write error text is kept for the failure reason' "$docker_write_error" 'ermission denied'
+fi
+chmod 755 "$ro3"
+# The dispatcher puts that text in the die message, which is what the keep-PRs-open case matches.
+(
+  # shellcheck disable=SC2317,SC2329  # called by the sourced dispatcher
+  die() { printf 'DIED: %s\n' "$1"; exit 9; }
+  # shellcheck disable=SC2317,SC2329  # called by the sourced dispatcher
+  docker_patch_pins() { docker_write_error='mktemp: failed: No space left on device'; return 2; }
+  gha_patch_workflow_pins "${work_dir}/none" docker:python 3.12.1 3.12.2 "$work_dir"
+) >"${work_dir}/die_disk" 2>&1 || true
+assert_contains 'a full-disk write names the disk in the failure reason' "$(<"${work_dir}/die_disk")" 'No space left on device'
+# One read per file: a file that does not name the reference is not parsed for it.
+# shellcheck disable=SC2016  # the expected text is source code
+assert_contains 'docker_outdated checks only files that name the reference' "$(awk '/^docker_outdated\(\)/,/^}$/' "$script")" 'ftext[$file_ok]'
+# The callers turn a failed Docker scan into a failure, never into "all dependencies are up to date".
+# shellcheck disable=SC2016  # the searched text is source code
+assert_eq 'both gha_outdated callers stop on a failed scan' "$(grep -c 'gha_lines="$(gha_outdated' "$script")" "$(grep -c 'ERROR: DOCKER_SCAN_FAILED' "$script")"
+# shellcheck disable=SC2016  # the expected text is source code
+assert_contains 'gha_outdated returns the status of the Docker scan' "$(awk '/^gha_outdated\(\)/,/^}$/' "$script" | tail -3)" 'docker_outdated "$scan_root"'
+test_summary
