@@ -319,6 +319,34 @@ resolve_pr_repo_slug() {
   return 1
 }
 
+# ensure_pr_target — resolves the repository the PR under merge lives in, once, into pr_target_slug and
+# pr_target_host (host empty for github.com), from the PR's own URL (resolve_pr_repo_slug). Every read that names
+# the repository (queue membership, merge setup, default branch, signed-commit check, the direct-merge note) uses
+# these, never the clone's origin: gh targets --repo, GH_REPO or a configured default first, so origin can be a
+# different repository, or a different host, than the PR (#939). An unresolved target stays empty and is looked up
+# again on the next call. Called directly, not in a subshell, so the variables are visible to the caller.
+pr_target_slug=''
+pr_target_host=''
+ensure_pr_target() {
+  [[ -z "$pr_target_slug" ]] || return 0
+  resolve_pr_repo_slug "$pr_number" || true
+  pr_target_slug="$resolved_pr_slug"
+  pr_target_host="$resolved_pr_host"
+  return 0
+}
+
+# pr_target_is_local — true when the PR is in the repository of this clone's origin: same host (a clone's origin
+# is read as github.com only) and the same OWNER/NAME, compared without regard to case, as GitHub does. Stack
+# detection and the stack probe work on the clone, so they apply only then.
+pr_target_is_local() {
+  local local_repo
+
+  ensure_pr_target
+  [[ -n "$pr_target_slug" && -z "$pr_target_host" ]] || return 1
+  local_repo="$(local_slug)"
+  [[ -n "$local_repo" && "${local_repo,,}" == "${pr_target_slug,,}" ]]
+}
+
 # reviewed_pr_heads — maps each checked PR number to the exact headRefOid that passed agent review, so
 # subsequent signed-commit and merge checks refuse if HEAD moves between the review gate and merge.
 declare -A reviewed_pr_heads=()
@@ -540,12 +568,13 @@ require_agent_review_on_head() {
 in_merge_queue() {
   local slug owner name queued
 
-  slug="${repo_arg:-$(local_slug)}"
+  ensure_pr_target
+  slug="$pr_target_slug"
   [[ "$slug" == */* ]] || return 2
   owner="${slug%%/*}"
   name="${slug#*/}"
   # shellcheck disable=SC2016  # $o, $n and $p are GraphQL variables, not shell expansions
-  queued="$(gh_read "merge-stack gh queue membership ${pr_number}" api graphql -f query='query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { isInMergeQueue } } }' -f o="$owner" -f n="$name" -F p="$pr_number" --jq '.data.repository.pullRequest.isInMergeQueue')" || return 2
+  queued="$(gh_read "merge-stack gh queue membership ${pr_number}" api graphql ${pr_target_host:+--hostname "$pr_target_host"} -f query='query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { isInMergeQueue } } }' -f o="$owner" -f n="$name" -F p="$pr_number" --jq '.data.repository.pullRequest.isInMergeQueue')" || return 2
   case "$queued" in
     true) return 0 ;;
     false) return 1 ;;
@@ -580,13 +609,12 @@ in_stack() {
   local slug
 
   [[ "$tool" == "$stacking_tool_value_gh_stack" ]] || return 1
-  if [[ -n "$repo_arg" ]]; then
+  ensure_pr_target
+  if [[ -n "$pr_target_slug" ]] && ! pr_target_is_local; then
     slug="$(local_slug)"
-    if [[ "$slug" != "$repo_arg" ]]; then
-      printf 'merge-stack: NOTE: --repo %s is not the current directory'\''s repository (%s), so stack detection is skipped; run it from that clone to merge a stacked PR\n' \
-        "$repo_arg" "${slug:-unknown}" >&2
-      return 1
-    fi
+    printf 'merge-stack: NOTE: the PR is in %s%s, not the current directory'\''s repository (%s), so stack detection is skipped; run it from that clone to merge a stacked PR\n' \
+      "${pr_target_host:+${pr_target_host}/}" "$pr_target_slug" "${slug:-unknown}" >&2
+    return 1
   fi
   # shellcheck disable=SC2016  # the jq program's $stack and $pr are bound by --argjson, not shell expansions
   stack_branch_state '(($stack.branches // []) | map(select((.pr.number // 0) > 0)) | length) >= 2 and any($stack.branches[]?; (.pr.number // 0) == $pr)'
@@ -600,7 +628,8 @@ stack_is_incomplete() {
   local -r tool="$1"
 
   [[ "$tool" == "$stacking_tool_value_gh_stack" ]] || return 1
-  if [[ -n "$repo_arg" && "$(local_slug)" != "$repo_arg" ]]; then
+  ensure_pr_target
+  if [[ -n "$pr_target_slug" ]] && ! pr_target_is_local; then
     return 1
   fi
   # shellcheck disable=SC2016  # the jq program's $stack and $pr are bound by --argjson, not shell expansions
@@ -651,7 +680,7 @@ checked_head=""
 # run_trusted_signed_check <scripts-parent-dir> <slug> <pr> <head> — one PR against main's copy of the check.
 run_trusted_signed_check() {
   runner_exec_stdout "merge-stack signed commits ${3}" --timeout 600 -- \
-    bash "${1}/scripts/dev/check-signed-commits" --repo "$2" --pr "$3" --head "$4"
+    env ${pr_target_host:+GH_HOST="$pr_target_host"} bash "${1}/scripts/dev/check-signed-commits" --repo "$2" --pr "$3" --head "$4"
 }
 
 # exit_if_interrupted <status> — runner_exec handles Ctrl-C itself and only returns a status, so an interrupt
@@ -682,7 +711,8 @@ require_signed_commits() {
   if [[ -n "$repo_arg" ]]; then
     repo_flags=(--repo "$repo_arg")
   fi
-  slug="${repo_arg:-$(local_slug)}"
+  ensure_pr_target
+  slug="$pr_target_slug"
   trusted_root="$(cd "${script_dir}/../.." && pwd)"
   trusted_dir="$(mktemp -d)"
   # A ref of this run's own: FETCH_HEAD is overwritten by any other fetch in the same checkout.
@@ -750,7 +780,8 @@ require_signed_commits() {
 plan_plain_merge() {
   local slug base queue_rules queue_read allow_auto
 
-  slug="${repo_arg:-$(local_slug)}"
+  ensure_pr_target
+  slug="$pr_target_slug"
   base="$(pr_field '.baseRefName // "main"' || true)"
   if [[ "$slug" != */* || -z "$base" ]]; then
     printf 'ERROR: merge-stack: could not read the merge setup of PR #%s (repository %s, base %s); nothing was merged\n' \
@@ -763,14 +794,14 @@ plan_plain_merge() {
   # prints nothing; a failed read is told apart from that below.
   queue_read=1
   # shellcheck disable=SC2016  # $o, $n and $b are GraphQL variables, not shell expansions
-  queue_rules="$(gh_read "merge-stack gh merge queue ${base}" api graphql \
+  queue_rules="$(gh_read "merge-stack gh merge queue ${base}" api graphql ${pr_target_host:+--hostname "$pr_target_host"} \
     -f query='query($o: String!, $n: String!, $b: String!) { repository(owner: $o, name: $n) { mergeQueue(branch: $b) { id } } }' \
     -f o="${slug%%/*}" -f n="${slug#*/}" -f b="$base" --jq '.data.repository.mergeQueue.id // empty')" || queue_read=0
   if (( queue_read == 1 )) && [[ -n "$queue_rules" ]]; then
     printf -- '--auto'
     return 0
   fi
-  allow_auto="$(gh_read "merge-stack gh auto-merge setting" api "repos/${slug}" --jq '.allow_auto_merge')" || allow_auto=''
+  allow_auto="$(gh_read "merge-stack gh auto-merge setting" api "repos/${slug}" ${pr_target_host:+--hostname "$pr_target_host"} --jq '.allow_auto_merge')" || allow_auto=''
   if (( queue_read == 0 )) || [[ ! "$allow_auto" =~ ^(true|false)$ ]]; then
     printf 'ERROR: merge-stack: could not read the merge setup of %s (base %s); nothing was merged\n' \
       "$slug" "$base" >&2
@@ -804,17 +835,18 @@ require_direct_not_stacked() {
   local -r tool="$1"
   local slug base default_branch probe_out probe_rc reason=''
 
-  slug="${repo_arg:-$(local_slug)}"
+  ensure_pr_target
+  slug="$pr_target_slug"
   base="$(pr_field '.baseRefName // ""' || true)"
-  default_branch="$(gh_read "merge-stack gh default branch" api "repos/${slug}" --jq '.default_branch // ""' || true)"
+  default_branch="$(gh_read "merge-stack gh default branch" api "repos/${slug}" ${pr_target_host:+--hostname "$pr_target_host"} --jq '.default_branch // ""' || true)"
   if [[ -z "$base" || -z "$default_branch" ]]; then
     reason="could not read the base branch (${base:-unknown}) or the default branch (${default_branch:-unknown})"
   elif [[ "$base" != "$default_branch" ]]; then
     reason="its base branch is ${base}, not the default branch ${default_branch}, so it may be a layer of a stack"
   elif [[ "$tool" != "$stacking_tool_value_gh_stack" ]]; then
     reason="stack detection does not apply to the ${tool} marker"
-  elif [[ -n "$repo_arg" && "$(local_slug)" != "$repo_arg" ]]; then
-    reason="--repo ${repo_arg} is not the current directory's repository, so its stacks cannot be probed; run it from that clone"
+  elif ! pr_target_is_local; then
+    reason="the PR's repository (${pr_target_host:+${pr_target_host}/}${pr_target_slug:-unknown}) is not the current directory's repository (origin), so its stacks cannot be probed; run it from that clone"
   else
     # Not through the retry wrapper: the answer needs gh's own message on failure, to tell "this branch is not part
     # of a stack" (a confirmed no) from a timeout or any other error (unknown). One attempt; a transient failure refuses.
@@ -1035,7 +1067,7 @@ main() {
         checks_note=' checks=none'
       fi
       printf 'NOTE: MERGE_STACK_DIRECT pr=#%s repo=%s reason=no-queue-no-auto-merge%s\n' \
-        "$pr_number" "${repo_arg:-$(local_slug)}" "$checks_note"
+        "$pr_number" "${pr_target_slug:-unknown}" "$checks_note"
       plain_flags='--squash'
     else
       require_signed_commits '' "$pr_number"
