@@ -148,6 +148,10 @@ discovery_dependabot_state="ok"
 discovery_ref=""
 # Set by dep_updater_load_exclude_rules: `x:<glob>` / `i:<glob>` lines and `T:include` (#919).
 dep_exclude_rules=""
+# Set with it: one `<glob><TAB><reason>` line per configured exclude rule, in rule order, `-` for a rule
+# with no reason (#992), so the report can say why a file was excluded. The rule lines stay as they are:
+# the matcher reads them by prefix.
+dep_exclude_reasons=""
 
 # Set after create_worktree / init_state_file
 worktree_path=""
@@ -3458,6 +3462,7 @@ dep_updater_load_exclude_rules() {
   local config_text="" rule_kind rule_glob rule_reason ex_dir ex_glob
 
   dep_exclude_rules=""
+  dep_exclude_reasons=""
   if [[ "$include_tests" == '1' ]]; then dep_exclude_rules+=$'T:include\n'; fi
   if [[ "$ref" == 'origin/main' ]]; then
     if runner_exec "git probe dep-updater.yml" --probe \
@@ -3485,6 +3490,15 @@ dep_updater_load_exclude_rules() {
     fi
     dep_exclude_rules+="${rule_kind}:${rule_glob}"$'\n'
     if [[ "$rule_kind" == 'x' ]]; then
+      # Every configured exclude is recorded, a missing reason as `-`, so the first rule that matches a path
+      # decides its reason and a later rule's cannot be attributed to it (#992).
+      # Three fields: glob, `r` (has a reason) or `n` (none), reason with any tab turned into a space so the
+      # record stays splittable. A literal `-` reason is a reason, not an absent one.
+      if [[ -n "$rule_reason" ]]; then
+        dep_exclude_reasons+="${rule_glob}"$'\tr\t'"${rule_reason//$'\t'/ }"$'\n'
+      else
+        dep_exclude_reasons+="${rule_glob}"$'\tn\t-\n'
+      fi
       if [[ -n "$rule_reason" ]]; then
         printf 'NOTE: DEP_UPDATER_EXCLUDE_RULE glob=%s reason=%s\n' "$rule_glob" "$rule_reason" >&2
       else
@@ -3507,6 +3521,24 @@ dep_updater_load_exclude_rules() {
       dep_exclude_rules+="x:${ex_dir}/${ex_glob}"$'\n'
     fi
   done < <(dep_discovery_dependabot_entries excludes <<<"$dependabot_text")
+}
+
+# dep_updater_exclude_reason_for <path>
+# Prints the reason text of the first configured exclude rule that matches <path>, or nothing when none
+# does or that rule has no reason (a dependabot.yml exclude is not in the list, so it has none). The category in the report
+# stays `excluded_by_config`; this is the free text the owner wrote (#992).
+dep_updater_exclude_reason_for() {
+  local -r er_path="$1"
+  local er_glob er_kind er_reason
+
+  while IFS=$'\t' read -r er_glob er_kind er_reason; do
+    [[ -n "$er_glob" ]] || continue
+    if dep_discovery_glob_matches "$er_glob" "$er_path"; then
+      [[ "$er_kind" == 'r' ]] && printf '%s' "$er_reason"
+      return 0
+    fi
+  done <<<"${dep_exclude_reasons:-}"
+  return 0
 }
 
 # dep_updater_drop_excluded_ecosystems
@@ -7617,16 +7649,24 @@ py_update_one() {
 rust_workspace_enabled() {
   local -r scan_root="${1:-$dir}"
   [[ -f "${scan_root}/Cargo.toml" ]] \
-    && grep -qE '^\[workspace\]' "${scan_root}/Cargo.toml"
+    && grep -qE '^[[:space:]]*\[[[:space:]]*workspace[[:space:]]*\]' "${scan_root}/Cargo.toml"
 }
 
 # True when the crate has an intentional exact (=) version pin in Cargo.toml.
 rust_is_pinned() {
   local -r pkg="$1"
   local -r scan_root="${2:-$dir}"
-  local manifest
+  local manifest manifest_rel
   for manifest in "${scan_root}/Cargo.toml" "${scan_root}"/*/Cargo.toml; do
     [[ -f "$manifest" ]] || continue
+    # An exact pin in an excluded manifest (a test crate, say) is not the project's decision: it must not
+    # hold back a bump of the same crate in the manifests that are scanned (#992). A workspace member is
+    # still read by rust_preflight_declarations, which sees every member through cargo metadata.
+    manifest_rel="${manifest#"${scan_root}"/}"
+    if [[ "$manifest" != "${scan_root}/Cargo.toml" ]] && ! rust_workspace_enabled "$scan_root" \
+      && dep_discovery_path_excluded "${dep_exclude_rules:-}" "$manifest_rel"; then
+      continue
+    fi
     if awk -v pkg="$pkg" '
       BEGIN {
         dep_table = "^[[:space:]]*\\[(dependencies|dev-dependencies|build-dependencies)\\." pkg "\\][[:space:]]*$"
@@ -11844,6 +11884,13 @@ _emit_report_json() {
   local report_tmp
   report_tmp="$(mktemp -d)"
   printf '%s\n' "${discovered_places:-}" >"${report_tmp}/places"
+  local rp_path rp_reason rp_detail
+  : >"${report_tmp}/placedetails"
+  while IFS=$'\t' read -r _ rp_path _ rp_reason; do
+    [[ "$rp_reason" == 'excluded_by_config' ]] || continue
+    rp_detail="$(dep_updater_exclude_reason_for "$rp_path")"
+    [[ -z "$rp_detail" ]] || printf '%s\t%s\n' "$rp_path" "$rp_detail" >>"${report_tmp}/placedetails"
+  done <<<"${discovered_places:-}"
   printf '%s\n' "${discovery_crosscheck:-}" >"${report_tmp}/crosscheck"
   printf '%s' "${discovery_tool_versions:-}" >"${report_tmp}/toolversions"
   printf '%s' "${discovery_docker_images:-}" >"${report_tmp}/dockerimages"
@@ -11854,6 +11901,7 @@ _emit_report_json() {
     --argjson cves "$cves_json" \
     --argjson updates "$updates_json" \
     --rawfile places "${report_tmp}/places" \
+    --rawfile placedetails "${report_tmp}/placedetails" \
     --rawfile crosscheck "${report_tmp}/crosscheck" \
     --rawfile toolversions "${report_tmp}/toolversions" \
     --rawfile dockerimages "${report_tmp}/dockerimages" \
@@ -11863,7 +11911,9 @@ _emit_report_json() {
     {
       repo: $repo,
       discovery: {
-        places: [rows($places)[] | {kind: .[0], path: .[1], status: .[2], reason: .[3]}],
+        places: [rows($placedetails) as $details | rows($places)[] | . as $r
+          | {kind: .[0], path: .[1], status: .[2], reason: .[3]}
+          + (([$details[] | select(.[0] == $r[1]) | .[1]] | first) as $d | if $d == null then {} else {reason_detail: $d} end)],
         tool_versions: [rows($toolversions)[] | {path: .[0], tool: .[1], value: .[2]}],
         docker_images: [rows($dockerimages)[] | {path: .[0], image: .[1], tag: .[2], digest: .[3], kind: .[4]}],
         ref: $dref,
