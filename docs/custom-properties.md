@@ -40,6 +40,15 @@ What happens at the cap, checked every pass once CI is green and no feedback is 
 - The unanswered-feedback check at the cap reads the PR comments strictly: when that read fails the PR stays in its normal path and is looked at again, so a failed read is never mistaken for "no comment pending".
 - CI still has to be green: a pending run is waited on, and a failing one stops the loop as `CI_FAILED`.
 
+## Copilot reviews on push, before CI settles
+
+The review loop asks Copilot for a review once CI is green (REST `requested_reviewers`, login `copilot-pull-request-reviewer`). Copilot can also review on its own the moment a push lands, so a head can be reviewed while its CI is still running, and the loop then has a review it did not ask for (repository-helpers#1011). Two settings cause it, and the loop wants both off:
+
+- The ruleset rule `copilot_code_review` with `review_on_push: true` (and `review_draft_pull_requests`), set in the repository or organization ruleset. `scripts/github-repo-lint --suggest` reports it on `protect-main` as a SUGGEST (never a FAIL): set `review_on_push` to `false`, or drop the rule.
+- The account-level Copilot code review setting (github.com, Copilot settings, Code review, automatic review of pull requests). The API does not expose it, so the audit cannot see it: a repository with no ruleset rule that still gets push-time reviews has this one on.
+
+The loop notices it from the PR timeline: when a pass finds CI still pending and a Copilot `review_requested` event follows the latest push (the loop itself has requested nothing yet), it prints one `NOTE: AGENT_REVIEW_AUTO_REVIEW_DETECTED pr=#N repo=... head=... reviewer=copilot reason=requested-before-ci-green` line per head and adds a line about it to the operator email. It looks on at most 3 passes per head and never stops the loop. The loop does not post a second Copilot request on a head that already has one open.
+
 ## Defining the org schema
 
 `scripts/github-repo-lint --repo OWNER/NAME --apply-fix` defines all three org properties (each is an upsert, so running it again is harmless). The audit checks the round cap schema itself, not only its name: it must be a single-select of exactly `0` to `5`, so a property that merely shares the name (a text field, a select limited to `3`, or one that also offers `7`, which the loop would reject) is reported and redefined. It needs a `gh` token with the `admin:org` scope; without it the audit prints a SUGGEST to define them in the org settings instead. GitHub rejects a `default_value` on an optional property, so the defaults live in code and an unset property is the default.
