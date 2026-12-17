@@ -12,6 +12,7 @@ Every commit of a pull request must show "Verified" on GitHub. `scripts/dev/chec
 | Where | What runs | What it does not cover |
 | --- | --- | --- |
 | CI `signed commits` job on a pull request, part of the required `shellcheck + tests` check (#927) | The check, on every PR commit | A PR can edit its own copy of the workflow or the script |
+| Consumer CI `signed-commits` job via `actions/check-signed-commits@<sha>` (#928) | The composite action, wrapping `check-signed-commits` from a pinned `main` SHA, in a required check | A PR can edit its own `ci.yml` (audited by `github-repo-lint`; `--apply-fix` inserts it) |
 | The same job in the merge queue | The check, on the queue's range | It sees only the squash commits GitHub made, not the PR's commits, so it adds no protection for them |
 | `scripts/dev/merge-stack` (#929) | The check as it is on freshly fetched `main`, on every PR that would land | See below |
 
@@ -43,5 +44,5 @@ Until server-side enforcement exists (#932), code-owner review is the backstop: 
 
 ## Open work
 
-- #928: extend the check to the other repositories of the organization.
+- #928: `actions/check-signed-commits`, the canonical job snippet, and the `github-repo-lint` audit + `--apply-fix` (SUGGEST during rollout) are in place; remaining work is rolling the job out to org consumers, running `scripts/github-repo-lint --apply-fix --only classic-protection` (or registering `Signed commits` as a required status check manually) after each workflow PR merges, and flipping `rp_signed_commits_ci_enforce_existing` to `1`.
 - #932: a required check reported by a separate GitHub App, which a PR cannot edit.

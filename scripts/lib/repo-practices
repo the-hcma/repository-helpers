@@ -8889,6 +8889,7 @@ rp_print_new_repo_checklist() {
     Workflows under .github/workflows/:
       [ ] ci.yml with merge_group: trigger and no push: trigger (a skipped push run leaves a skipped required check, #931)
       [ ] ci.yml secret-scan job invoking .github/ci/secret-scan (canonical; timeout-minutes + per-SHA concurrency)
+      [ ] ci.yml signed-commits job pinned to actions/check-signed-commits@<sha> (required status check, #928)
       [ ] cleanup-branch-on-merge.yml (delete branch on PR merge)
       [ ] cleanup-merged-branches.yml (daily stale-branch sweep)
       [ ] no dependabot-auto-merge.yml / auto-merge-dependabot.yml (retired: pull_request_target is
@@ -12058,6 +12059,494 @@ rp_check_ci_coderabbit_edit_skip() {
   return 0
 }
 
+# SUGGEST-only during the org rollout (#928): a missing or misconfigured signed-commits job fails
+# --new-repo now and fails existing repos once rp_signed_commits_ci_enforce_existing is set to 1.
+rp_signed_commits_ci_enforce_existing="${rp_signed_commits_ci_enforce_existing:-0}"
+rp_signed_commits_ci_flagged=0
+rp_helpers_signed_commits_action_sha_cache=''
+rp_helpers_signed_commits_action_sha_state=''
+
+# rp_signed_commits_ci_report <slug> <message> <suggestion>
+# FAIL when the mode enforces the rule, otherwise a SUGGEST. Returns 1 for a FAIL.
+rp_signed_commits_ci_report() {
+  local -r slug="$1" message="$2" suggestion="$3"
+  rp_signed_commits_ci_flagged=1
+  if [[ "$rp_new_repo" -eq 1 || "$rp_signed_commits_ci_enforce_existing" -eq 1 ]]; then
+    rp_log_fail "${slug}: ${message}"
+    if [[ "$rp_suggest" -eq 1 ]]; then
+      rp_log_suggest "${slug}: ${suggestion}"
+    fi
+    return 1
+  fi
+  if [[ "$rp_suggest" -eq 1 || "$rp_compact" -eq 1 ]]; then
+    rp_log_suggest "${slug}: ${message} — ${suggestion}"
+  fi
+  return 0
+}
+
+# Resolve the full 40-char SHA of repository-helpers main when
+# actions/check-signed-commits/action.yml exists there, storing it in
+# rp_helpers_signed_commits_action_sha_cache (call without a subshell so the cache persists).
+# Exit 0 on hit, 1 when main predates the action, 2 on GitHub API failure (never cached).
+rp_helpers_signed_commits_action_sha() {
+  local -r helpers_slug="${rp_DEFAULT_ORG}/${rp_THIS_REPO_NAME}"
+  local sha='' action_text='' api_ec=0 action_ec=0
+
+  case "$rp_helpers_signed_commits_action_sha_state" in
+    ok)
+      return 0
+      ;;
+    missing)
+      return 1
+      ;;
+  esac
+
+  sha="$(rp_runner_gh_api_stream "repo-practices helpers main sha" \
+    "repos/${helpers_slug}/commits/main" --jq '.sha // empty')" || api_ec=$?
+  if (( api_ec != 0 )) || [[ ! "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    return 2
+  fi
+  action_text="$(rp_fetch_github_text_file "$helpers_slug" \
+    'actions/check-signed-commits/action.yml' "$sha")" || action_ec=$?
+  if (( action_ec == 2 )); then
+    return 2
+  fi
+  if [[ -z "$action_text" ]]; then
+    rp_helpers_signed_commits_action_sha_state='missing'
+    return 1
+  fi
+  rp_helpers_signed_commits_action_sha_cache="$sha"
+  rp_helpers_signed_commits_action_sha_state='ok'
+  return 0
+}
+
+# Print "<job_id> <continue_on_error:0|1> <gated_if:0|1> <ref>" for every active uses: of
+# actions/check-signed-commits inside ci.yml's jobs: mapping. Accepts arbitrary YAML indentation
+# (including compact sequence items aligned with steps:) and buffers each job's matches until the
+# job ends so job-level continue-on-error or if: appearing after steps: still applies.
+rp_ci_workflow_signed_commits_pins() {
+  local -r text="$1"
+  local -r action_prefix="${rp_DEFAULT_ORG}/${rp_THIS_REPO_NAME}/actions/check-signed-commits@"
+
+  awk -v prefix="$action_prefix" '
+    function ltrim(s) { sub(/^[[:space:]]+/, "", s); return s }
+    function rtrim(s) { sub(/[[:space:]]+$/, "", s); return s }
+    function trim(s) { return rtrim(ltrim(s)) }
+    function indent_of(s) { match(s, /^[ ]*/); return RLENGTH }
+    function strip_quotes(s) {
+      if ((substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") \
+          || (substr(s, 1, 1) == "\047" && substr(s, length(s), 1) == "\047")) {
+        return substr(s, 2, length(s) - 2)
+      }
+      return s
+    }
+    function is_unsafe_coe(val,    v) {
+      v = tolower(trim(strip_quotes(trim(val))))
+      return (v != "false")
+    }
+    function is_gating_if(val,    v) {
+      v = tolower(trim(strip_quotes(trim(val))))
+      return (v != "always()" && v != "${{ always() }}")
+    }
+    function flush_step() {
+      if (step_ref != "" && job != "") {
+        buf_n++
+        buf_ref[buf_n] = step_ref
+        buf_coe[buf_n] = step_coe
+        buf_if[buf_n] = step_if
+      }
+      step_ref = ""
+      step_coe = 0
+      step_if = 0
+    }
+    function flush_job(    i, eff_if) {
+      flush_step()
+      eff_if = (job_if || (job_needs && !job_has_always)) ? 1 : 0
+      for (i = 1; i <= buf_n; i++) {
+        printf "%s %d %d %s\n", job, (job_coe || buf_coe[i] ? 1 : 0), \
+          (eff_if || buf_if[i] ? 1 : 0), buf_ref[i]
+      }
+      buf_n = 0
+    }
+    function parse_step_kv(kv,    ref) {
+      if (kv ~ /^continue-on-error:[[:space:]]*/) {
+        sub(/^continue-on-error:[[:space:]]*/, "", kv)
+        if (is_unsafe_coe(kv)) {
+          step_coe = 1
+        }
+      } else if (kv ~ /^if:[[:space:]]*/) {
+        sub(/^if:[[:space:]]*/, "", kv)
+        if (is_gating_if(kv)) {
+          step_if = 1
+        }
+      } else if (kv ~ /^uses:[[:space:]]*/) {
+        ref = kv
+        sub(/^uses:[[:space:]]*/, "", ref)
+        ref = trim(strip_quotes(trim(ref)))
+        if (index(ref, prefix) == 1) {
+          step_ref = substr(ref, length(prefix) + 1)
+        }
+      }
+    }
+    BEGIN {
+      in_jobs = 0; job_indent = -1; job = ""; job_key_indent = -1
+      job_coe = 0; job_if = 0; job_needs = 0; job_has_always = 0
+      in_steps = 0; step_indent = -1; block_indent = -1
+      step_ref = ""; step_coe = 0; step_if = 0; buf_n = 0
+    }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^[[:space:]]*$/) {
+        next
+      }
+      ind = indent_of(line)
+      if (block_indent >= 0) {
+        if (ind > block_indent) {
+          next
+        }
+        block_indent = -1
+      }
+      if (line ~ /^[[:space:]]*#/) {
+        next
+      }
+      sub(/[[:space:]]+#.*$/, "", line)
+      body = rtrim(ltrim(line))
+      if (body ~ /:[[:space:]]*[|>][+-]?[1-9]?[+-]?$/) {
+        if (body ~ /^-[[:space:]]+/) {
+          match(line, /^[ ]*-[[:space:]]+/)
+          block_indent = RLENGTH
+        } else {
+          block_indent = ind
+        }
+      }
+    }
+    !in_jobs {
+      if (ind == 0 && body ~ /^jobs:[[:space:]]*$/) {
+        in_jobs = 1
+      }
+      next
+    }
+    ind == 0 {
+      flush_job()
+      in_jobs = 0
+      job = ""
+      job_indent = -1
+      next
+    }
+    job_indent < 0 {
+      job_indent = ind
+    }
+    ind == job_indent {
+      flush_job()
+      if (body ~ /^[\047"]?[a-zA-Z0-9_-]+[\047"]?:/) {
+        job = body
+        sub(/:.*$/, "", job)
+        job = strip_quotes(job)
+      } else {
+        job = ""
+      }
+      job_key_indent = -1
+      job_coe = 0
+      job_if = 0
+      job_needs = 0
+      job_has_always = 0
+      in_steps = 0
+      step_indent = -1
+      next
+    }
+    job == "" || ind < job_indent { next }
+    job_key_indent < 0 {
+      job_key_indent = ind
+    }
+    in_steps {
+      if (ind == job_key_indent && body !~ /^-([[:space:]]|$)/) {
+        flush_step()
+        in_steps = 0
+        step_indent = -1
+      } else if (body ~ /^-([[:space:]]|$)/ && (step_indent < 0 || ind == step_indent)) {
+        flush_step()
+        step_indent = ind
+        sub(/^-[[:space:]]*/, "", body)
+        if (body != "") {
+          parse_step_kv(body)
+        }
+        next
+      } else if (step_indent >= 0 && ind > step_indent) {
+        parse_step_kv(body)
+        next
+      } else {
+        next
+      }
+    }
+    ind == job_key_indent {
+      if (body ~ /^steps:[[:space:]]*$/) {
+        in_steps = 1
+        step_indent = -1
+      } else if (body ~ /^continue-on-error:[[:space:]]*/) {
+        sub(/^continue-on-error:[[:space:]]*/, "", body)
+        if (is_unsafe_coe(body)) {
+          job_coe = 1
+        }
+      } else if (body ~ /^needs:[[:space:]]*/) {
+        job_needs = 1
+      } else if (body ~ /^if:[[:space:]]*/) {
+        sub(/^if:[[:space:]]*/, "", body)
+        if (is_gating_if(body)) {
+          job_if = 1
+        } else {
+          job_has_always = 1
+        }
+      }
+    }
+    END { flush_job() }
+  ' <<<"$text"
+}
+
+# Insert the canonical signed-commits job into ci.yml at the end of jobs:.
+# Returns 1 (prints nothing) when ci.yml has no jobs: block, uses a non-2-space job indent,
+# already defines a signed-commits job key (any value style), or sha is not a 40-char hex SHA.
+rp_fix_ci_workflow_add_signed_commits_job() {
+  local -r text="$1" sha="$2"
+  local snippet job_block job_layout
+
+  if [[ ! "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    return 1
+  fi
+  if ! grep --quiet --extended-regexp '^jobs:[[:space:]]*(#.*)?$' <<<"$text"; then
+    return 1
+  fi
+  job_layout="$(awk '
+    function strip_quotes(s) {
+      if ((substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") \
+          || (substr(s, 1, 1) == "\047" && substr(s, length(s), 1) == "\047")) {
+        return substr(s, 2, length(s) - 2)
+      }
+      return s
+    }
+    BEGIN { in_jobs = 0; jind = -1; dup = 0 }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^[[:space:]]*#/ || line ~ /^[[:space:]]*$/) { next }
+      sub(/[[:space:]]+#.*$/, "", line)
+      match(line, /^[ ]*/); ind = RLENGTH
+      body = substr(line, ind + 1)
+    }
+    !in_jobs {
+      if (ind == 0 && body ~ /^jobs:[[:space:]]*$/) { in_jobs = 1 }
+      next
+    }
+    ind == 0 { in_jobs = 0; next }
+    jind < 0 { jind = ind }
+    ind == jind {
+      key = body
+      sub(/:.*$/, "", key)
+      sub(/[[:space:]]+$/, "", key)
+      if (strip_quotes(key) == "signed-commits") { dup = 1 }
+    }
+    END { printf "%d %d\n", jind, dup }
+  ' <<<"$text")"
+  if [[ "$job_layout" != '2 0' ]]; then
+    return 1
+  fi
+
+  snippet="$(rp_candidate_workflow_template 'ci-signed-commits-job.snippet')"
+  job_block="${snippet//<pinned-sha>/$sha}"
+
+  RP_SIGNED_COMMITS_BLOCK="$job_block" awk '
+    BEGIN { in_jobs = 0; inserted = 0; block = ENVIRON["RP_SIGNED_COMMITS_BLOCK"] }
+    !in_jobs && /^jobs:[[:space:]]*(#.*)?$/ {
+      in_jobs = 1
+      print
+      next
+    }
+    in_jobs && !inserted && /^[^[:space:]#]/ {
+      print ""
+      print block
+      print ""
+      inserted = 1
+      in_jobs = 0
+    }
+    { print }
+    END {
+      if (!inserted) {
+        print ""
+        print block
+      }
+    }
+  ' <<<"$text"
+}
+
+# Report a GitHub API read failure inside rp_check_signed_commits_ci: warn during SUGGEST-only
+# rollout so routine --all stays green, and fail when enforcing (--new-repo or
+# rp_signed_commits_ci_enforce_existing=1). Returns 1 for a FAIL.
+rp_signed_commits_ci_api_error() {
+  local -r slug="$1" message="$2"
+  rp_signed_commits_ci_flagged=1
+  if [[ "$rp_new_repo" -eq 1 || "$rp_signed_commits_ci_enforce_existing" -eq 1 ]]; then
+    rp_log_gh_api_fail "$slug" "$message"
+    return 1
+  fi
+  rp_log_warn "${slug}: ${message}; skipping pin verification during rollout"
+  rp_apply_candidate_read_unjudged
+  return 0
+}
+
+# SUGGEST-only during the org rollout (#928) unless --new-repo or
+# rp_signed_commits_ci_enforce_existing=1.
+rp_check_signed_commits_ci() {
+  local -r slug="$1"
+  local -r path='.github/workflows/ci.yml'
+  local -r key="${slug}|${path}"
+  local -r helpers_slug="${rp_DEFAULT_ORG}/${rp_THIS_REPO_NAME}"
+  local -r action_ref="${helpers_slug}/actions/check-signed-commits"
+  local -r snippet_ref='scripts/lib/repo-practices-workflows/ci-signed-commits-job.snippet'
+  local ci_text='' pin_rows='' job_id coe gated_if pin
+  local path_ec=0 fetch_ec=0 fail=0 valid_required=0
+  local reach_ec=0 action_ec=0 action_text=''
+  local sha='' sha_ec=0 base_text='' ci_fixed=''
+
+  rp_signed_commits_ci_flagged=0
+  rp_gh_path_check "$slug" "$path" || path_ec=$?
+  if (( path_ec == 1 )); then
+    return 0
+  fi
+  if (( path_ec == 0 )); then
+    ci_text="$(rp_fetch_github_text_file "$slug" "$path")" || fetch_ec=$?
+  fi
+  if (( path_ec != 0 || fetch_ec != 0 )); then
+    rp_signed_commits_ci_api_error "$slug" "could not read ${path}" || fail=1
+    return "$fail"
+  fi
+
+  # This repository runs scripts/dev/check-signed-commits directly inside its own CI.
+  if [[ "$slug" == "$helpers_slug" ]]; then
+    if grep --invert-match --extended-regexp '^[[:space:]]*#' <<<"$ci_text" \
+      | grep --quiet --extended-regexp '^[[:space:]]*scripts/dev/check-signed-commits([[:space:]]|$)'; then
+      rp_log_check_ok "$slug" 'signed PR commits CI (check-signed-commits)' \
+        "$(rp_github_url "$slug" '/blob/main/.github/workflows/ci.yml')"
+      return 0
+    fi
+    rp_signed_commits_ci_report "$slug" \
+      'ci.yml does not run scripts/dev/check-signed-commits' \
+      'keep the ci-part-signed-commits job wired into the required rollup' || fail=1
+    return "$fail"
+  fi
+
+  pin_rows="$(rp_ci_workflow_signed_commits_pins "$ci_text")"
+  if [[ -z "$pin_rows" ]]; then
+    rp_signed_commits_ci_report "$slug" \
+      'ci.yml has no signed-commits job using actions/check-signed-commits' \
+      "add the job from ${snippet_ref} (or run scripts/github-repo-lint --apply-fix)" || fail=1
+    if [[ "$rp_apply_fix" -eq 1 ]] && rp_apply_group_wanted candidate-files; then
+      sha_ec=0
+      rp_helpers_signed_commits_action_sha || sha_ec=$?
+      if (( sha_ec == 1 )); then
+        if [[ "$rp_suggest" -eq 1 ]]; then
+          rp_log_suggest "${slug}: cannot queue ${path} yet; merge ${action_ref} to ${helpers_slug} main first"
+        fi
+      elif (( sha_ec != 0 )); then
+        rp_log_warn "${slug}: could not resolve ${helpers_slug} main SHA for ${action_ref}; skipping auto-fix"
+        rp_apply_candidate_read_unjudged
+      else
+        sha="$rp_helpers_signed_commits_action_sha_cache"
+        if [[ -n "${rp_candidate_fix_seen[$key]:-}" ]]; then
+          base_text="${rp_candidate_fix_contents[$key]}"
+        else
+          base_text="$ci_text"
+        fi
+        if ci_fixed="$(rp_fix_ci_workflow_add_signed_commits_job "$base_text" "$sha")"; then
+          if [[ -n "${rp_candidate_fix_seen[$key]:-}" ]]; then
+            rp_candidate_fix_contents[$key]="$ci_fixed"
+            rp_candidate_fix_messages[$key]+='; require verified PR commits'
+          else
+            rp_queue_candidate_file_fix "$slug" "$path" "$ci_fixed" 'add-ci-signed-commits' \
+              'feat(ci): require verified PR commits'
+          fi
+          if rp_apply_group_wanted candidate-files; then
+            rp_compact_record_fix "$slug" "${slug}: candidate PR: add signed-commits job to ci.yml"
+          fi
+        else
+          rp_log_warn "${slug}: cannot insert signed-commits into ${path} automatically; add from ${snippet_ref} by hand"
+          rp_apply_candidate_read_unjudged
+          if [[ "$rp_suggest" -eq 1 ]]; then
+            rp_log_suggest "${slug}: add the signed-commits job from ${snippet_ref} to ${path} by hand"
+          fi
+        fi
+      fi
+    fi
+    return "$fail"
+  fi
+
+  while IFS=' ' read -r job_id coe gated_if pin; do
+    [[ -n "$job_id" ]] || continue
+    case "$job_id" in
+      guard | changed-files | secret-scan | workflow-lint)
+        rp_signed_commits_ci_report "$slug" \
+          "ci.yml runs check-signed-commits inside excluded job '${job_id}' (not a required check)" \
+          "move it into a required job such as signed-commits (see ${snippet_ref})" || fail=1
+        ;;
+      *)
+        if [[ "$coe" == '1' ]]; then
+          rp_signed_commits_ci_report "$slug" \
+            "ci.yml job '${job_id}' sets continue-on-error on check-signed-commits" \
+            'remove continue-on-error (or set literal false) so unsigned commits fail CI' || fail=1
+        elif [[ "$gated_if" == '1' ]]; then
+          rp_signed_commits_ci_report "$slug" \
+            "ci.yml job '${job_id}' gates check-signed-commits with an if: condition" \
+            'remove if: (or use always()) so a skipped required check cannot hide unsigned commits' || fail=1
+        else
+          valid_required=1
+        fi
+        ;;
+    esac
+
+    if [[ ! "$pin" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      rp_signed_commits_ci_report "$slug" \
+        "ci.yml check-signed-commits must pin a full 40-char SHA on main (got @${pin})" \
+        "use ${action_ref}@<full-sha-on-main>" || fail=1
+      continue
+    fi
+    reach_ec=0
+    rp_helpers_commit_reachable_from_main "$pin" || reach_ec=$?
+    if (( reach_ec == 2 )); then
+      rp_signed_commits_ci_api_error "$slug" \
+        "could not verify check-signed-commits@${pin} is on ${helpers_slug} main" || fail=1
+    elif (( reach_ec != 0 )); then
+      rp_signed_commits_ci_report "$slug" \
+        "ci.yml check-signed-commits@${pin} is not reachable on ${rp_THIS_REPO_NAME} main" \
+        'retarget the pin to a merge commit SHA that is on main' || fail=1
+    else
+      action_ec=0
+      action_text="$(rp_fetch_github_text_file "$helpers_slug" \
+        'actions/check-signed-commits/action.yml' "$pin")" || action_ec=$?
+      if (( action_ec == 2 )); then
+        rp_signed_commits_ci_api_error "$slug" "could not read ${action_ref}/action.yml at ${pin}" \
+          || fail=1
+      elif [[ -z "$action_text" ]]; then
+        rp_signed_commits_ci_report "$slug" \
+          "ci.yml check-signed-commits@${pin} predates the action (no action.yml at that commit)" \
+          'retarget the pin to a merge commit SHA on main that contains actions/check-signed-commits' \
+          || fail=1
+      fi
+    fi
+  done <<<"$pin_rows"
+
+  if ! rp_ci_workflow_has_pull_request_trigger "$ci_text" \
+    || ! rp_ci_workflow_pull_request_covers_updates "$ci_text"; then
+    rp_signed_commits_ci_report "$slug" \
+      'ci.yml pull_request trigger may not run on every PR update (missing trigger, filter, or types without synchronize)' \
+      'keep an unfiltered pull_request trigger (or include synchronize) so every PR push is checked' || fail=1
+  fi
+
+  if (( fail == 0 && valid_required == 1 && rp_signed_commits_ci_flagged == 0 )); then
+    rp_log_check_ok "$slug" 'signed PR commits CI (check-signed-commits)' \
+      "$(rp_github_url "$slug" '/blob/main/.github/workflows/ci.yml')"
+  fi
+  return "$fail"
+}
+
 rp_check_one_repo() {
   local slug="$1"
   local total_fail=0
@@ -12221,6 +12710,9 @@ rp_check_one_repo() {
     rp_apply_candidate_audit_open=1
     rp_check_ci_coderabbit_edit_skip "$slug"
     rp_check_ci_push_trigger "$slug"
+    if ! rp_check_signed_commits_ci "$slug"; then
+      total_fail=$(( total_fail + 1 ))
+    fi
     rp_check_merged_pr_closer_retired "$slug"
     rp_apply_candidate_audit_open=0
     rp_apply_note_candidate_files_audited "$slug"
