@@ -52,6 +52,8 @@ agent_review_loop_attempt_count=0
 agent_review_loop_attempt_max=0
 # Per-head agents we requested and are still waiting on (space-separated).
 agent_review_loop_wait_head=''
+agent_review_loop_cap_pending_head=''
+declare -A agent_review_loop_cap_pending_since=()
 agent_review_loop_wait_agents=''
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -3035,6 +3037,7 @@ cmd_complete_max_rounds() {
   local -r rounds="$4"
   local -r max_rounds="$5"
   local -r signed_off="$6"
+  local -r pending_reviewers="${7:-}"
 
   # Re-check the title before the operator email, like cmd_complete: titles can drift (#651).
   if ! pr_cc_ensure_pr_title "${repo}" "${pr}"; then
@@ -3045,7 +3048,7 @@ cmd_complete_max_rounds() {
     "${pr}" "${repo}" "${head:0:7}" "${rounds}" "${max_rounds}" "${signed_off}" >&2
   # The loop runs this inside an if, where errexit is off, so a failed delivery must be checked here: completing
   # without telling the operator would defeat the point of the email (the merge is a decision).
-  if ! agent_review_email_max_rounds_complete "${repo}" "${pr}" "${rounds}" "${max_rounds}" "${signed_off}"; then
+  if ! agent_review_email_max_rounds_complete "${repo}" "${pr}" "${rounds}" "${max_rounds}" "${signed_off}" "${pending_reviewers}"; then
     agent_review_die "could not email the operator about the round cap on PR #${pr}; not completing silently"
   fi
   if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
@@ -3220,8 +3223,178 @@ cmd_loop_restack_at_cap() {
   fi
   return 1
 }
+
+# cmd_loop_cap_reviewer_done_on_head <repo> <pr> <head> <agent> <snapshot> — 0 when the agent's review of the head is
+# finished. Copilot uses the same completion predicate as cmd_loop_agent_response_seen (a first review object can
+# still be followed by unfinished review work); any other agent counts once a review object or a finished head check is on the head.
+cmd_loop_cap_reviewer_done_on_head() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local -r head="$3"
+  local -r agent="$4"
+  local -r snapshot="$5"
+
+  if [[ "${agent}" == 'copilot' ]] \
+    && declare -F agent_review_profile_review_complete_on_head >/dev/null 2>&1; then
+    agent_review_profile_review_complete_on_head "${snapshot}" "${head}" "${repo}" "${pr}"
+    return $?
+  fi
+  # Any other agent: the same signals cmd_loop_agent_response_seen accepts, so a Bugbot run that finished clean on its
+  # head check (no review object) is done too.
+  agent_review_fresh_agent_on_head "${snapshot}" "${head}" "${repo}" "${pr}" \
+    || agent_review_fresh_agent_review_on_head "${snapshot}" "${head}" \
+    || agent_review_head_check_complete_on_head "${repo}" "${head}"
+}
+
+# cmd_loop_cap_head_check_state <repo> <head> — for an agent that answers with a head check (Bugbot): running (the
+# check has not completed), errored (it completed without a review: quota, internal error, cancelled, failed to run)
+# or ok; none for an agent with no head check or no check on the head. A running check is a review on its way, and an
+# errored one is not a review at all, which the completion predicates alone would not tell apart (#1006).
+cmd_loop_cap_head_check_state() {
+  local -r repo="$1"
+  local -r head="$2"
+  local run_json conclusion
+
+  if [[ "${agent_review_profile_uses_head_check:-false}" != 'true' ]]; then
+    printf 'none\n'
+    return 0
+  fi
+  # The strict read: the best-effort one turns a failed API read into "no check", which would let the cap complete
+  # while a check is still running. A failure is the caller's to handle.
+  run_json="$(agent_review_head_check_run_json_for_head_strict "${repo}" "${head}")" || return 1
+  if [[ -z "${run_json}" || "${run_json}" == 'null' ]]; then
+    printf 'none\n'
+    return 0
+  fi
+  if ! agent_review_profile_head_check_is_complete "${run_json}"; then
+    printf 'running\n'
+    return 0
+  fi
+  # A terminal conclusion that is no review (cancelled, timed out, never started) is an error whatever its text says.
+  conclusion="$(ar_runner_jq_file "cap head check conclusion" "${run_json}" -r '.conclusion // ""')" || return 1
+  case "${conclusion,,}" in
+    cancelled | timed_out | startup_failure | stale)
+      printf 'errored\n'
+      return 0
+      ;;
+    *) ;;
+  esac
+  if declare -F agent_review_profile_head_check_is_error >/dev/null 2>&1 \
+    && agent_review_profile_head_check_is_error "${run_json}"; then
+    printf 'errored\n'
+  else
+    printf 'ok\n'
+  fi
+}
+
+# cmd_loop_cap_pending_reviewers <repo> <pr> <head> <snapshot> — one "<agent> <state>" line per enabled reviewer
+# (copilot, bugbot) that has not answered the head: state is requested (a review request is open, or its head check is still running), unavailable (quota exhausted, the request expired, or its head check ended in an error without a review) or never-requested.
+cmd_loop_cap_pending_reviewers() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local -r head="$3"
+  local -r snapshot="$4"
+  local agent saved_agent state check_state requested
+
+  saved_agent="${AGENT_REVIEW_AGENT:-copilot}"
+  for agent in copilot bugbot; do
+    if ! agent_review_reviewers_is_enabled "${agent}" "${repo}"; then
+      continue
+    fi
+    agent_review_use_agent "${agent}"
+    # A head check that is still running is a review on its way (a manual `bugbot run` posts a comment, not a
+    # review request); one that ended in an error or quota limit delivered no review.
+    if ! check_state="$(cmd_loop_cap_head_check_state "${repo}" "${head}")"; then
+      agent_review_use_agent "${saved_agent}"
+      return 1
+    fi
+    if [[ "${check_state}" == 'running' ]]; then
+      printf '%s requested\n' "${agent}"
+      continue
+    fi
+    # An errored rerun does not take back a review already delivered on the head.
+    if [[ "${check_state}" == 'errored' ]]; then
+      if agent_review_fresh_agent_review_on_head "${snapshot}" "${head}"; then
+        continue
+      fi
+      printf '%s unavailable\n' "${agent}"
+      continue
+    fi
+    # Strictly "reviewed the head": cmd_loop_agent_response_seen also answers for an exhausted quota or an expired
+    # probe, which is "stop waiting", not "reviewed".
+    if cmd_loop_cap_reviewer_done_on_head "${repo}" "${pr}" "${head}" "${agent}" "${snapshot}"; then
+      continue
+    fi
+    # Confirmed quota exhaustion ends the wait. The probe-expired flag is a per-day, host-wide cache, so it must not
+    # turn a live request on this PR into "unavailable"; it only classifies a reviewer nothing was asked of.
+    if agent_review_agent_quota_exhausted_for_agent "${agent}"; then
+      printf '%s unavailable\n' "${agent}"
+      continue
+    fi
+    requested=0
+    if agent_review_agent_requested_from_snapshot "${snapshot}" \
+      || [[ " ${agent_review_loop_wait_agents} " == *" ${agent} "* ]]; then
+      requested=1
+    fi
+    if (( requested == 0 )) && agent_review_agent_quota_probe_expired_for_agent "${agent}"; then
+      printf '%s unavailable\n' "${agent}"
+      continue
+    fi
+    state='never-requested'
+    if (( requested == 1 )); then
+      state='requested'
+    fi
+    printf '%s %s\n' "${agent}" "${state}"
+  done
+  agent_review_use_agent "${saved_agent}"
+}
+
+# cmd_loop_cap_hold_for_requested <head> <pending-lines> — 0 while a requested review of the head is still within
+# its wait (the probe-requested TTL, counted from the first pass that saw it), so the cap does not end the loop
+# under a review that is on its way (#1006). 1 once nothing is requested or the wait has run out.
+cmd_loop_cap_hold_for_requested() {
+  local -r head="$1"
+  local -r pending="$2"
+  local now ttl line agent holding=0
+  local -A still_requested=()
+
+  now="$(date +%s)"
+  # shellcheck disable=SC2154  # set by the sourced scripts/lib/agent-review (env-parsed default)
+  ttl=$((10#${agent_review_default_probe_requested_ttl_s}))
+  if [[ "${agent_review_loop_cap_pending_head}" != "${head}" ]]; then
+    agent_review_loop_cap_pending_head="${head}"
+    agent_review_loop_cap_pending_since=()
+  fi
+  # One clock per requested reviewer: a request that shows up later gets its own full wait.
+  while read -r line; do
+    if [[ "${line}" != *' requested' ]]; then
+      continue
+    fi
+    agent="${line%% *}"
+    still_requested["${agent}"]=1
+    if [[ -z "${agent_review_loop_cap_pending_since[${agent}]:-}" ]]; then
+      agent_review_loop_cap_pending_since["${agent}"]="${now}"
+    fi
+    if (( now - agent_review_loop_cap_pending_since[${agent}] < ttl )); then
+      holding=1
+    fi
+  done <<<"${pending}"
+  for agent in "${!agent_review_loop_cap_pending_since[@]}"; do
+    if [[ -z "${still_requested[${agent}]:-}" ]]; then
+      unset "agent_review_loop_cap_pending_since[${agent}]"
+    fi
+  done
+  if (( holding == 0 )); then
+    return 1
+  fi
+  printf 'wait-for-agent-review: round cap reached but a requested review of %s is still outstanding (%s); waiting up to %ss\n' \
+    "${head:0:7}" "$(tr '\n' ',' <<<"${pending}" | sed 's/,$//')" "${ttl}" >&2
+  return 0
+}
+
 # cmd_loop_complete_at_max_rounds <repo> <pr> <head> <snapshot> — returns 0 after completing the PR at its round
 # cap, 1 when the loop should carry on, 2 when a capped head is only BEHIND its base (the caller restacks it and
+# starts a new pass), 5 while a requested review of the head is still within its wait (the caller polls and
 # starts a new pass). It runs once CI is green and no feedback is unanswered (the loop's earlier gates), and before any
 # wait on a reviewer: at the cap another review would only start another round.
 # A cap of 0 turns it off. Those gates ran a moment ago, so readiness is read again from the same status that
@@ -3235,7 +3408,7 @@ cmd_loop_complete_at_max_rounds() {
   local -r head="$3"
   local -r snapshot="$4"
   local max_rounds rounds status status_head ci_ready merge_ready merge_state pending comments_json
-  local signed_off=0
+  local signed_off=0 pending_reviewers pending_agent pending_state
 
   max_rounds="$(agent_review_max_rounds_effective "${repo}")"
   if (( max_rounds == 0 )); then
@@ -3290,7 +3463,25 @@ cmd_loop_complete_at_max_rounds() {
   if agent_review_agent_signed_off_on_head "${snapshot}" "${head}" "${repo}" "${pr}"; then
     signed_off=1
   fi
-  cmd_complete_max_rounds "${repo}" "${pr}" "${head}" "${rounds}" "${max_rounds}" "${signed_off}"
+  # A failed read must not look like "no reviewer pending": errexit is off here, so check the substitution itself
+  # and leave the PR in its normal path.
+  if ! pending_reviewers="$(cmd_loop_cap_pending_reviewers "${repo}" "${pr}" "${head}" "${snapshot}")"; then
+    printf 'wait-for-agent-review: PR #%s is at its round cap but its reviewers could not be read; continuing\n' \
+      "${pr}" >&2
+    return 1
+  fi
+  if cmd_loop_cap_hold_for_requested "${head}" "${pending_reviewers}"; then
+    # 5: a plain poll and a new pass. The caller must not fall into the CodeRabbit ask, the watchdog or the quota
+    # fallback, which would spend another review on a PR that is already at its cap.
+    return 5
+  fi
+  while read -r pending_agent pending_state; do
+    if [[ -n "${pending_agent}" ]]; then
+      printf 'NOTE: AGENT_REVIEW_MAX_ROUNDS_PENDING reviewer=%s head=%s state=%s\n' \
+        "${pending_agent}" "${head:0:7}" "${pending_state}" >&2
+    fi
+  done <<<"${pending_reviewers}"
+  cmd_complete_max_rounds "${repo}" "${pr}" "${head}" "${rounds}" "${max_rounds}" "${signed_off}" "${pending_reviewers}"
 }
 
 # Names of the agents in the repo's chain that are evidently set up on the PR (one per line): CodeRabbit
@@ -3630,6 +3821,9 @@ cmd_loop() {
     if ! agent_review_reviewers_is_enabled coderabbit "${repo}"; then
       coderabbit_active=0
     fi
+    # A review requested outside the loop counts too, so the heartbeat and the round cap both see it (#1006).
+    cmd_loop_track_outstanding_agent_reviews "${repo}" "${pr}" "${head}" "${snapshot}"
+    cmd_loop_refresh_waiting_agents "${repo}" "${pr}" "${head}" "${snapshot}"
     cmd_loop_heartbeat "${pr}" "${head}" "${coderabbit_active}"
     # Round cap (#861): CI is green and nothing is unanswered here, so a PR that has had its rounds is accepted
     # instead of waiting for another review.
@@ -3637,6 +3831,18 @@ cmd_loop() {
     cmd_loop_complete_at_max_rounds "${repo}" "${pr}" "${head}" "${snapshot}" || cap_exit=$?
     if (( cap_exit == 0 )); then
       return 0
+    fi
+    if (( cap_exit == 5 )); then
+      # Hold for a requested review (#1006): only poll, then look again. Read the PR's quota and failure events
+      # first, so a review that failed or ran out of credit during the hold ends the wait.
+      cmd_loop_observe_quota_on_pr "${repo}" "${pr}" "${head}" "${snapshot}"
+      pending_exit=0
+      cmd_loop_sleep_abort_if_pending "${repo}" "${pr}" \
+        "${agent_review_default_poll_interval_s}" 'round cap: requested review' || pending_exit=$?
+      if (( pending_exit == 3 )); then
+        return 3
+      fi
+      continue
     fi
     if (( cap_exit == 2 )); then
       restack_exit=0

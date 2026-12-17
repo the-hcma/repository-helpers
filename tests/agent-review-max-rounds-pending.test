@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# Tests for the round cap and a requested review that is still outstanding (#1006):
+# - at the cap, a requested Copilot review of the head that has not answered holds the loop (return 5: poll and look again, no completion)
+# - once the review is in, or the probe-requested TTL has passed, the cap completes as before
+# - a reviewer that has not reviewed the head is named in one NOTE: AGENT_REVIEW_MAX_ROUNDS_PENDING line and the email
+# shellcheck disable=SC2016  # single-quoted bash -c snippets are intentional
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime
+source "${script_dir}/lib/test-assert"
+test_init
+
+wait_script="${script_dir}/../scripts/wait-for-agent-review"
+readonly wait_script
+
+work="$(mktemp -d)"
+readonly work
+trap 'rm -rf "${work}"' EXIT
+export HOME="${work}/home"
+mkdir -p "${HOME}"
+export AGENT_REVIEW_ENV_FILE=/dev/null
+export AGENT_REVIEW_REVIEWERS_CACHE_DIR="${work}/reviewers-cache"
+export AGENT_REVIEW_COPILOT_STATE_DIR="${work}/state"
+unset AGENT_REVIEW_AGENT AGENT_REVIEW_QUOTA_FALLBACK_CHAIN AGENT_REVIEW_GITHUB_REPO
+# The TTL cases assume the 900s default, whatever the host sets.
+unset AGENT_REVIEW_PROBE_REQUESTED_TTL
+
+ready_status='{"head_sha":"abc1234567890","ci_ready":true,"merge_ready":true,"pending_threads":0,"on_hold":false,"hold_unknown":false,"human_review_requested":false}'
+readonly ready_status
+
+# assert_same <label> <actual> <expected>
+assert_same() {
+  if [[ "$2" == "$3" ]]; then
+    pass_case "$1"
+  else
+    fail_case "$1 (got: $2, want: $3)"
+  fi
+}
+
+# run_cap <requested 0|1> <reviewed 0|1> <elapsed seconds since first seen> [quota: ok|exhausted|expired] [head check: none|running|errored|ok]
+run_cap() {
+  local -r requested="$1" reviewed="$2" elapsed="$3" quota="${4:-ok}" check="${5:-none}"
+  CHECK="${check}" STATUS="${ready_status}" REQ="${requested}" REV="${reviewed}" ELAPSED="${elapsed}" QUOTA="${quota}" bash -c '
+    set -uo pipefail
+    source "$1"
+    agent_review_max_rounds_effective() { printf "3"; }
+    agent_review_feedback_rounds_from_snapshot() { printf "3"; }
+    agent_review_pr_issue_comments_json_strict() { printf "[]"; }
+    cmd_status() { printf "%s" "$STATUS"; }
+    agent_review_reviewers_is_enabled() { [[ "$1" == copilot ]]; }
+    agent_review_use_agent() { :; }
+    agent_review_agent_signed_off_on_head() { return 1; }
+    agent_review_agent_requested_from_snapshot() { [[ "$REQ" == 1 ]]; }
+    agent_review_fresh_agent_review_on_head() { [[ "$REV" == 1 ]]; }
+    agent_review_fresh_agent_on_head() { return 1; }
+    agent_review_head_check_complete_on_head() { return 1; }
+    cmd_loop_observe_quota_on_pr() { :; }
+    cmd_loop_cap_head_check_state() { printf "%s\n" "$CHECK"; }
+    agent_review_agent_quota_exhausted_for_agent() { [[ "$QUOTA" == exhausted ]]; }
+    agent_review_agent_quota_probe_expired_for_agent() { [[ "$QUOTA" == expired ]]; }
+    cmd_complete_max_rounds() { echo "COMPLETED pending=[$7]"; return 0; }
+    agent_review_loop_cap_pending_head=abc1234567890
+    agent_review_loop_cap_pending_since[copilot]=$(( $(date +%s) - ELAPSED ))
+    rc=0
+    cmd_loop_complete_at_max_rounds o/r 42 abc1234567890 snap || rc=$?
+    printf "rc=%s\n" "${rc}"' _ "${wait_script}" 2>&1
+}
+
+printf '\n=== a requested review of the head holds the cap ===\n'
+out="$(run_cap 1 0 5)"
+assert_contains 'cap returns 5 (poll, do not fall through) while the Copilot review is requested and unanswered' "${out}" 'rc=5'
+assert_not_contains 'cap does not complete under an outstanding requested review' "${out}" 'COMPLETED'
+assert_contains 'the hold names the outstanding reviewer' "${out}" 'copilot requested'
+
+printf '\n=== the cap completes once the review is in or the wait has run out ===\n'
+out="$(run_cap 1 1 5)"
+assert_contains 'cap completes when the requested review has answered the head' "${out}" 'COMPLETED pending=[]'
+assert_not_contains 'no pending note when every reviewer answered' "${out}" 'AGENT_REVIEW_MAX_ROUNDS_PENDING'
+out="$(run_cap 1 0 901)"
+assert_contains 'cap completes once the probe-requested TTL has passed' "${out}" 'COMPLETED'
+assert_contains 'the expired request is named in the pending note' "${out}" \
+  'NOTE: AGENT_REVIEW_MAX_ROUNDS_PENDING reviewer=copilot head=abc1234 state=requested'
+
+printf '\n=== an exhausted or expired reviewer does not hold the cap and is still named ===\n'
+out="$(run_cap 1 0 5 exhausted)"
+assert_contains 'cap completes when the requested reviewer has no quota left' "${out}" 'COMPLETED'
+assert_contains 'the exhausted reviewer is named as unavailable' "${out}" \
+  'NOTE: AGENT_REVIEW_MAX_ROUNDS_PENDING reviewer=copilot head=abc1234 state=unavailable'
+out="$(run_cap 0 0 5 expired)"
+assert_contains 'cap completes when the request expired through the quota state' "${out}" 'COMPLETED'
+assert_contains 'the expired request is named as unavailable' "${out}" 'state=unavailable'
+
+printf '\n=== a reviewer never asked is named but does not hold the cap ===\n'
+out="$(run_cap 0 0 0)"
+assert_contains 'cap completes when no review was ever requested' "${out}" 'COMPLETED'
+assert_contains 'the pending note says never-requested' "${out}" \
+  'NOTE: AGENT_REVIEW_MAX_ROUNDS_PENDING reviewer=copilot head=abc1234 state=never-requested'
+
+printf '\n=== a review the loop already tracks counts as requested (same view as the heartbeat) ===\n'
+out="$(STATUS="${ready_status}" bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_reviewers_is_enabled() { [[ "$1" == copilot ]]; }
+  agent_review_use_agent() { :; }
+  agent_review_agent_requested_from_snapshot() { return 1; }
+  agent_review_fresh_agent_review_on_head() { return 1; }
+  agent_review_fresh_agent_on_head() { return 1; }
+  agent_review_head_check_complete_on_head() { return 1; }
+  cmd_loop_cap_head_check_state() { printf "none\n"; }
+  agent_review_agent_quota_exhausted_for_agent() { return 1; }
+  agent_review_agent_quota_probe_expired_for_agent() { return 1; }
+  agent_review_loop_wait_agents="copilot"
+  cmd_loop_cap_pending_reviewers o/r 42 abc1234567890 snap' _ "${wait_script}" 2>&1)"
+assert_contains 'a tracked outstanding Copilot review is requested, not never-requested' "${out}" 'copilot requested'
+
+printf '\n=== two reviewers: Bugbot requested, Copilot never asked ===\n'
+out="$(bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_reviewers_is_enabled() { [[ "$1" == copilot || "$1" == bugbot ]]; }
+  agent_review_use_agent() { cur="$1"; }
+  agent_review_agent_requested_from_snapshot() { [[ "${cur:-}" == bugbot ]]; }
+  agent_review_fresh_agent_review_on_head() { return 1; }
+  agent_review_fresh_agent_on_head() { return 1; }
+  agent_review_head_check_complete_on_head() { return 1; }
+  cmd_loop_cap_head_check_state() { printf "none\n"; }
+  agent_review_agent_quota_exhausted_for_agent() { return 1; }
+  agent_review_agent_quota_probe_expired_for_agent() { return 1; }
+  cmd_loop_cap_pending_reviewers o/r 42 abc1234567890 snap' _ "${wait_script}" 2>&1)"
+assert_contains 'Copilot is never-requested in the mixed case' "${out}" 'copilot never-requested'
+assert_contains 'Bugbot is requested in the mixed case' "${out}" 'bugbot requested'
+
+printf '\n=== the operator email lists the pending reviewers ===\n'
+out="$(bash -c '
+  set -uo pipefail
+  source "$1"
+  source "$2"
+  agent_review_require_cmd() { :; }
+  agent_review_email_read_pr_meta() { agent_review_email_pr_title=T; agent_review_email_pr_url=U; }
+  agent_review_email_reviewers_list() { printf "none"; }
+  agent_review_email_merge_state_status() { printf "CLEAN"; }
+  agent_review_email_work_complete_checklist() { printf ""; }
+  agent_review_email_send_plain() { agent_review_email_last_transport=terminal; printf "SENT %s\n%s\n" "$1" "$2"; }
+  agent_review_email_max_rounds_complete o/r 42 3 3 0 "copilot requested
+bugbot never-requested"' _ "${wait_script}" "${script_dir}/../scripts/lib/agent-review-email" 2>&1)"
+assert_contains 'the email body lists the pending reviewers joined with semicolons' "${out}" 'copilot requested; bugbot never-requested'
+
+printf '\n=== Copilot counts as done only when its review is complete, not on the first review object ===\n'
+out="$(bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_profile_review_complete_on_head() { return 1; }
+  agent_review_fresh_agent_review_on_head() { return 0; }
+  agent_review_fresh_agent_on_head() { return 1; }
+  agent_review_head_check_complete_on_head() { return 1; }
+  rc=0
+  cmd_loop_cap_reviewer_done_on_head o/r 42 abc copilot snap || rc=$?
+  printf "copilot_rc=%s\n" "${rc}"
+  rc=0
+  cmd_loop_cap_reviewer_done_on_head o/r 42 abc bugbot snap || rc=$?
+  printf "bugbot_rc=%s\n" "${rc}"' _ "${wait_script}" 2>&1)"
+assert_contains 'an unfinished Copilot review is not done even with a review object on the head' "${out}" 'copilot_rc=1'
+assert_contains 'another agent is done once a review object is on the head' "${out}" 'bugbot_rc=0'
+
+printf '\n=== a Bugbot run that finished on its head check is done without a review object ===\n'
+out="$(bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_fresh_agent_on_head() { return 1; }
+  agent_review_fresh_agent_review_on_head() { return 1; }
+  agent_review_head_check_complete_on_head() { return 0; }
+  rc=0
+  cmd_loop_cap_reviewer_done_on_head o/r 42 abc bugbot snap || rc=$?
+  printf "bugbot_rc=%s\n" "${rc}"' _ "${wait_script}" 2>&1)"
+assert_contains 'a finished head check counts as Bugbot being done' "${out}" 'bugbot_rc=0'
+
+printf '\n=== an unreadable reviewer list never completes the cap ===\n'
+out="$(STATUS="${ready_status}" bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_max_rounds_effective() { printf "3"; }
+  agent_review_feedback_rounds_from_snapshot() { printf "3"; }
+  agent_review_pr_issue_comments_json_strict() { printf "[]"; }
+  cmd_status() { printf "%s" "$STATUS"; }
+  agent_review_agent_signed_off_on_head() { return 1; }
+  cmd_loop_cap_pending_reviewers() { return 7; }
+  cmd_complete_max_rounds() { echo "COMPLETED"; return 0; }
+  rc=0
+  cmd_loop_complete_at_max_rounds o/r 42 abc1234567890 snap || rc=$?
+  printf "rc=%s\n" "${rc}"' _ "${wait_script}" 2>&1)"
+assert_contains 'the cap carries on when the reviewers cannot be read' "${out}" 'rc=1'
+assert_not_contains 'the cap does not complete on an unreadable reviewer list' "${out}" 'COMPLETED'
+
+printf '\n=== a running or errored Bugbot head check ===\n'
+out="$(run_cap 0 0 5 ok running)"
+assert_contains 'a running head check holds the cap even with no review request' "${out}" 'rc=5'
+assert_not_contains 'the cap does not complete under a running head check' "${out}" 'COMPLETED'
+out="$(run_cap 0 0 5 ok errored)"
+assert_contains 'cap completes when the head check ended in an error' "${out}" 'COMPLETED'
+assert_contains 'an errored head check is named as unavailable, not skipped' "${out}" \
+  'NOTE: AGENT_REVIEW_MAX_ROUNDS_PENDING reviewer=copilot head=abc1234 state=unavailable'
+
+printf '\n=== cmd_loop_cap_head_check_state reads the head check ===\n'
+state_of() {
+  RUN_JSON="$1" bash -c '
+    set -uo pipefail
+    source "$1"
+    agent_review_profile_uses_head_check=true
+    agent_review_head_check_run_json_for_head_strict() { printf "%s" "$RUN_JSON"; }
+    agent_review_profile_head_check_is_complete() { [[ "$RUN_JSON" == *completed* ]]; }
+    agent_review_profile_head_check_is_error() { [[ "$RUN_JSON" == *error* ]]; }
+    cmd_loop_cap_head_check_state o/r abc' _ "${wait_script}" 2>&1
+}
+assert_same 'an in-progress check is running' "$(state_of '{"status":"in_progress"}')" 'running'
+assert_same 'a completed check with an error text is errored' "$(state_of '{"status":"completed","text":"error"}')" 'errored'
+assert_same 'a completed clean check is ok' "$(state_of '{"status":"completed","text":"fine"}')" 'ok'
+assert_same 'no check on the head is none' "$(state_of 'null')" 'none'
+
+assert_same 'a cancelled completed check is errored even with no error text' \
+  "$(state_of '{"status":"completed","conclusion":"cancelled"}')" 'errored'
+assert_same 'a timed-out completed check is errored even with no error text' \
+  "$(state_of '{"status":"completed","conclusion":"timed_out"}')" 'errored'
+out="$(bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_profile_uses_head_check=true
+  agent_review_head_check_run_json_for_head_strict() { return 1; }
+  rc=0
+  cmd_loop_cap_head_check_state o/r abc || rc=$?
+  printf "rc=%s\n" "${rc}"' _ "${wait_script}" 2>&1)"
+assert_contains 'an unreadable head check read is a failure, not none' "${out}" 'rc=1'
+
+printf '\n=== the collector: unreadable check, delivered review, host-wide probe cache ===\n'
+collect() {
+  local -r state="$1" fresh="$2" requested="$3" probe="$4"
+  STATE="${state}" FRESH="${fresh}" REQ="${requested}" PROBE="${probe}" bash -c '
+    set -uo pipefail
+    source "$1"
+    agent_review_reviewers_is_enabled() { [[ "$1" == copilot ]]; }
+    agent_review_use_agent() { :; }
+    cmd_loop_cap_head_check_state() { [[ "$STATE" != fail ]] || return 1; printf "%s\n" "$STATE"; }
+    agent_review_fresh_agent_review_on_head() { [[ "$FRESH" == 1 ]]; }
+    agent_review_fresh_agent_on_head() { return 1; }
+    agent_review_head_check_complete_on_head() { return 1; }
+    agent_review_agent_quota_exhausted_for_agent() { return 1; }
+    agent_review_agent_quota_probe_expired_for_agent() { [[ "$PROBE" == 1 ]]; }
+    agent_review_agent_requested_from_snapshot() { [[ "$REQ" == 1 ]]; }
+    rc=0
+    cmd_loop_cap_pending_reviewers o/r 42 abc1234567890 snap || rc=$?
+    printf "rc=%s\n" "${rc}"' _ "${wait_script}" 2>&1
+}
+out="$(collect fail 0 0 0)"
+assert_contains 'an unreadable head check makes the collector fail instead of listing nothing' "${out}" 'rc=1'
+out="$(collect errored 1 0 0)"
+assert_not_contains 'an errored rerun does not hide a review already delivered on the head' "${out}" 'copilot'
+out="$(collect errored 0 0 0)"
+assert_contains 'an errored check with no delivered review is unavailable' "${out}" 'copilot unavailable'
+out="$(collect none 0 1 1)"
+assert_contains 'a live request is requested even when the host-wide probe cache says expired' "${out}" 'copilot requested'
+out="$(collect none 0 0 1)"
+assert_contains 'a reviewer nothing was asked of is unavailable when the probe cache says expired' "${out}" 'copilot unavailable'
+
+printf '\n=== the hold: one clock per reviewer, decimal TTL ===\n'
+hold() {
+  local -r pending="$1" setup="$2" ttl="${3:-900}"
+  PENDING="${pending}" SETUP="${setup}" TTL="${ttl}" bash -c '
+    set -uo pipefail
+    source "$1"
+    agent_review_default_probe_requested_ttl_s="$TTL"
+    now="$(date +%s)"
+    agent_review_loop_cap_pending_head=abc1234567890
+    eval "${SETUP}"
+    rc=0
+    cmd_loop_cap_hold_for_requested abc1234567890 "$PENDING" || rc=$?
+    printf "rc=%s\n" "${rc}"' _ "${wait_script}" 2>&1
+}
+out="$(hold $'copilot requested\nbugbot requested' 'agent_review_loop_cap_pending_since[copilot]=$((now-901)); agent_review_loop_cap_pending_since[bugbot]=$((now-60))')"
+assert_contains 'a newer request keeps its own full wait after an older one ran out' "${out}" 'rc=0'
+out="$(hold $'copilot requested\nbugbot requested' 'agent_review_loop_cap_pending_since[copilot]=$((now-901)); agent_review_loop_cap_pending_since[bugbot]=$((now-901))')"
+assert_contains 'the hold ends once every requested reviewer has had its wait' "${out}" 'rc=1'
+out="$(hold 'copilot requested' ':')"
+assert_contains 'a request first seen now starts a fresh clock and holds' "${out}" 'rc=0'
+out="$(hold 'copilot requested' 'agent_review_loop_cap_pending_since[copilot]=$((now-5))' 08)"
+assert_contains 'a TTL written with a leading zero (08) is read as decimal, not octal' "${out}" 'rc=0'
+out="$(hold 'copilot requested' 'agent_review_loop_cap_pending_since[copilot]=$((now-9))' 08)"
+assert_contains 'a TTL of 08 still ends after eight seconds' "${out}" 'rc=1'
+
+printf '\n=== static: a hold polls and continues instead of falling through ===\n'
+hold_block="$(grep -A14 'cap_exit == 5' "${wait_script}")"
+assert_contains 'a held cap reads the PR quota events first' "${hold_block}" 'cmd_loop_observe_quota_on_pr'
+assert_contains 'a held cap sleeps one poll interval' "${hold_block}" 'agent_review_default_poll_interval_s'
+assert_contains 'a held cap goes straight to the next pass' "${hold_block}" 'continue'
+
+printf '\n=== static: the heartbeat counts requests made outside the loop ===\n'
+before_heartbeat="$(grep -B2 'cmd_loop_heartbeat "${pr}" "${head}" "${coderabbit_active}"' "${wait_script}")"
+assert_contains 'outstanding agent reviews are tracked right before the loop heartbeat' \
+  "${before_heartbeat}" 'cmd_loop_refresh_waiting_agents "${repo}" "${pr}" "${head}" "${snapshot}"'
+
+test_summary
