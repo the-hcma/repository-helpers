@@ -53,7 +53,7 @@ agent_review_loop_attempt_max=0
 # Per-head agents we requested and are still waiting on (space-separated).
 agent_review_loop_wait_head=''
 agent_review_loop_cap_pending_head=''
-agent_review_loop_cap_pending_since_epoch=0
+declare -A agent_review_loop_cap_pending_since=()
 agent_review_loop_wait_agents=''
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -3253,18 +3253,33 @@ cmd_loop_cap_reviewer_done_on_head() {
 cmd_loop_cap_head_check_state() {
   local -r repo="$1"
   local -r head="$2"
-  local run_json
+  local run_json conclusion
 
   if [[ "${agent_review_profile_uses_head_check:-false}" != 'true' ]]; then
     printf 'none\n'
     return 0
   fi
-  run_json="$(agent_review_head_check_run_json_for_head "${repo}" "${head}")"
+  # The strict read: the best-effort one turns a failed API read into "no check", which would let the cap complete
+  # while a check is still running. A failure is the caller's to handle.
+  run_json="$(agent_review_head_check_run_json_for_head_strict "${repo}" "${head}")" || return 1
   if [[ -z "${run_json}" || "${run_json}" == 'null' ]]; then
     printf 'none\n'
-  elif ! agent_review_profile_head_check_is_complete "${run_json}"; then
+    return 0
+  fi
+  if ! agent_review_profile_head_check_is_complete "${run_json}"; then
     printf 'running\n'
-  elif declare -F agent_review_profile_head_check_is_error >/dev/null 2>&1 \
+    return 0
+  fi
+  # A terminal conclusion that is no review (cancelled, timed out, never started) is an error whatever its text says.
+  conclusion="$(ar_runner_jq_file "cap head check conclusion" "${run_json}" -r '.conclusion // ""')" || return 1
+  case "${conclusion,,}" in
+    cancelled | timed_out | startup_failure | stale)
+      printf 'errored\n'
+      return 0
+      ;;
+    *) ;;
+  esac
+  if declare -F agent_review_profile_head_check_is_error >/dev/null 2>&1 \
     && agent_review_profile_head_check_is_error "${run_json}"; then
     printf 'errored\n'
   else
@@ -3279,7 +3294,7 @@ cmd_loop_cap_pending_reviewers() {
   local -r pr="$2"
   local -r head="$3"
   local -r snapshot="$4"
-  local agent saved_agent state check_state
+  local agent saved_agent state check_state requested
 
   saved_agent="${AGENT_REVIEW_AGENT:-copilot}"
   for agent in copilot bugbot; do
@@ -3289,12 +3304,19 @@ cmd_loop_cap_pending_reviewers() {
     agent_review_use_agent "${agent}"
     # A head check that is still running is a review on its way (a manual `bugbot run` posts a comment, not a
     # review request); one that ended in an error or quota limit delivered no review.
-    check_state="$(cmd_loop_cap_head_check_state "${repo}" "${head}")" || check_state='none'
+    if ! check_state="$(cmd_loop_cap_head_check_state "${repo}" "${head}")"; then
+      agent_review_use_agent "${saved_agent}"
+      return 1
+    fi
     if [[ "${check_state}" == 'running' ]]; then
       printf '%s requested\n' "${agent}"
       continue
     fi
+    # An errored rerun does not take back a review already delivered on the head.
     if [[ "${check_state}" == 'errored' ]]; then
+      if agent_review_fresh_agent_review_on_head "${snapshot}" "${head}"; then
+        continue
+      fi
       printf '%s unavailable\n' "${agent}"
       continue
     fi
@@ -3303,16 +3325,23 @@ cmd_loop_cap_pending_reviewers() {
     if cmd_loop_cap_reviewer_done_on_head "${repo}" "${pr}" "${head}" "${agent}" "${snapshot}"; then
       continue
     fi
-    if agent_review_agent_quota_exhausted_for_agent "${agent}" \
-      || agent_review_agent_quota_probe_expired_for_agent "${agent}"; then
+    # Confirmed quota exhaustion ends the wait. The probe-expired flag is a per-day, host-wide cache, so it must not
+    # turn a live request on this PR into "unavailable"; it only classifies a reviewer nothing was asked of.
+    if agent_review_agent_quota_exhausted_for_agent "${agent}"; then
+      printf '%s unavailable\n' "${agent}"
+      continue
+    fi
+    requested=0
+    if agent_review_agent_requested_from_snapshot "${snapshot}" \
+      || [[ " ${agent_review_loop_wait_agents} " == *" ${agent} "* ]]; then
+      requested=1
+    fi
+    if (( requested == 0 )) && agent_review_agent_quota_probe_expired_for_agent "${agent}"; then
       printf '%s unavailable\n' "${agent}"
       continue
     fi
     state='never-requested'
-    # The same notion of "requested" as the heartbeat: an open review request on the PR, or a review the loop
-    # already tracks as outstanding (a probe comment for the head included).
-    if agent_review_agent_requested_from_snapshot "${snapshot}" \
-      || [[ " ${agent_review_loop_wait_agents} " == *" ${agent} "* ]]; then
+    if (( requested == 1 )); then
       state='requested'
     fi
     printf '%s %s\n' "${agent}" "${state}"
@@ -3326,20 +3355,36 @@ cmd_loop_cap_pending_reviewers() {
 cmd_loop_cap_hold_for_requested() {
   local -r head="$1"
   local -r pending="$2"
-  local now ttl
+  local now ttl line agent holding=0
+  local -A still_requested=()
 
-  if [[ "${pending}" != *' requested'* ]]; then
-    agent_review_loop_cap_pending_head=''
-    return 1
-  fi
   now="$(date +%s)"
   # shellcheck disable=SC2154  # set by the sourced scripts/lib/agent-review (env-parsed default)
-  ttl="${agent_review_default_probe_requested_ttl_s}"
+  ttl=$((10#${agent_review_default_probe_requested_ttl_s}))
   if [[ "${agent_review_loop_cap_pending_head}" != "${head}" ]]; then
     agent_review_loop_cap_pending_head="${head}"
-    agent_review_loop_cap_pending_since_epoch="${now}"
+    agent_review_loop_cap_pending_since=()
   fi
-  if (( now - agent_review_loop_cap_pending_since_epoch >= ttl )); then
+  # One clock per requested reviewer: a request that shows up later gets its own full wait.
+  while read -r line; do
+    if [[ "${line}" != *' requested' ]]; then
+      continue
+    fi
+    agent="${line%% *}"
+    still_requested["${agent}"]=1
+    if [[ -z "${agent_review_loop_cap_pending_since[${agent}]:-}" ]]; then
+      agent_review_loop_cap_pending_since["${agent}"]="${now}"
+    fi
+    if (( now - agent_review_loop_cap_pending_since[${agent}] < ttl )); then
+      holding=1
+    fi
+  done <<<"${pending}"
+  for agent in "${!agent_review_loop_cap_pending_since[@]}"; do
+    if [[ -z "${still_requested[${agent}]:-}" ]]; then
+      unset "agent_review_loop_cap_pending_since[${agent}]"
+    fi
+  done
+  if (( holding == 0 )); then
     return 1
   fi
   printf 'wait-for-agent-review: round cap reached but a requested review of %s is still outstanding (%s); waiting up to %ss\n' \
