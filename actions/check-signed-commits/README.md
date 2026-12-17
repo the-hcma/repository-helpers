@@ -14,13 +14,13 @@ Pin a full 40-character commit SHA that is on `main` (a merge commit), like [`se
     permissions:
       contents: read
       pull-requests: read
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: the-hcma/repository-helpers/actions/check-signed-commits@<sha on main>
 ```
 
-Keep the job ungated and required: do not depend on a `guard` skip, do not add an `if:` condition (other than `always()`), do not set `continue-on-error`, and do not place it inside an excluded job such as `guard` or `secret-scan`. A skipped required check counts as passing on GitHub and can override a failed check on the same head.
+Keep the job ungated and required: do not depend on a `guard` skip, do not add an `if:` condition (other than `always()`), do not set `continue-on-error`, and do not place it inside an excluded job such as `guard` or `secret-scan`. A skipped required check counts as passing on GitHub and can override a failed check on the same head. Non-PR workflow triggers (`push`, `workflow_dispatch`, and `schedule`) exit 0 with `NOTE: SIGNED_COMMITS_NOT_CHECKED` so workflows that still carry those triggers stay green without needing a job-level `if:`; any other event (such as `pull_request_target`) fails closed with `ERROR: SIGNED_COMMITS_UNSUPPORTED_EVENT`.
 
 ## Threat model
 
