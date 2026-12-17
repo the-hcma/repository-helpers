@@ -618,6 +618,81 @@ unit_timer_filename() {
     printf '%s\n' "${unit_basename}.timer"
 }
 
+# unit_path_is_masked <path>
+# True when <path> is a symlink that resolves to /dev/null: how `systemctl mask` marks a unit. A deliberate
+# mask is the operator's decision (a service moved to another host, a retired unit), so every path below leaves
+# such a unit exactly as it is (repository-helpers#1004). `-ef` compares device and inode, so a chain of links
+# ending at /dev/null counts and a dangling link or a link to any other file does not; it needs no external
+# command (the runner-adoption ratchet forbids a bare readlink).
+unit_path_is_masked() {
+    local -r unit_path="$1"
+
+    [[ -L "$unit_path" && "$unit_path" -ef /dev/null ]]
+}
+
+# unit_masked_filename <unit_basename>
+# Prints the file name of the masked service, or of the masked timer when the repo ships a timer for the unit,
+# and succeeds; fails with no output when neither applies. A masked timer retires a unit that is meant to run
+# on it (a timer that fires a masked service only fails, and a masked timer for a live service is as
+# deliberate), but a masked timer the repo no longer ships is a leftover and must not hold back the service.
+unit_masked_filename() {
+    local -r unit_basename="$1"
+
+    if unit_path_is_masked "$(unit_target_service_path "$unit_basename")"; then
+        unit_service_filename "$unit_basename"
+        return 0
+    fi
+    if unit_source_timer_path "$unit_basename" >/dev/null \
+        && unit_path_is_masked "$(unit_target_timer_path "$unit_basename")"; then
+        unit_timer_filename "$unit_basename"
+        return 0
+    fi
+    return 1
+}
+
+# unit_pair_masked_filename <unit_basename>
+# Like unit_masked_filename for the stale-unit cleanup: the repo no longer ships the unit, so either file of
+# the pair that is masked counts, and the companion of a masked unit is kept too.
+unit_pair_masked_filename() {
+    local -r unit_basename="$1"
+
+    if unit_path_is_masked "$(unit_target_service_path "$unit_basename")"; then
+        unit_service_filename "$unit_basename"
+        return 0
+    fi
+    if unit_path_is_masked "$(unit_target_timer_path "$unit_basename")"; then
+        unit_timer_filename "$unit_basename"
+        return 0
+    fi
+    return 1
+}
+
+# timer_activation_service_masked <timer_path>
+# Prints the file name of the masked service a timer activates through an explicit Unit= whose basename differs
+# from the timer's own, and succeeds; fails with no output otherwise. A stale timer is kept while the service it
+# fires is masked, wherever the two names differ (repository-helpers#1004).
+timer_activation_service_masked() {
+    local -r timer_path="$1"
+    local activation_base
+
+    [[ -f "$timer_path" ]] || return 1
+    activation_base="$(unit_timer_activation_service_basename "$timer_path")"
+    [[ -n "$activation_base" ]] || return 1
+    if unit_path_is_masked "$(unit_target_service_path "$activation_base")"; then
+        unit_service_filename "$activation_base"
+        return 0
+    fi
+    return 1
+}
+
+# report_masked_unit <masked_filename>
+# The one line every path prints for a masked unit.
+report_masked_unit() {
+    local -r masked_filename="$1"
+
+    echo "🔒 ${masked_filename}: unit is masked; skipping (left exactly as it is). Run: systemctl --user unmask ${masked_filename} to re-adopt it."
+}
+
 # generate_service_unit
 # generate_service_unit <source_service_path>
 # Substitute @@REPO_DIR@@ and inject DEPLOYED_COMMIT into the [Service] section.
@@ -735,8 +810,11 @@ unit_timer_activation_service_basename() {
     local -r timer_path="$1"
     local unit_line
 
-    unit_line="$(grep -m1 '^Unit=' "$timer_path" 2>/dev/null || true)"
-    unit_line="${unit_line#Unit=}"
+    # systemd ignores white space around the `=`, so `Unit= old.service` names the same service.
+    unit_line="$(grep -m1 -E '^Unit[[:space:]]*=' "$timer_path" 2>/dev/null || true)"
+    unit_line="${unit_line#*=}"
+    unit_line="${unit_line#"${unit_line%%[![:space:]]*}"}"
+    unit_line="${unit_line%"${unit_line##*[![:space:]]}"}"
     unit_line="${unit_line%.service}"
     printf '%s\n' "$unit_line"
 }
@@ -748,7 +826,16 @@ unit_timer_activation_service_basename() {
 # too when off the service host so the shared user unit dir is not mutated there.
 remove_stale_unit_file() {
     local -r unit="$1"
+    local masked_filename
 
+    if masked_filename="$(unit_pair_masked_filename "${unit%.*}")"; then
+        report_masked_unit "$masked_filename"
+        return 0
+    fi
+    if [[ "$unit" == *.timer ]] && masked_filename="$(timer_activation_service_masked "${target_dir}/${unit}")"; then
+        report_masked_unit "$masked_filename"
+        return 0
+    fi
     if ! host_runs_units; then
         if [[ "$unit" == *.timer ]]; then
             echo "⏭️  ${unit}: skip stale timer remove on $(current_hostname_short) (shared NFS wants — run setup-service on ${condition_host_value})."
@@ -824,6 +911,9 @@ remove_stale_managed_units() {
         fi
         unit="$(basename "$unit_path")"
         base="${unit%.*}"
+        if unit_pair_masked_filename "$base" >/dev/null; then
+            continue
+        fi
         if [[ "$desired_csv" == *",${base},"* ]]; then
             continue
         fi
@@ -839,6 +929,10 @@ remove_stale_managed_units() {
         fi
         unit="$(basename "$unit_path")"
         base="${unit%.*}"
+        if unit_pair_masked_filename "$base" >/dev/null \
+            || timer_activation_service_masked "$unit_path" >/dev/null; then
+            continue
+        fi
         if [[ "$desired_csv" == *",${base},"* ]]; then
             continue
         fi
@@ -1173,10 +1267,19 @@ check_status() {
     local any_running_pid=""
     local all_good is_oneshot has_timer running_pid display_name
     local unit_text exec_start exec_post args port user_config_file log_file
-    local current_user timer_line status_can_diff_units
+    local current_user timer_line status_can_diff_units masked_filename all_masked=true
 
     desired_units="$(discover_unit_basenames)"
+    # A repo whose units are all masked runs nothing here, so host, linger and unit health are not a failure
+    # (repository-helpers#1004); a repo with any unmasked unit keeps every check.
+    while IFS= read -r unit_basename; do
+        [[ -n "$unit_basename" ]] || continue
+        if ! unit_masked_filename "$unit_basename" >/dev/null; then
+            all_masked=false
+        fi
+    done <<<"$desired_units"
     if [[ -z "$desired_units" ]]; then
+        all_masked=false
         if repo_manages_own_setup_service; then
             echo "ℹ️  ${service_name} manages its own systemd deployment (scripts/setup-service) — skipping generic adoption."
         else
@@ -1197,6 +1300,23 @@ check_status() {
         fi
         echo "----------------------------------------"
         echo "✨ ${service_name}: no systemd setup on macOS (use Linux or run the app manually)."
+        return 0
+    fi
+
+    if $all_masked; then
+        # Nothing runs for this repo, so no host, linger or unit health applies and no host prerequisite is
+        # resolved (repository-helpers#1004).
+        echo "🔍 Verifying ${service_name} service configuration..."
+        echo "----------------------------------------"
+        while IFS= read -r unit_basename; do
+            masked_filename="$(unit_masked_filename "$unit_basename")"
+            echo ""
+            echo "🧩 Unit: $(unit_service_filename "$unit_basename")"
+            echo "🔒 Masked:   ${masked_filename} (symlink to /dev/null); not installed, enabled or started by setup-service. Run: systemctl --user unmask ${masked_filename} to re-adopt it."
+        done <<<"$desired_units"
+        echo ""
+        echo "----------------------------------------"
+        echo "✨ ${service_name}: every unit is masked; nothing to check."
         return 0
     fi
 
@@ -1299,6 +1419,12 @@ check_status() {
         display_name="$(service_display_label "$source_service")"
         echo ""
         echo "🧩 Unit: ${service_filename}  (${display_name})"
+
+        # A deliberately masked unit is neither broken nor missing, and not a problem to fix.
+        if masked_filename="$(unit_masked_filename "$unit_basename")"; then
+            echo "🔒 Masked:   ${masked_filename} (symlink to /dev/null); not installed, enabled or started by setup-service. Run: systemctl --user unmask ${masked_filename} to re-adopt it."
+            continue
+        fi
 
         if [[ -f "$source_timer" ]]; then
             has_timer=true
@@ -1551,6 +1677,25 @@ fi
 # 2. Ensure target directory exists
 mkdir -p "$target_dir"
 
+# A repo whose units are all masked has nothing to install, enable, start or deploy, so it is settled before
+# any deployment-host prerequisite is resolved: a host that was never configured must not fail the refresh over
+# a service it has retired (repository-helpers#1004). A repo with any unmasked unit takes the normal path.
+any_unit_unmasked=false
+while IFS= read -r unit_basename; do
+    if ! unit_masked_filename "$unit_basename" >/dev/null; then
+        any_unit_unmasked=true
+    fi
+done <<<"$unit_basenames"
+if [[ "$any_unit_unmasked" == "false" ]]; then
+    while IFS= read -r unit_basename; do
+        masked_filename="$(unit_masked_filename "$unit_basename")"
+        report_masked_unit "$masked_filename"
+    done <<<"$unit_basenames"
+    echo ""
+    echo "🔒 ${service_name}: every unit is masked; nothing to install, enable, start or deploy (on-deploy is not run, and stale units and lockfile drift are not handled until a unit is unmasked)."
+    exit 0
+fi
+
 resolve_condition_host
 resolve_condition_host_fqdn
 resolve_service_host_machine_id
@@ -1605,6 +1750,10 @@ while IFS= read -r unit_basename; do
 
     echo ""
     echo "🧩 Unit: ${service_filename}"
+    if masked_filename="$(unit_masked_filename "$unit_basename")"; then
+        report_masked_unit "$masked_filename"
+        continue
+    fi
     print_running_commit "$service_filename"
 
     main_pid=""
@@ -1735,6 +1884,11 @@ while IFS= read -r unit_basename; do
     local_source_timer="$(unit_source_timer_path "$unit_basename" || true)"
     local_target_timer="$(unit_target_timer_path "$unit_basename")"
     timer_filename="$(unit_timer_filename "$unit_basename")"
+
+    # A masked unit is never enabled, started or restarted (repository-helpers#1004).
+    if unit_masked_filename "$unit_basename" >/dev/null; then
+        continue
+    fi
 
     if [[ -f "$local_target_service" ]] && service_unit_is_oneshot "$local_target_service"; then
         is_oneshot=true

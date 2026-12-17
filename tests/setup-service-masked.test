@@ -1,0 +1,325 @@
+#!/usr/bin/env bash
+# Tests that setup-service leaves a deliberately masked unit alone (repository-helpers#1004).
+#
+# A masked user unit is a symlink to /dev/null. setup-service used to treat any symlink at the unit path as a
+# stale install link: it removed it, generated the unit, enabled it and started it, so a routine
+# `start-development --refresh` could bring a retired service back to life. These cases run the real script
+# against a fake HOME with stubbed systemctl / loginctl / uname, so they need no systemd and run on macOS too.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+script="${script_dir}/../scripts/setup-service"
+readonly script
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+assert_eq() {
+  if [[ "$2" == "$3" ]]; then pass_case "$1"; else fail_case "$1"; printf '    expected: %s\n    actual:   %s\n' "$3" "$2"; fi
+}
+
+host_short="$(hostname -s 2>/dev/null || hostname)"
+readonly host_short
+
+# setup-service reads the machine id from /etc/machine-id only. Where that file is readable (Linux) the fixture
+# uses it, so the script sees this host as the service host and the enable / exit-status cases are real; where
+# it is not (macOS) those cases are skipped with a notice, and the masked-unit cases do not depend on it.
+machine_id="0123456789abcdef0123456789abcdef"
+host_is_service_host=0
+if [[ -r /etc/machine-id ]]; then
+  machine_id="$(tr -d '[:space:]' </etc/machine-id | tr '[:upper:]' '[:lower:]')"
+  host_is_service_host=1
+fi
+readonly machine_id host_is_service_host
+
+# skip_unless_service_host <name> <command…>: runs the assertion only when the host can be the service host.
+skip_unless_service_host() {
+  local -r name="$1"
+  shift
+  if [[ "$host_is_service_host" == 1 ]]; then
+    "$@"
+  else
+    printf '[SKIP] %s (no readable /etc/machine-id on this host)\n' "$name"
+  fi
+}
+
+# make_fixture <name> [timer]: a repo with one service template (and a timer template when asked), a fake HOME
+# with the service-host config already captured, and stubs that log every systemctl call.
+make_fixture() {
+  local -r name="$1"
+  local -r with_timer="${2:-}"
+  local -r root="${work}/${name}"
+
+  mkdir -p "${root}/bin" "${root}/home/.config/systemd/user" "${root}/repo/etc/systemd" "${root}/repo/scripts"
+  cat >"${root}/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_LOG"
+case "$*" in
+  *--version*) echo 'systemd 255' ;;
+  *is-active*|*is-enabled*) exit 0 ;;
+  *'show '*) exit 0 ;;
+esac
+exit 0
+STUB
+  cat >"${root}/bin/loginctl" <<'STUB'
+#!/usr/bin/env bash
+echo 'Linger=yes'
+STUB
+  cat >"${root}/bin/uname" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == '-s' ]]; then echo Linux; else /usr/bin/uname "$@"; fi
+STUB
+  chmod +x "${root}/bin/"*
+  printf '%s\n' "$host_short" >"${root}/home/.config/user-services-host"
+  printf '%s.example\n' "$host_short" >"${root}/home/.config/user-services-host-fqdn"
+  printf '%s\n' "$machine_id" >"${root}/home/.config/user-services-machine-id"
+  printf '[Unit]\nDescription=svc\n[Service]\nExecStart=@@REPO_DIR@@/run\n[Install]\nWantedBy=default.target\n' \
+    >"${root}/repo/etc/systemd/svc.service"
+  if [[ -n "$with_timer" ]]; then
+    printf '[Timer]\nOnCalendar=daily\n[Install]\nWantedBy=timers.target\n' >"${root}/repo/etc/systemd/svc.timer"
+  fi
+  git -C "${root}/repo" init -q
+  git -C "${root}/repo" remote add origin https://github.com/example/svc.git
+  git -C "${root}/repo" add -A
+  git -C "${root}/repo" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -qm init
+  : >"${root}/log"
+  printf '%s\n' "$root"
+}
+
+# run_setup <root> [args…]: runs the script in the fixture repo; sets run_out, run_rc.
+run_setup() {
+  local -r root="$1"
+  shift
+  run_rc=0
+  run_out="$(cd "${root}/repo" && FAKE_LOG="${root}/log" HOME="${root}/home" XDG_CONFIG_HOME="${root}/home/.config" PATH="${root}/bin:${PATH}" \
+    bash "$script" "$@" 2>&1)" || run_rc=$?
+}
+
+unit_dir() { printf '%s/home/.config/systemd/user\n' "$1"; }
+
+# ---------------------------------------------------------------------------
+printf '\n=== the run never writes into the caller XDG_CONFIG_HOME ===\n'
+xdg_probe="${work}/caller-xdg"
+mkdir -p "$xdg_probe"
+root="$(make_fixture xdg-isolation)"
+XDG_CONFIG_HOME="$xdg_probe" run_setup "$root"
+assert_eq 'an XDG_CONFIG_HOME exported by the caller stays empty' "$(find "$xdg_probe" -mindepth 1 | wc -l | tr -d ' ')" '0'
+assert_eq 'the unit mirror lands in the fixture HOME instead' "$(test -f "${root}/home/.config/share/systemd-units/svc.service" && echo yes || echo no)" 'yes'
+
+printf '\n=== a masked service is left exactly as it is ===\n'
+root="$(make_fixture masked-service)"
+ln -s /dev/null "$(unit_dir "$root")/svc.service"
+run_setup "$root"
+skip_unless_service_host 'the run exits 0' assert_eq 'the run exits 0' "$run_rc" '0'
+assert_eq 'the unit is still a symlink to /dev/null' "$(readlink "$(unit_dir "$root")/svc.service")" '/dev/null'
+assert_contains 'the run says the unit is masked' "$run_out" 'unit is masked; skipping'
+assert_contains 'the run names the unmask command' "$run_out" 'systemctl --user unmask svc.service'
+assert_not_contains 'nothing is enabled' "$(<"${root}/log")" 'enable'
+assert_not_contains 'nothing is started' "$(<"${root}/log")" 'start'
+assert_not_contains 'nothing is restarted' "$(<"${root}/log")" 'restart'
+assert_not_contains 'no unit file is generated' "$run_out" 'Service file generated'
+
+printf '\n=== a symlink chain ending at /dev/null is masked too ===\n'
+root="$(make_fixture masked-chain)"
+ln -s /dev/null "${root}/hop"
+ln -s "${root}/hop" "$(unit_dir "$root")/svc.service"
+run_setup "$root"
+assert_contains 'a two-link chain to /dev/null is left alone' "$run_out" 'unit is masked'
+assert_eq 'the chain is untouched' "$(readlink "$(unit_dir "$root")/svc.service")" "${root}/hop"
+
+printf '\n=== a masked timer is left exactly as it is ===\n'
+root="$(make_fixture masked-timer timer)"
+ln -s /dev/null "$(unit_dir "$root")/svc.timer"
+run_setup "$root"
+skip_unless_service_host 'the run exits 0 with a masked timer' assert_eq 'the run exits 0 with a masked timer' "$run_rc" '0'
+assert_eq 'the timer is still a symlink to /dev/null' "$(readlink "$(unit_dir "$root")/svc.timer")" '/dev/null'
+assert_contains 'the run says the timer is masked' "$run_out" 'svc.timer: unit is masked'
+assert_not_contains 'the timer is not enabled' "$(<"${root}/log")" 'enable'
+assert_not_contains 'the service is not started' "$(<"${root}/log")" 'start'
+assert_eq 'no service file is generated beside a masked timer' "$(test -e "$(unit_dir "$root")/svc.service" && echo yes || echo no)" 'no'
+
+printf '\n=== a masked timer the repo no longer ships does not hold back the service ===\n'
+root="$(make_fixture masked-orphan-timer)"
+ln -s /dev/null "$(unit_dir "$root")/svc.timer"
+run_setup "$root"
+assert_eq 'the masked timer survives although the repo ships no timer' "$(readlink "$(unit_dir "$root")/svc.timer")" '/dev/null'
+assert_eq 'the shipped service is installed as a regular file' "$(test -f "$(unit_dir "$root")/svc.service" && test ! -L "$(unit_dir "$root")/svc.service" && echo yes || echo no)" 'yes'
+assert_not_contains 'the leftover timer is not reported as a masked unit' "$run_out" 'svc.timer: unit is masked'
+skip_unless_service_host 'the shipped service is enabled' assert_contains 'the shipped service is enabled' "$(<"${root}/log")" 'enable svc.service'
+
+printf '\n=== other units of the repo are still handled ===\n'
+root="$(make_fixture two-units)"
+printf '[Unit]\nDescription=other\n[Service]\nExecStart=@@REPO_DIR@@/other\n[Install]\nWantedBy=default.target\n' \
+  >"${root}/repo/etc/systemd/other.service"
+git -C "${root}/repo" add -A
+git -C "${root}/repo" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -qm other
+ln -s /dev/null "$(unit_dir "$root")/svc.service"
+run_setup "$root"
+skip_unless_service_host 'the run exits 0 with one unit masked' assert_eq 'the run exits 0 with one unit masked' "$run_rc" '0'
+assert_eq 'the masked unit stays masked' "$(readlink "$(unit_dir "$root")/svc.service")" '/dev/null'
+assert_eq 'the other unit is installed' "$(test -f "$(unit_dir "$root")/other.service" && echo yes || echo no)" 'yes'
+skip_unless_service_host 'the other unit is enabled' assert_contains 'the other unit is enabled' "$(<"${root}/log")" 'enable other.service'
+assert_not_contains 'the masked unit is not enabled' "$(<"${root}/log")" 'enable svc.service'
+
+printf '\n=== a symlink that is not /dev/null keeps the old behaviour ===\n'
+root="$(make_fixture plain-link)"
+printf 'old\n' >"${root}/elsewhere"
+ln -s "${root}/elsewhere" "$(unit_dir "$root")/svc.service"
+run_setup "$root"
+assert_contains 'the old link is removed' "$run_out" 'Removing old symlink'
+assert_eq 'a regular unit file is generated in its place' "$(test -f "$(unit_dir "$root")/svc.service" && test ! -L "$(unit_dir "$root")/svc.service" && echo yes || echo no)" 'yes'
+assert_not_contains 'it is not reported as masked' "$run_out" 'unit is masked'
+
+root="$(make_fixture dangling-link)"
+ln -s "${root}/does-not-exist" "$(unit_dir "$root")/svc.service"
+run_setup "$root"
+assert_not_contains 'a dangling link is not reported as masked' "$run_out" 'unit is masked'
+
+printf '\n=== the stale-unit removal still removes a plain stale unit ===\n'
+root="$(make_fixture stale-plain)"
+printf '[Service]\nExecStart=%s/run\n' "$(cd "${root}/repo" && pwd -P)" >"$(unit_dir "$root")/gone.service"
+run_setup "$root"
+skip_unless_service_host 'a regular stale unit of the repo is still removed' assert_eq 'a regular stale unit of the repo is still removed' "$(test -e "$(unit_dir "$root")/gone.service" && echo yes || echo no)" 'no'
+
+printf '\n=== a fully masked repo does not fail on a standby host ===\n'
+root="$(make_fixture masked-standby)"
+printf 'some-other-host\n' >"${root}/home/.config/user-services-host"
+printf 'some-other-host.example\n' >"${root}/home/.config/user-services-host-fqdn"
+printf 'ffffffffffffffffffffffffffffffff\n' >"${root}/home/.config/user-services-machine-id"
+ln -s /dev/null "$(unit_dir "$root")/svc.service"
+run_setup "$root"
+assert_eq 'the run exits 0 although the service host is another machine' "$run_rc" '0'
+run_setup "$root" --status
+assert_eq '--status exits 0 for a fully masked repo on a standby host' "$run_rc" '0'
+root="$(make_fixture unmasked-standby)"
+printf 'some-other-host\n' >"${root}/home/.config/user-services-host"
+printf 'some-other-host.example\n' >"${root}/home/.config/user-services-host-fqdn"
+printf 'ffffffffffffffffffffffffffffffff\n' >"${root}/home/.config/user-services-machine-id"
+run_setup "$root"
+assert_eq 'an unmasked repo on a standby host keeps failing the status check' "$run_rc" '1'
+
+printf '\n=== a fully masked repo needs no host configuration ===\n'
+root="$(make_fixture masked-unconfigured)"
+rm -f "${root}/home/.config/user-services-host" "${root}/home/.config/user-services-host-fqdn" "${root}/home/.config/user-services-machine-id"
+ln -s /dev/null "$(unit_dir "$root")/svc.service"
+run_setup "$root"
+assert_eq 'the run exits 0 with no service host configured' "$run_rc" '0'
+assert_contains 'the unit is reported as masked' "$run_out" 'unit is masked'
+assert_not_contains 'no service host is demanded' "$run_out" 'Service host required'
+run_setup "$root" --status
+assert_eq '--status exits 0 for a fully masked repo with no host configuration' "$run_rc" '0'
+assert_not_contains '--status demands no service host either' "$run_out" 'Service host required'
+root="$(make_fixture unmasked-unconfigured)"
+rm -f "${root}/home/.config/user-services-host" "${root}/home/.config/user-services-host-fqdn" "${root}/home/.config/user-services-machine-id"
+run_setup "$root"
+assert_contains 'an unmasked repo with no host configuration still demands one' "$run_out" 'Service host required'
+
+printf '\n=== a fully masked repo reports each masked unit once and skips the stale cleanup ===\n'
+root="$(make_fixture masked-once)"
+printf '[Unit]\nDescription=other\n[Service]\nExecStart=@@REPO_DIR@@/other\n' >"${root}/repo/etc/systemd/other.service"
+git -C "${root}/repo" add -A
+git -C "${root}/repo" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -qm other
+ln -s /dev/null "$(unit_dir "$root")/svc.service"
+ln -s /dev/null "$(unit_dir "$root")/other.service"
+printf '[Service]\nExecStart=%s/run\n' "$(cd "${root}/repo" && pwd -P)" >"$(unit_dir "$root")/gone.service"
+run_setup "$root"
+assert_eq 'each masked unit is reported once' "$(printf '%s\n' "$run_out" | grep -c 'unit is masked; skipping')" '2'
+assert_eq 'a stale managed unit is kept while every unit is masked' "$(test -f "$(unit_dir "$root")/gone.service" && echo yes || echo no)" 'yes'
+root="$(make_fixture mixed-once)"
+printf '[Unit]\nDescription=other\n[Service]\nExecStart=@@REPO_DIR@@/other\n' >"${root}/repo/etc/systemd/other.service"
+git -C "${root}/repo" add -A
+git -C "${root}/repo" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -qm other
+ln -s /dev/null "$(unit_dir "$root")/svc.service"
+run_setup "$root"
+assert_eq 'in a mixed repo the masked unit is reported once' "$(printf '%s\n' "$run_out" | grep -c 'svc.service: unit is masked; skipping')" '1'
+
+printf '\n=== a stale timer is kept while the service its Unit= names is masked ===\n'
+root="$(make_fixture stale-timer-unit-target)"
+real_repo="$(cd "${root}/repo" && pwd -P)"
+ln -s /dev/null "$(unit_dir "$root")/old-worker.service"
+printf '[Unit]\nConditionPathExists=%s\n[Timer]\nOnCalendar=daily\nUnit=old-worker.service\n' "$real_repo" \
+  >"$(unit_dir "$root")/old-schedule.timer"
+run_setup "$root"
+skip_unless_service_host 'the stale timer stays while its Unit= service is masked' assert_eq 'the stale timer stays while its Unit= service is masked' "$(test -f "$(unit_dir "$root")/old-schedule.timer" && echo yes || echo no)" 'yes'
+assert_eq 'the masked service stays' "$(readlink "$(unit_dir "$root")/old-worker.service")" '/dev/null'
+root="$(make_fixture stale-timer-unmasked-target)"
+real_repo="$(cd "${root}/repo" && pwd -P)"
+printf '[Service]\nExecStart=%s/run\n' "$real_repo" >"$(unit_dir "$root")/old-worker.service"
+printf '[Unit]\nConditionPathExists=%s\n[Timer]\nOnCalendar=daily\nUnit=old-worker.service\n' "$real_repo" \
+  >"$(unit_dir "$root")/old-schedule.timer"
+run_setup "$root"
+skip_unless_service_host 'a stale timer whose Unit= service is not masked is still removed' assert_eq 'a stale timer whose Unit= service is not masked is still removed' "$(test -f "$(unit_dir "$root")/old-schedule.timer" && echo yes || echo no)" 'no'
+
+printf '\n=== white space around the = of Unit= is ignored ===\n'
+root="$(make_fixture stale-timer-spaced-unit)"
+real_repo="$(cd "${root}/repo" && pwd -P)"
+ln -s /dev/null "$(unit_dir "$root")/old-worker.service"
+printf '[Unit]\nConditionPathExists=%s\n[Timer]\nOnCalendar=daily\nUnit = old-worker.service \n' "$real_repo" \
+  >"$(unit_dir "$root")/old-schedule.timer"
+run_setup "$root"
+skip_unless_service_host 'a stale timer with "Unit = name" stays while that service is masked' assert_eq 'a stale timer with "Unit = name" stays while that service is masked' "$(test -f "$(unit_dir "$root")/old-schedule.timer" && echo yes || echo no)" 'yes'
+
+printf '\n=== --status of a fully masked repo resolves no host prerequisite ===\n'
+root="$(make_fixture masked-status-no-machine-id)"
+rm -f "${root}/home/.config/user-services-machine-id"
+printf '%s\n' "$host_short" >"${root}/home/.config/user-services-host"
+ln -s /dev/null "$(unit_dir "$root")/svc.service"
+run_setup "$root" --status
+if [[ "$host_is_service_host" == 1 ]]; then
+  # A readable /etc/machine-id would let the resolver succeed, so the case only proves something where it cannot.
+  printf '[SKIP] --status needs no machine-id for a fully masked repo (readable /etc/machine-id on this host)\n'
+else
+  assert_eq '--status exits 0 although no machine-id can be resolved' "$run_rc" '0'
+  assert_contains '--status reports the masked unit' "$run_out" 'Masked:'
+fi
+
+printf '\n=== the companion of a masked stale unit is kept ===\n'
+root="$(make_fixture stale-masked-timer)"
+real_repo="$(cd "${root}/repo" && pwd -P)"
+ln -s /dev/null "$(unit_dir "$root")/gone.timer"
+printf '[Service]\nExecStart=%s/run\n' "$real_repo" >"$(unit_dir "$root")/gone.service"
+run_setup "$root"
+skip_unless_service_host 'a managed stale service stays while its timer is masked' assert_eq 'a managed stale service stays while its timer is masked' "$(test -f "$(unit_dir "$root")/gone.service" && echo yes || echo no)" 'yes'
+assert_eq 'the masked stale timer stays' "$(readlink "$(unit_dir "$root")/gone.timer")" '/dev/null'
+root="$(make_fixture stale-masked-service)"
+real_repo="$(cd "${root}/repo" && pwd -P)"
+ln -s /dev/null "$(unit_dir "$root")/gone.service"
+printf '[Timer]\nOnCalendar=daily\nUnit=gone.service\n' >"$(unit_dir "$root")/gone.timer"
+run_setup "$root"
+skip_unless_service_host 'a stale timer stays while its service is masked' assert_eq 'a stale timer stays while its service is masked' "$(test -f "$(unit_dir "$root")/gone.timer" && echo yes || echo no)" 'yes'
+assert_eq 'the masked stale service stays' "$(readlink "$(unit_dir "$root")/gone.service")" '/dev/null'
+
+printf '\n=== --status reports a masked unit as masked ===\n'
+root="$(make_fixture status-masked)"
+ln -s /dev/null "$(unit_dir "$root")/svc.service"
+run_setup "$root" --status
+assert_contains '--status says masked' "$run_out" 'Masked:'
+assert_not_contains '--status does not say not installed' "$run_out" 'Not installed'
+assert_not_contains '--status does not say outdated' "$run_out" 'Outdated'
+assert_eq '--status leaves the masked unit alone' "$(readlink "$(unit_dir "$root")/svc.service")" '/dev/null'
+
+printf '\n=== on-deploy is not run for a fully masked repo ===\n'
+root="$(make_fixture masked-ondeploy)"
+printf '#!/usr/bin/env bash\ntouch "%s/on-deploy-ran"\nexit 0\n' "$root" >"${root}/repo/scripts/on-deploy"
+chmod +x "${root}/repo/scripts/on-deploy"
+git -C "${root}/repo" add -A
+git -C "${root}/repo" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -qm hook
+ln -s /dev/null "$(unit_dir "$root")/svc.service"
+run_setup "$root"
+assert_eq 'the hook did not run' "$(test -e "${root}/on-deploy-ran" && echo yes || echo no)" 'no'
+assert_contains 'the skip is said' "$run_out" 'every unit is masked; nothing to install'
+root="$(make_fixture unmasked-ondeploy)"
+printf '#!/usr/bin/env bash\ntouch "%s/on-deploy-ran"\nexit 0\n' "$root" >"${root}/repo/scripts/on-deploy"
+chmod +x "${root}/repo/scripts/on-deploy"
+git -C "${root}/repo" add -A
+git -C "${root}/repo" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -qm hook
+run_setup "$root"
+assert_eq 'the hook still runs for an unmasked repo' "$(test -e "${root}/on-deploy-ran" && echo yes || echo no)" 'yes'
+
+test_summary
