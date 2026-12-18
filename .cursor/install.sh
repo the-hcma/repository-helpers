@@ -21,7 +21,7 @@ set -euo pipefail
 
 # Pins mirror .github/workflows/ci.yml (actionlint) and the current shellcheck
 # stable release. Bump alongside CI.
-shellcheck_version='0.11.0'
+shellcheck_version='0.12.0'
 actionlint_version='1.7.9'
 readonly shellcheck_version actionlint_version
 
