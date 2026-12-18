@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Tests for Copilot reviewing on push before CI settles (#1011):
+# - a Copilot review_requested event after the latest push, seen while CI is pending, prints one
+#   NOTE: AGENT_REVIEW_AUTO_REVIEW_DETECTED line per head and records the head
+# - a request before the latest push, a request for another reviewer, or no request prints nothing
+# - the operator email carries one line about it once recorded, and none otherwise
+# shellcheck disable=SC2016  # single-quoted bash -c snippets are intentional
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime
+source "${script_dir}/lib/test-assert"
+test_init
+
+wait_script="${script_dir}/../scripts/wait-for-agent-review"
+email_lib="${script_dir}/../scripts/lib/agent-review-email"
+readonly wait_script email_lib
+
+work="$(mktemp -d)"
+readonly work
+trap 'rm -rf "${work}"' EXIT
+export HOME="${work}/home"
+mkdir -p "${HOME}"
+export AGENT_REVIEW_ENV_FILE=/dev/null
+
+# assert_same <label> <actual> <expected>
+assert_same() {
+  if [[ "$2" == "$3" ]]; then pass_case "$1"; else fail_case "$1 (got: $2, want: $3)"; fi
+}
+
+# detect <timeline json> [passes]: run the detection <passes> times (default 1) on head abc1234567890.
+detect() {
+  local -r timeline="$1" passes="${2:-1}"
+  TL="${timeline}" PASSES="${passes}" bash -c '
+    set -uo pipefail
+    source "$1"
+    agent_review_loop_stopped_head() { printf "abc1234567890"; }
+    agent_review_pr_timeline_json() { printf "%s" "$TL"; }
+    if [[ "${WAIT:-0}" == 1 ]]; then
+      agent_review_loop_wait_add copilot abc1234567890
+      agent_review_loop_wait_agents=""   # the wait ended (review answered or expired)
+    fi
+    rc=0
+    for _ in $(seq "$PASSES"); do cmd_loop_detect_auto_review o/r 42 || rc=$?; done
+    printf "recorded=[%s] rc=%s\n" "${agent_review_loop_auto_review_heads}" "${rc}"' _ "${wait_script}" 2>&1
+}
+
+push='{"event":"committed"}'
+copilot_req='{"event":"review_requested","requested_reviewer":{"login":"Copilot"}}'
+human_req='{"event":"review_requested","requested_reviewer":{"login":"alice"}}'
+copilot_helper_req='{"event":"review_requested","requested_reviewer":{"login":"copilot-helper"}}'
+copilot_bot_req='{"event":"review_requested","requested_reviewer":{"login":"copilot-pull-request-reviewer[bot]"}}'
+
+printf '\n=== a Copilot request after the latest push is an automatic review ===\n'
+out="$(detect "[${push},${copilot_req}]")"
+assert_contains 'one NOTE names the PR, head and reason' "${out}" \
+  'NOTE: AGENT_REVIEW_AUTO_REVIEW_DETECTED pr=#42 repo=o/r head=abc1234 reviewer=copilot reason=requested-before-ci-green'
+assert_contains 'the head is recorded for the email' "${out}" 'recorded=[abc1234]'
+out="$(detect "[${push},${copilot_req}]" 3)"
+assert_same_count() { [[ "$(grep -c 'AGENT_REVIEW_AUTO_REVIEW_DETECTED' <<<"$1")" == 1 ]]; }
+if assert_same_count "${out}"; then pass_case 'three passes print the NOTE once per head'; else fail_case "NOTE repeated: ${out}"; fi
+out="$(detect "[${push}][${copilot_req}]")"
+assert_contains 'a paginated timeline (several arrays) is read as one' "${out}" 'recorded=[abc1234]'
+
+printf '\n=== other timelines print nothing ===\n'
+out="$(detect "[${copilot_req},${push}]")"
+assert_not_contains 'a request that predates the latest push is not about this head' "${out}" 'AUTO_REVIEW_DETECTED'
+assert_contains 'nothing is recorded for it' "${out}" 'recorded=[]'
+out="$(detect "[${push},${human_req}]")"
+assert_not_contains 'a request for a person is not Copilot' "${out}" 'AUTO_REVIEW_DETECTED'
+out="$(detect "[${push}]")"
+assert_not_contains 'a head with no request prints nothing' "${out}" 'AUTO_REVIEW_DETECTED'
+out="$(detect 'not json')"
+assert_not_contains 'an unreadable timeline prints no NOTE' "${out}" 'AUTO_REVIEW_DETECTED'
+assert_contains 'an unreadable timeline records nothing and the function still returns 0' "${out}" 'recorded=[] rc=0'
+assert_not_contains 'an unreadable timeline is not logged as a runner failure' "${out}" '[FAIL]'
+out="$(detect "[${push},${copilot_helper_req}]")"
+assert_not_contains 'a person whose login merely contains copilot is not Copilot' "${out}" 'AUTO_REVIEW_DETECTED'
+out="$(detect "[${push},${copilot_bot_req}]")"
+assert_contains 'the copilot-pull-request-reviewer bot login is Copilot' "${out}" 'recorded=[abc1234]'
+out="$(WAIT=1 detect "[${push},${copilot_req}]")"
+assert_contains 'a head the loop requested a review on, even after its wait ended, is not called automatic' "${out}" 'recorded=[]'
+
+printf '\n=== the detection looks at most 3 passes per head ===\n'
+looks="$(CALLS="${work}/calls" bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_loop_stopped_head() { printf "abc1234567890"; }
+  agent_review_pr_timeline_json() { echo x >>"$CALLS"; printf "[{\"event\":\"committed\"}]"; }
+  for _ in 1 2 3 4 5 6; do cmd_loop_detect_auto_review o/r 42; done
+  wc -l <"$CALLS" | tr -d " "' _ "${wait_script}" 2>&1)"
+assert_same 'six quiet passes read the timeline exactly three times' "${looks}" '3'
+
+printf '\n=== the operator email carries the line once recorded ===\n'
+mail="$(bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_email_should_use_terminal() { return 0; }
+  agent_review_email_send_plain "subj" "body text"
+  agent_review_loop_auto_review_heads="abc1234 def5678"
+  agent_review_email_send_plain "subj" "body text"' _ "${email_lib}" 2>&1)"
+assert_contains 'the first email (nothing recorded) has the body' "${mail}" 'body text'
+if [[ "$(grep -c 'Copilot appears to have been asked' <<<"${mail}")" == 1 ]]; then
+  pass_case 'only the email sent after detection carries the Copilot line'
+else
+  fail_case "Copilot line count wrong: ${mail}"
+fi
+
+printf '\n=== a head that returns after another head is noted once ===\n'
+aba="$(bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_pr_timeline_json() { printf "[{\"event\":\"committed\"},{\"event\":\"review_requested\",\"requested_reviewer\":{\"login\":\"Copilot\"}}]"; }
+  for h in aaaaaaa1111 bbbbbbb2222 aaaaaaa1111; do
+    agent_review_loop_stopped_head() { printf "%s" "$h"; }
+    cmd_loop_detect_auto_review o/r 42
+  done 2>&1 | grep -c "head=aaaaaaa"' _ "${wait_script}" 2>&1)"
+assert_same 'A then B then A prints one NOTE for A' "${aba}" '1'
+
+printf '\n=== every detected head reaches the email, bounded to ten ===\n'
+multi="$(bash -c '
+  set -uo pipefail
+  source "$1"
+  n=0
+  agent_review_loop_stopped_head() { printf "%07d0000000" "$n"; }
+  agent_review_pr_timeline_json() { printf "[{\"event\":\"committed\"},{\"event\":\"review_requested\",\"requested_reviewer\":{\"login\":\"Copilot\"}}]"; }
+  for n in 1 2 3 4 5 6 7 8 9 10 11 12; do cmd_loop_detect_auto_review o/r 42; done 2>/dev/null
+  printf "%s" "${agent_review_loop_auto_review_heads}"' _ "${wait_script}" 2>&1)"
+assert_same 'the newest ten of twelve detected heads are kept, oldest dropped' "${multi}" \
+  '0000003 0000004 0000005 0000006 0000007 0000008 0000009 0000010 0000011 0000012'
+
+printf '\n=== the loop remembers the newest 20 heads it requested a review on ===\n'
+req="$(bash -c '
+  set -uo pipefail
+  source "$1"
+  for n in $(seq 1 22); do agent_review_loop_wait_add copilot "$(printf "%012d" "$n")"; done
+  printf "%s" "${agent_review_loop_requested_heads}"' _ "${wait_script}" 2>&1)"
+assert_same 'twenty-two requested heads keep the newest twenty and drop the two oldest' \
+  "$(wc -w <<<"${req}" | tr -d ' ') $(cut -d' ' -f1 <<<"${req}") ${req##* }" '20 000000000003 000000000022'
+
+printf '\n=== only Copilot requests suppress the detection ===\n'
+other="$(bash -c '
+  set -uo pipefail
+  source "$1"
+  agent_review_loop_wait_add coderabbit abc1234567890
+  agent_review_loop_wait_add bugbot abc1234567890
+  printf "[%s]" "${agent_review_loop_requested_heads}"' _ "${wait_script}" 2>&1)"
+assert_same 'a CodeRabbit or Bugbot wait does not record the head as a Copilot request' "${other}" '[]'
+
+printf '\n=== static: the detection runs on the CI-pending pass, after the pending-feedback exit ===\n'
+detect_line="$(grep -n 'cmd_loop_detect_auto_review "${repo}" "${pr}"' "${wait_script}" | cut -d: -f1)"
+feedback_line="$(grep -n "Feedback that needs a reply comes before a CI stop" "${wait_script}" | cut -d: -f1)"
+if [[ -n "${detect_line}" && -n "${feedback_line}" ]] && (( detect_line > feedback_line )); then
+  pass_case 'the detection call comes after the pending-feedback exit, so triage never waits on the timeline read'
+else
+  fail_case "detection line ${detect_line:-none} is not after the feedback exit line ${feedback_line:-none}"
+fi
+
+test_summary
