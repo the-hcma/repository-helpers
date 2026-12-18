@@ -23,6 +23,10 @@ Before submitting a PR:
 
 4. Scripts must not leave changes on the **primary (main) worktree**.
 
+## Desloppify (when the repo adopts it)
+
+When the repo has `.github/ci/desloppify`, `pre-pr-checks` plans a `desloppify` job that runs the canonical diff-scoped quality gate (the helpers' `scripts/lib/ci-desloppify`) against the merge-base with `main`. Do not open the PR while it fails: fix the findings it prints in the files you changed, commit, and re-run. Do not raise the repo's `.github/ci/desloppify.json` `allowlist` or `excludes`, or delete the wrapper, to make a finding go away, and use `PRE_PR_CHECKS_SKIP=desloppify` only with the user's approval, recorded in the PR **Test plan**. A repo with no supported language, or a diff with no code files, prints a `SKIPPED:` notice and the gate reports `skipped`, which is not a pass. The version is pinned in `scripts/lib/ci-desloppify`, and `scripts/github-repo-lint` warns when the pin falls behind the newest release-age-eligible desloppify: bump it there, then re-sync any consumer `.github/ci/desloppify`.
+
 ## Apply formatters before check (required)
 
 `pre-pr-checks` is **check-only** by default (e.g. `ruff format --check`, `cargo fmt -- --check`). After review-fix edits — especially string literals — **apply** formatters first, then run the gate:

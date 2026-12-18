@@ -22,6 +22,10 @@ Bare submit without a successful pre-pr-checks run is not acceptable unless the 
 
 When the repo has `.github/ci/e2e-smoke`, `pre-pr-checks` plans an `e2e-smoke` job that runs it on the branch's own code. Do not open the PR while it fails. A missing prerequisite (such as a container runtime) is a failure with a message, not a skip. When the wrapper wrote screenshots, traces or logs, a failing run prints the `e2e-smoke artifacts:` path: read them there. A wrapper that wrote nothing prints no path. The gate skips the job, and logs why, for a docs-only diff. Use `PRE_PR_CHECKS_SKIP=e2e-smoke` only when the change cannot affect the product, and say so in the PR.
 
+## Desloppify (when the repo adopts it)
+
+When the repo has `.github/ci/desloppify`, `pre-pr-checks` plans a `desloppify` job that runs the canonical diff-scoped quality gate (`scripts/lib/ci-desloppify`) against the merge-base with `main`. Do not open the PR while it fails: fix the findings it prints in the files you changed, commit, and re-run. Do not raise the repo's `.github/ci/desloppify.json` `allowlist` or `excludes`, or delete the wrapper, to make a finding go away, and use `PRE_PR_CHECKS_SKIP=desloppify` only with the user's approval, recorded in the PR **Test plan**. A repo with no supported language, or a diff with no code files, prints a `SKIPPED:` notice and the gate reports `skipped`, which is not a pass. The version is pinned in `scripts/lib/ci-desloppify`, and `scripts/github-repo-lint` warns when the pin falls behind the newest release-age-eligible desloppify: bump it there, then re-sync any consumer `.github/ci/desloppify`.
+
 ## Apply formatters before check (required)
 
 `pre-pr-checks` is **check-only** by default (e.g. `ruff format --check`, `cargo fmt -- --check`). After review-fix edits — especially string literals — **apply** formatters first, then run the gate:
