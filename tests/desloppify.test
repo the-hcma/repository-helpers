@@ -1457,6 +1457,7 @@ payload = {
 with open(sys.argv[1], "w", encoding="utf-8") as fh:
     json.dump(payload, fh)
 PY
+    export GITHUB_REPO_LINT_SKIP_DESLOPPIFY_REGISTRY=0
     export CI_DESLOPPIFY_PYPI_URL="file://${pypi_file}"
     picked="$(ci_desloppify_policy_pick_eligible_version)"
     printf "picked=%s\n" "$picked"
@@ -1466,12 +1467,108 @@ PY
       && ! ci_desloppify_policy_version_is_older_than "1.1" "1.0"; then
       printf "cmp=ok\n"
     fi
+    # Trailing ".0" components do not make a release newer (1.0 and 1.0.0 are one release).
+    if ! ci_desloppify_policy_version_is_older_than "1.0" "1.0.0" \
+      && ! ci_desloppify_policy_version_is_older_than "1.0.0" "1.0" \
+      && ci_desloppify_policy_version_is_older_than "1.0" "1.0.1" \
+      && ci_desloppify_policy_version_is_older_than "1" "1.1.0"; then
+      printf "trailing_zero=ok\n"
+    fi
   ' -- "$rh_root" "$work_tmp" 2>&1
 )" || policy_rc=$?
 assert_exit_0 'ci-desloppify-policy checks succeed' "$policy_out" "$policy_rc"
 assert_contains 'policy reads pinned version 1.0' "$policy_out" 'pinned=1.0'
 assert_contains 'policy picks newest eligible non-yanked stable release' "$policy_out" 'picked=1.0'
 assert_contains 'policy version comparison works' "$policy_out" 'cmp=ok'
+assert_contains 'versions that differ only by trailing .0 components compare equal' "$policy_out" 'trailing_zero=ok'
+
+printf '\n=== behavior: github-repo-lint audits the desloppify pin (#925) ===\n'
+# run_pin_audit <newest released version> — runs rp_check_ci_desloppify_pin against a synthetic PyPI payload whose
+# only release is that version, published 30 days ago (past the release-age gate).
+run_pin_audit() {
+  local -r newest="$1"
+  bash -c '
+    set -uo pipefail
+    rh_root="$1"; newest="$2"; pin_tmp="$(mktemp -d)"
+    trap "rm -rf \"$pin_tmp\"" EXIT
+    python3 - "$pin_tmp/pypi.json" "$newest" <<PY
+import datetime, json, sys
+old = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+json.dump({"releases": {sys.argv[2]: [{"upload_time_iso_8601": old, "yanked": False}]}}, open(sys.argv[1], "w"))
+PY
+    # shellcheck disable=SC1091  # repo-practices is sourced from a path known only at run time
+    source "${rh_root}/scripts/lib/repo-practices"
+    # The test default turns the registry lookup off (no real network); this audit reads a local fixture instead.
+    export GITHUB_REPO_LINT_SKIP_DESLOPPIFY_REGISTRY="${PIN_AUDIT_SKIP:-0}"
+    export CI_DESLOPPIFY_PYPI_URL="file://${pin_tmp}/pypi.json"
+    rp_check_ci_desloppify_pin
+    printf "rc=%s\n" "$?"
+  ' -- "$rh_root" "$newest" 2>&1
+}
+# The expected pin is read from the canonical runner, so bumping it does not break these tests.
+current_pin="$(bash -c 'source "$1/scripts/lib/ci-desloppify-policy"; ci_desloppify_policy_read_pinned_version' _ "$rh_root")"
+newer_than_pin="$(( ${current_pin%%.*} + 90 )).0"
+pin_out="$(run_pin_audit "$newer_than_pin")"
+assert_contains 'a pin behind the newest eligible release is warned about' "$pin_out" \
+  "WARN: ci-desloppify: desloppify pin ${current_pin} is behind eligible ${newer_than_pin}"
+assert_contains 'the warning says which version to bump to in the canonical runner' "$pin_out" \
+  "ci_desloppify_version='${newer_than_pin}'"
+assert_contains 'the stale pin is a warning, not a failure' "$pin_out" 'rc=0'
+pin_out="$(run_pin_audit "$current_pin")"
+assert_contains 'a pin that is the newest eligible release is reported OK' "$pin_out" \
+  "OK: the-hcma/repository-helpers: ci-desloppify pin (${current_pin})"
+assert_not_contains 'a current pin raises no warning' "$pin_out" 'WARN:'
+pin_out="$(PIN_AUDIT_SKIP=1 run_pin_audit "$newer_than_pin")"
+assert_not_contains 'skipping the registry lookup raises no warning' "$pin_out" 'WARN:'
+
+policy_src="$(<"${rh_root}/scripts/lib/ci-desloppify-policy")"
+assert_contains 'the PyPI lookup runs as a probe, so an outage is not a recorded command failure' "$policy_src" \
+  'fetch pypi json" --probe'
+
+printf '\n=== static: tests never reach PyPI (#925) ===\n'
+# shellcheck disable=SC2016  # the probe is a bash -c program; $1 and the variable expand in the child
+no_net_probe='source "$1/tests/lib/no-host-pacing"; printf "%s" "$GITHUB_REPO_LINT_SKIP_DESLOPPIFY_REGISTRY"'
+no_net_default="$(env -u GITHUB_REPO_LINT_SKIP_DESLOPPIFY_REGISTRY bash -c "$no_net_probe" _ "$rh_root")"
+assert_contains 'the shared test default skips the desloppify registry lookup' "default=${no_net_default}" 'default=1'
+
+printf '\n=== static: the org-audit cache key covers the desloppify pin and policy (#925) ===\n'
+fingerprint_src="$(awk '/^prec_org_lint_fingerprint\(\)/{p=1} p{print} p&&/^}/{exit}' "${rh_root}/scripts/lib/pre-pr-ecosystem")"
+assert_contains 'a pin bump in ci-desloppify changes the org-audit cache key' "$fingerprint_src" 'scripts/lib/ci-desloppify '
+assert_contains 'an edit of ci-desloppify-policy changes the org-audit cache key' "$fingerprint_src" 'scripts/lib/ci-desloppify-policy'
+
+printf '\n=== static: the pin check runs in the full audit only ===\n'
+if grep -B3 --fixed-strings 'rp_check_ci_desloppify_pin' "${rh_root}/scripts/lib/repo-practices" \
+  | grep --quiet --fixed-strings 'rp_merge_only" -eq 0'; then
+  pass_case 'rp_check_ci_desloppify_pin runs inside the full-audit (not merge-only) block'
+else
+  fail_case 'rp_check_ci_desloppify_pin must run inside the "rp_merge_only -eq 0" block'
+fi
+
+printf '\n=== static: the pre-pr-checks agent rule and its org template tell agents how to treat the gate (#925) ===\n'
+for rule_file in ".agents/rules/pre-pr-checks.md" "scripts/lib/repo-practices-agents/rules/pre-pr-checks.md"; do
+  rule_text="$(<"${rh_root}/${rule_file}")"
+  assert_contains "${rule_file} has a desloppify section" "$rule_text" '## Desloppify (when the repo adopts it)'
+  assert_contains "${rule_file} tells agents to fix findings, not allowlist them" "$rule_text" \
+    'Do not raise the repo'
+  # shellcheck disable=SC2016  # the backticks are literal Markdown in the rule text, not command substitution
+  assert_contains "${rule_file} says which scan scope each mode has" "$rule_text" \
+    'In the default `ratchet` mode it checks only the files you changed'
+  # shellcheck disable=SC2016  # the backticks are literal Markdown in the rule text, not command substitution
+  assert_contains "${rule_file} says full mode scans the whole repository" "$rule_text" \
+    'In `full` mode (set by `mode` in `.github/ci/desloppify.json` or by `DESLOPPIFY_MODE`) it scans the whole repository'
+  assert_contains "${rule_file} names the skip escape hatch" "$rule_text" 'PRE_PR_CHECKS_SKIP=desloppify'
+done
+rule_text="$(<"${rh_root}/scripts/lib/repo-practices-agents/rules/pre-pr-checks.md")"
+if (
+  set -euo pipefail
+  # shellcheck disable=SC1091  # repo-practices is sourced from a path known only at run time
+  source "${rh_root}/scripts/lib/repo-practices"
+  rp_pre_pr_checks_rule_is_valid "$rule_text" && rp_pre_pr_checks_rule_resolves_helper_paths "$rule_text"
+); then
+  pass_case 'the org template with the desloppify section is still a valid consumer rule'
+else
+  fail_case 'the org template with the desloppify section must stay a valid consumer rule'
+fi
 
 printf '\n=== behavior: pre-pr-ecosystem planning and PRE_PR_CHECKS_SKIP ===\n'
 eco_repo="${work_tmp}/eco-repo"
