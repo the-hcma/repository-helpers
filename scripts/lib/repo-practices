@@ -11621,26 +11621,43 @@ rp_fetch_systemd_unit_names() {
 # systemd's 1/yes/y/true/t/on):
 #   (none)            - a unit carrying a `mails-via-sendmail` comment is exempt (#765): it mails
 #                       through setgid sendmail(1), which hangs under no_new_privs
-#   no_new_privileges - NoNewPrivileges is not a true boolean
+#   no_new_privileges - NoNewPrivileges is not a true boolean. A `needs-setgid-helper`
+#                       comment skips this gap: the unit must call a setgid helper
+#                       (PAM unix_chkpwd) that no_new_privs would block
 #   sandboxing        - none of ProtectSystem= / ProtectHome= / PrivateTmp= (enabled values),
 #                       RestrictAddressFamilies= (non-empty) or CapabilityBoundingSet= (any
-#                       value, an empty set is the strictest) is in effect
+#                       value, an empty set is the strictest) is in effect. A
+#                       `needs-setgid-helper` comment skips this gap too: in a user
+#                       manager ProtectHome, PrivateTmp and CapabilityBoundingSet imply
+#                       PrivateUsers, ProtectSystem is unavailable unless PrivateUsers
+#                       is on, and RestrictAddressFamilies implies no_new_privs. Any of
+#                       those drops the setgid helper, and the unit text does not say
+#                       whether a user manager or the system manager installs it
 # Last-wins is right for "is anything restricted" even for list-type keys
 # (RestrictAddressFamilies=, CapabilityBoundingSet=), which systemd accumulates until
 # an empty assignment resets them.
 rp_systemd_unit_hardening_gaps() {
   local text="$1"
-  local line key val in_service=0 pending="" mails_via_sendmail=0
+  local line key val in_service=0 pending="" mails_via_sendmail=0 needs_setgid_helper=0
   local -A service_values=()
 
   while IFS= read -r line; do
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line%"${line##*[![:space:]]}"}"
-    # A comment line inside a continued directive is ignored by systemd, but it can still carry
-    # the opt-out marker, so look at it before joining continuations.
-    if [[ -n "$pending" && ( "$line" == '#'* || "$line" == ';'* ) ]]; then
+    # systemd ignores a physical comment even when it ends in a backslash, so a
+    # comment is never the start of a continuation. A comment inside a continued
+    # directive is ignored too, and it can still carry the opt-out marker; pending
+    # stays set so the directive resumes on the next non-comment line.
+    if [[ "$line" == '#'* || "$line" == ';'* ]]; then
+      # Opt-out marker for a unit that mails through setgid sendmail (repository-helpers#765).
       if [[ "${line,,}" == *'mails-via-sendmail'* ]]; then
         mails_via_sendmail=1
+      fi
+      # A setgid helper other than sendmail (PAM unix_chkpwd) cannot run under
+      # no_new_privs, and the sandbox directives the audit suggests are unsafe
+      # in a user manager, so the marker skips both gaps.
+      if [[ "${line,,}" == *'needs-setgid-helper'* ]]; then
+        needs_setgid_helper=1
       fi
       continue
     fi
@@ -11652,13 +11669,6 @@ rp_systemd_unit_hardening_gaps() {
     line="${pending}${line}"
     pending=""
     case "$line" in
-      '#'* | ';'*)
-        # Opt-out marker for a unit that mails through setgid sendmail (repository-helpers#765).
-        if [[ "${line,,}" == *'mails-via-sendmail'* ]]; then
-          mails_via_sendmail=1
-        fi
-        continue
-        ;;
       '') continue ;;
       '['*)
         if [[ "$line" == '[Service]'* ]]; then
@@ -11691,6 +11701,13 @@ rp_systemd_unit_hardening_gaps() {
     return 0
   fi
 
+  # Same setgid constraint as sendmail. The audit sees only the unit text, so it
+  # cannot tell a user manager (where the suggested sandbox directives imply
+  # PrivateUsers= or no_new_privs) from the system manager. Suggest neither gap.
+  if (( needs_setgid_helper == 1 )); then
+    return 0
+  fi
+
   case "${service_values[NoNewPrivileges]-}" in
     true | yes | y | t | on | 1) ;;
     *) printf '%s\n' 'no_new_privileges' ;;
@@ -11709,7 +11726,8 @@ rp_systemd_unit_hardening_gaps() {
     *) ;;
   esac
   # A bare `~` is the inverted empty set (allow everything), so it restricts nothing.
-  if [[ -n "${service_values[RestrictAddressFamilies]-}" && "${service_values[RestrictAddressFamilies]}" != '~' ]]; then
+  if [[ -n "${service_values[RestrictAddressFamilies]-}" \
+    && "${service_values[RestrictAddressFamilies]}" != '~' ]]; then
     return 0
   fi
   if [[ -v 'service_values[CapabilityBoundingSet]' && "${service_values[CapabilityBoundingSet]}" != '~' ]]; then
@@ -11721,7 +11739,7 @@ rp_systemd_unit_hardening_gaps() {
 rp_check_systemd_unit_hardening() {
   local slug="$1"
   local -a names=() no_nnp_units=() no_sandbox_units=() unread_units=()
-  local names_out name text fetch_ec list_ec gap unit_url detail
+  local names_out name text fetch_ec list_ec gap unit_url detail suggest_msg
 
   list_ec=0
   names_out="$(rp_fetch_systemd_unit_names "$slug")" || list_ec=$?
@@ -11775,16 +11793,27 @@ rp_check_systemd_unit_hardening() {
 
   if [[ "$rp_suggest" -eq 1 ]]; then
     if [[ "${#no_nnp_units[@]}" -gt 0 ]]; then
-      rp_log_suggest "${slug}: add NoNewPrivileges=true to [Service] in etc/systemd/{$(
+      suggest_msg="${slug}: add NoNewPrivileges=true to [Service] in etc/systemd/{$(
         IFS=,
         printf '%s' "${no_nnp_units[*]}"
-      )} (cheap and almost always safe, but skip it for a unit that mails through setgid sendmail: add a 'mails-via-sendmail' comment to the unit; NoNewPrivileges=, RestrictAddressFamilies= and the other seccomp directives imply no_new_privs in a user manager)"
+      )} (cheap and almost always safe, but skip it for a unit that mails "
+      suggest_msg+="through setgid sendmail: add a 'mails-via-sendmail' comment to the unit; "
+      suggest_msg+="a unit that must call another setgid helper, such as PAM unix_chkpwd, "
+      suggest_msg+="takes a 'needs-setgid-helper' comment instead, which exempts the unit; "
+      suggest_msg+="NoNewPrivileges=, RestrictAddressFamilies= and the other seccomp "
+      suggest_msg+="directives imply no_new_privs in a user manager, and the sandbox "
+      suggest_msg+="directives imply PrivateUsers= there or need it)"
+      rp_log_suggest "$suggest_msg"
     fi
     if [[ "${#no_sandbox_units[@]}" -gt 0 ]]; then
-      rp_log_suggest "${slug}: etc/systemd/{$(
+      suggest_msg="${slug}: etc/systemd/{$(
         IFS=,
         printf '%s' "${no_sandbox_units[*]}"
-      )} enable none of ProtectSystem=, ProtectHome=, PrivateTmp=, RestrictAddressFamilies= or CapabilityBoundingSet=; consider them (values are service-specific, see systemd.exec(5); SystemCallFilter= can break a service at runtime)"
+      )} enable none of ProtectSystem=, ProtectHome=, PrivateTmp=, "
+      suggest_msg+="RestrictAddressFamilies= or CapabilityBoundingSet=; consider them "
+      suggest_msg+="(values are service-specific, see systemd.exec(5); "
+      suggest_msg+="SystemCallFilter= can break a service at runtime)"
+      rp_log_suggest "$suggest_msg"
     fi
   fi
 
