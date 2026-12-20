@@ -32,6 +32,8 @@ tooling_path_ensure_gnu_userland \
 source "${script_dir}/../lib/runner-bootstrap"
 # shellcheck disable=SC1091  # tmp-layout is a sibling lib resolved at runtime
 source "${script_dir}/../lib/tmp-layout"
+# shellcheck disable=SC1091  # pre-pr-job-cache is a sibling lib resolved at runtime
+source "${script_dir}/../lib/pre-pr-job-cache"
 
 # Base directory for per-job temp dirs and logs: $TMPDIR/<project>/<branch>/bash-tests when the directory
 # is a git work tree (#832), else plain $TMPDIR. layout_active says which; both are set by main.
@@ -40,7 +42,7 @@ layout_active=0
 
 usage() {
   cat <<'EOF'
-Usage: scripts/dev/run-tests [--shard I/N] [--jobs J] [--list] [--verbose] [--dir PATH]
+Usage: scripts/dev/run-tests [--shard I/N] [--jobs J] [--list] [--verbose] [--reuse] [--dir PATH]
 
 Run tests/*.test files.
 
@@ -48,6 +50,9 @@ Run tests/*.test files.
   --jobs J      Run up to J test files at once (default 1).
   --list        Print the selected test files and exit.
   --verbose     Print the full log of passing tests too (failing tests always print their log).
+  --reuse       Skip a test file whose recorded pass still matches the hash of the file and the sources it reads
+                (a file that cannot name its sources hashes the whole tree); record each new pass (#1027).
+                Off by default, and never used by CI. PRE_PR_CHECKS_FORCE_RERUN=1 reruns every file.
   --dir PATH    Repository root containing tests/ (default: this repository).
   -h, --help    Show this help.
 
@@ -76,6 +81,25 @@ select_tests() {
     fi
     index=$(( index + 1 ))
   done
+}
+
+# test_key <root> <test-abs-path> — the key of one test file: the file, the sources it reads (or the whole tree when it
+# cannot name them), and the harness that runs it. Reads the manifest and source graph loaded by main.
+test_key() {
+  local -r root="$1" rel="${2#"$1"/}"
+  local sources inputs checker
+  local -a srcs=() harness=()
+
+  if sources="$(ppjc_test_sources "$rel")"; then
+    mapfile -t srcs <<<"$sources"
+    inputs="$(ppjc_inputs_for "${srcs[@]}")"
+  else
+    inputs="tree $(ppjc_tree_hash)"
+  fi
+  harness=( "${script_dir}/run-tests" "${script_dir}/../lib/pre-pr-job-cache" "${script_dir}/../lib/tmp-layout"
+    "${script_dir}/../lib/tooling-path" )
+  checker="$(ppjc_file_hashes "${harness[@]}")"
+  printf '%s\n' "$inputs" | ppjc_key "$rel" "$root" "$checker" "bash=${BASH_VERSION}"
 }
 
 # run_one <test-path> <log-dir> — runs one test in an isolated environment; writes <base>.log and
@@ -111,8 +135,10 @@ run_one() {
 }
 
 main() {
-  local shard=1 shards=1 max_jobs=1 list_only=0 verbose=0 root="$repo_dir"
+  local shard=1 shards=1 max_jobs=1 list_only=0 verbose=0 reuse=0 reused=0 root="$repo_dir"
   local -a selected=()
+  local -A test_keys=() was_reused=()
+  local key
   local log_dir layout_dir tool_dir path base rc secs failed=0 running=0 total_secs=0
   local in_ci="${GITHUB_ACTIONS:-}"
 
@@ -137,6 +163,7 @@ main() {
         ;;
       --list) list_only=1; shift ;;
       --verbose) verbose=1; shift ;;
+      --reuse) reuse=1; shift ;;
       -h | --help) usage; exit 0 ;;
       *) die_usage "unknown argument: $1" ;;
     esac
@@ -170,8 +197,23 @@ main() {
   # Ctrl-C / TERM must not orphan background tests or leave temp dirs behind.
   trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$log_dir"; exit 130' INT TERM
   printf '==> run-tests: shard %s/%s, %s file(s), %s job(s)\n' "$shard" "$shards" "${#selected[@]}" "$max_jobs"
+  if (( reuse == 1 )); then
+    # A tree that cannot be read safely turns reuse off: every file runs.
+    if ! { ppjc_enabled && ppjc_manifest_load "$root" && ppjc_graph_build "$root"; }; then
+      reuse=0
+    fi
+  fi
 
   for path in "${selected[@]}"; do
+    if (( reuse == 1 )) && key="$(test_key "$root" "$path")"; then
+      test_keys["$path"]="$key"
+      if ! ppjc_forced "${path#"${root}"/}" && ppjc_hit "$root" "${path#"${root}"/}" "$key"; then
+        ppjc_note_reused "${path#"${root}"/}" "$key"
+        was_reused["$path"]=1
+        reused=$(( reused + 1 ))
+        continue
+      fi
+    fi
     while (( running >= max_jobs )); do
       wait -n || true
       running=$(( running - 1 ))
@@ -182,6 +224,10 @@ main() {
   wait
 
   for path in "${selected[@]}"; do
+    if [[ -n "${was_reused[$path]:-}" ]]; then
+      printf '[PASS] %s (reused: recorded pass, inputs unchanged)\n' "${path#"${root}"/}"
+      continue
+    fi
     base="$(basename "$path" .test)"
     rc=255
     secs=0
@@ -199,6 +245,13 @@ main() {
       cat "${log_dir}/${base}.log"
       if [[ -n "$in_ci" ]]; then
         printf '::endgroup::\n'
+      fi
+    fi
+    if [[ -n "${test_keys[$path]:-}" ]]; then
+      if [[ "$rc" == 0 ]]; then
+        ppjc_store "$root" "${path#"${root}"/}" "${test_keys[$path]}"
+      else
+        ppjc_forget "$root" "${path#"${root}"/}"
       fi
     fi
     if [[ "$rc" == 0 ]]; then
