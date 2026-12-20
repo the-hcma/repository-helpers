@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# Tests for scripts/dev/run-tests --reuse (#1027), the source graph: a test whose reads cannot be named by path hashes the
+# whole tree, and every kind of read is an input. Split from tests/pre-pr-job-cache.test so each file stays under the 60s budget.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+helpers_dir="$(cd "${script_dir}/.." && pwd)"
+readonly helpers_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+# an inherited repository-location variable would point the fixtures' git calls at the caller's repository
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE GIT_CEILING_DIRECTORIES
+test_init
+
+run_tests="${helpers_dir}/scripts/dev/run-tests"
+readonly run_tests
+
+work_dir="$(mktemp -d)"
+readonly work_dir
+trap 'rm -rf "${work_dir}"' EXIT
+
+export PRE_PR_CHECKS_CACHE_DIR="${work_dir}/cache"
+unset PRE_PR_CHECKS_FORCE PRE_PR_CHECKS_FORCE_RERUN PRE_PR_CHECKS_JOB_CACHE
+
+# git_fixture <dir> — a repository with one commit on main.
+git_fixture() {
+  mkdir -p "$1"
+  (
+    cd "$1"
+    git init -q --initial-branch=main
+    git config user.email 'test@example.com'
+    git config user.name 'Test'
+    git config commit.gpgsign false
+  )
+}
+
+# shellcheck disable=SC1091
+source "${helpers_dir}/scripts/lib/runner-bootstrap"
+# shellcheck disable=SC1091
+source "${helpers_dir}/scripts/lib/pre-pr-job-cache"
+
+export COUNTER_DIR="${work_dir}/counters"
+mkdir -p "$COUNTER_DIR"
+# count <job> — how many times the stub test ran.
+count() { if [[ -f "${COUNTER_DIR}/$1" ]]; then wc -c <"${COUNTER_DIR}/$1" | tr -d ' '; else printf 0; fi; }
+
+# ---------------------------------------------------------------------------------------------------------------
+printf '\n=== run-tests --reuse: a passing test file is reused while it and its sources are unchanged ===\n'
+rt_repo="${work_dir}/rt-repo"
+git_fixture "$rt_repo"
+mkdir -p "${rt_repo}/tests" "${rt_repo}/scripts/lib"
+printf 'alpha\n' >"${rt_repo}/scripts/lib/alpha-lib"
+printf 'beta\n' >"${rt_repo}/scripts/lib/beta-lib"
+# a.test reads alpha-lib, b.test reads beta-lib, c.test enumerates scripts/* so it cannot name what it reads
+cat >"${rt_repo}/tests/a.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/a"
+cat "$(dirname "${BASH_SOURCE[0]}")/../scripts/lib/alpha-lib" >/dev/null
+STUB
+cat >"${rt_repo}/tests/b.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/b"
+cat "$(dirname "${BASH_SOURCE[0]}")/../scripts/lib/beta-lib" >/dev/null
+[[ "${STUB_FAIL_B:-0}" != 1 ]] || exit 1
+STUB
+cat >"${rt_repo}/tests/c.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/c"
+for f in "$(dirname "${BASH_SOURCE[0]}")"/../scripts/*; do :; done
+STUB
+(cd "$rt_repo" && git add -A && git commit -q -m init)
+
+# rt — run-tests over the fixture with reuse; leaves its output in rt_out and its status in rt_rc.
+rt() {
+  rt_rc=0
+  rt_out="$(TMPDIR="${work_dir}/rt-tmp" "$BASH" "$run_tests" --dir "$rt_repo" --reuse 2>&1)" || rt_rc=$?
+  [[ -n "$rt_out" || "$rt_rc" -ge 0 ]]
+}
+mkdir -p "${work_dir}/rt-tmp"
+rm -f "${COUNTER_DIR}/a" "${COUNTER_DIR}/b" "${COUNTER_DIR}/c"
+rt
+rt
+
+rt
+rt
+
+# a test that reaches a source through a stubbed PATH or a path built from variables cannot name it either
+cat >"${rt_repo}/tests/d.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/d"
+PATH="$(dirname "${BASH_SOURCE[0]}")/../scripts/lib:${PATH}" alpha-lib 2>/dev/null || true
+STUB
+cat >"${rt_repo}/tests/e.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/e"
+lib_dir="$(dirname "${BASH_SOURCE[0]}")/../scripts/lib"
+for name in beta-lib; do source "${lib_dir}/${name}" 2>/dev/null || true; done
+STUB
+cat >"${rt_repo}/tests/f.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/f"
+root="$(dirname "${BASH_SOURCE[0]}")/.."
+find "${root}/scripts" -type f >/dev/null
+STUB
+cat >"${rt_repo}/tests/g.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/g"
+for name in alpha-lib; do cat "$(dirname "${BASH_SOURCE[0]}")/../scripts/lib/${name}" >/dev/null; done
+STUB
+(cd "$rt_repo" && git add -A && git commit -q -m dynamic-sources)
+rt
+printf 'beta, edited again\n' >"${rt_repo}/scripts/lib/beta-lib"
+rt
+assert_contains 'a test that finds its source through a PATH into the tree reruns when it changes' "runs=$(count d)" 'runs=2'
+assert_contains 'a test that sources a path built from variables reruns when it changes' "runs=$(count e)" 'runs=2'
+before_f="$(count f)"
+before_g="$(count g)"
+printf 'alpha, edited again\n' >"${rt_repo}/scripts/lib/alpha-lib"
+rt
+assert_contains 'a test that scans a tree directory with find reruns when a file there changes' "runs=$(( $(count f) - before_f ))" 'runs=1'
+assert_contains 'a test that reads a file named by a variable reruns when it changes' "runs=$(( $(count g) - before_g ))" 'runs=1'
+
+# a bare relative file name and a symlink target are inputs too
+cat >"${rt_repo}/tests/h.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/h"
+cd "$(dirname "${BASH_SOURCE[0]}")"
+[[ -n "$(<fixture-data)" ]]
+STUB
+printf 'good\n' >"${rt_repo}/tests/fixture-data"
+(cd "$rt_repo" && git add -A && git commit -q -m bare-name)
+rt
+before_h="$(count h)"
+printf 'good, edited\n' >"${rt_repo}/tests/fixture-data"
+rt
+assert_contains 'a test that reads a bare relative file reruns when it changes' "runs=$(( $(count h) - before_h ))" 'runs=1'
+
+# a gitignored input is an input
+printf '.local-config\n' >"${rt_repo}/.gitignore"
+cat >"${rt_repo}/tests/i.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/i"
+cat "$(dirname "${BASH_SOURCE[0]}")/../.local-config" >/dev/null 2>&1 || true
+STUB
+printf 'one\n' >"${rt_repo}/.local-config"
+(cd "$rt_repo" && git add -A && git commit -q -m ignored-input)
+rt
+before_i="$(count i)"
+printf 'two\n' >"${rt_repo}/.local-config"
+rt
+assert_contains 'an edit of a gitignored file the test reads reruns it' "runs=$(( $(count i) - before_i ))" 'runs=1'
+
+# a consumer's key covers the helpers checkout's scripts, which its tests may call from outside the repository
+helpers_pathspec_a="$(ppjc_pathspec_hash "${script_dir}/.." scripts/lib)"
+helpers_pathspec_b="$(ppjc_pathspec_hash "${script_dir}/.." scripts/lib)"
+assert_contains 'the hash of a pathspec of another checkout is stable' "same=$([[ "$helpers_pathspec_a" == "$helpers_pathspec_b" && -n "$helpers_pathspec_a" ]] && printf yes || printf no)" 'same=yes'
+if grep -q 'helpers-scripts' "${script_dir}/../scripts/dev/run-tests"; then
+  pass_case 'run-tests keys a consumer repository'"'"'s tests on the helpers scripts that run them'
+else
+  fail_case 'run-tests keys a consumer repository'"'"'s tests on the helpers scripts that run them'
+fi
+
+# a test that reads another test file, a glob over any directory, a symlink and the commit message
+cat >"${rt_repo}/tests/j.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/j"
+grep -q . "$(dirname "${BASH_SOURCE[0]}")/a.test"
+STUB
+mkdir -p "${rt_repo}/fixtures"
+printf 'answer\n' >"${rt_repo}/fixtures/answer.txt"
+cat >"${rt_repo}/tests/k.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/k"
+cat "$(dirname "${BASH_SOURCE[0]}")"/../fixtures/*.txt >/dev/null
+STUB
+ln -s lib/alpha-lib "${rt_repo}/scripts/current"
+cat >"${rt_repo}/tests/l.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/l"
+cat "$(dirname "${BASH_SOURCE[0]}")/../scripts/current" >/dev/null
+STUB
+cat >"${rt_repo}/tests/m.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/m"
+git log -1 --format=%s >/dev/null
+STUB
+(cd "$rt_repo" && git add -A && git commit -q -m 'feat: first')
+rt
+before_j="$(count j)"; before_k="$(count k)"; before_l="$(count l)"; before_m="$(count m)"
+printf '# a edited so j reruns\n' >>"${rt_repo}/tests/a.test"
+printf 'changed answer\n' >"${rt_repo}/fixtures/answer.txt"
+printf 'alpha, via symlink\n' >"${rt_repo}/scripts/lib/alpha-lib"
+(cd "$rt_repo" && git add -A && git commit -q --amend -m 'fix: second')
+rt
+assert_contains 'a test that reads another test file reruns when it changes' "runs=$(( $(count j) - before_j ))" 'runs=1'
+assert_contains 'a glob under any directory is a dynamic read' "runs=$(( $(count k) - before_k ))" 'runs=1'
+assert_contains 'a source reached through a symlink reruns the test' "runs=$(( $(count l) - before_l ))" 'runs=1'
+assert_contains 'a test reading commit metadata reruns when the message changes' "runs=$(( $(count m) - before_m ))" 'runs=1'
+
+# a test that runs a non-shell program, and a changed tool or knob, are not reused
+cat >"${rt_repo}/tests/o.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/o"
+python3 -c 'import util' 2>/dev/null || true
+STUB
+mkdir -p "${rt_repo}/pkg"
+printf 'x = 1\n' >"${rt_repo}/pkg/util.py"
+(cd "$rt_repo" && git add -A && git commit -q -m 'test: python entry')
+rt
+before_o="$(count o)"
+printf 'x = 2\n' >"${rt_repo}/pkg/util.py"
+rt
+assert_contains 'a test that runs a non-shell program hashes the whole tree and reruns when a module changes' "runs=$(( $(count o) - before_o ))" 'runs=1'
+before_a="$(count a)"
+rt
+AGENT_REVIEW_TEST_KNOB=changed rt
+assert_contains 'a changed environment knob reruns the reused test files' "runs=$(( $(count a) - before_a ))" 'runs=1'
+
+# an edit made while the tests run is never recorded as a pass
+cat >"${rt_repo}/tests/n.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/n"
+printf 'mid-run edit %s\n' "$RANDOM" >"$(dirname "${BASH_SOURCE[0]}")/../scripts/lib/scratch-lib"
+cat "$(dirname "${BASH_SOURCE[0]}")/../scripts/lib/scratch-lib" >/dev/null
+STUB
+printf 'scratch\n' >"${rt_repo}/scripts/lib/scratch-lib"
+(cd "$rt_repo" && git add -A && git commit -q -m 'test: mid-run')
+rt
+before_n="$(count n)"
+rt
+assert_contains 'a pass whose source moved while it ran is not recorded, so the test runs again' "runs=$(( $(count n) - before_n ))" 'runs=1'
+
+printf '\n=== a variable path argument is unnameable, so the whole tree is the input ===\n'
+dyn_repo="${work_dir}/dyn-repo"
+git_fixture "$dyn_repo"
+mkdir -p "${dyn_repo}/tests"
+printf 'a\n' >"${dyn_repo}/data.txt"
+cat >"${dyn_repo}/tests/var.test" <<'STUB'
+#!/usr/bin/env bash
+read -r target <list
+cat "$target"
+STUB
+printf 'data.txt\n' >"${dyn_repo}/list"
+(cd "$dyn_repo" && git add -A && git commit -q -m init)
+ppjc_manifest_reset
+ppjc_manifest_load "$dyn_repo"
+ppjc_graph_build "$dyn_repo"
+ppjc_test_sources tests/var.test >/dev/null && var_nameable=yes || var_nameable=no
+assert_contains 'a test that cats a variable path has no nameable sources' "nameable=${var_nameable}" 'nameable=no'
+cat >"${dyn_repo}/tests/grepvar.test" <<'STUB'
+#!/usr/bin/env bash
+target=data
+target+=.txt
+grep -q good "$target"
+STUB
+(cd "$dyn_repo" && git add -A && git commit -q -m grepvar)
+ppjc_manifest_reset
+ppjc_manifest_load "$dyn_repo"
+ppjc_graph_build "$dyn_repo"
+ppjc_test_sources tests/grepvar.test >/dev/null && grepvar_nameable=yes || grepvar_nameable=no
+assert_contains 'a test that greps a variable path has no nameable sources' "nameable=${grepvar_nameable}" 'nameable=no'
+
+test_summary

@@ -41,13 +41,14 @@ prec_pr_jobs_dir=""
 prec_pr_job_count=0
 prec_pr_fail_count=0
 prec_pr_job_names=()
+prec_pr_reused_count=0
 prec_pr_max_jobs=0
 prec_pr_test_isolate_dir=""
 
 usage() {
   cat >&2 <<'USAGE'
 Usage:
-  scripts/dev/pre-pr-checks [--fix]
+  scripts/dev/pre-pr-checks [--fix] [--force]
 
 Run from a stack worktree (.worktrees/<stack>-wt) of the repository you are about
 to submit. Exits non-zero if any check fails.
@@ -135,6 +136,18 @@ Jobs (parallel where independent; skip with PRE_PR_CHECKS_SKIP=job1,job2):
     record a logged decline with `scripts/dev/model-review --decline "<reason>"`). A same-model
     author, a missing reviewer, the run cap or no commits ahead is a SKIPPED: notice. Skip with
     PRE_PR_CHECKS_SKIP=model-review
+
+Reuse of a passing job (#1027): a job's pass is recorded under a hash of what the job reads (its checker, the
+repository, the branch, the files and commits it reads including uncommitted and untracked ones, and the
+environment that changes it). A later run, and scripts/dev/submit-stack, reruns only the jobs whose hash no
+longer matches and prints one `NOTE: PRE_PR_JOB_REUSED job=<name> key=<hash>` per reused job. The gate still
+exits 0 only when every planned job has a matching pass. Records live under
+$PRE_PR_CHECKS_CACHE_DIR/pre-pr-jobs (default ~/scratch/repository-helpers). Only a pass is recorded: a failed
+job, or one that passed only by a `SKIPPED:` notice, is not, and a job skipped with PRE_PR_CHECKS_SKIP is
+neither run nor recorded. --force (or PRE_PR_CHECKS_FORCE_RERUN=1) reruns every job, PRE_PR_CHECKS_FORCE=job,...
+the named ones, and PRE_PR_CHECKS_JOB_CACHE=0 turns reuse off. `tests` reuses per test file (run-tests --reuse).
+e2e-smoke (it reads the host), coderabbit-cli and model-review (own replay by head, which covers the committed
+diff only) are never reused by the gate; repo-practices-lint keeps its org-wide cache and TTL.
 
 Also enforces:
   - Stack worktree (not the primary clone)
@@ -240,6 +253,28 @@ start_parallel_job() {
   ) &
 }
 
+# start_cached_job <job> <cmd…> — reuse the job's recorded pass when its inputs hash to the same key, else run it in the
+# background and record its pass (#1027). A job that cannot be keyed runs as before.
+start_cached_job() {
+  local -r job_name="$1"
+  shift
+  local key=''
+
+  if prec_job_cache_key key "$job_name" "$check_root"; then
+    # A forced job skips the lookup but still records its pass (or drops its record on a failure).
+    if ! ppjc_forced "$job_name" && ppjc_hit "$check_root" "$job_name" "$key"; then
+      ppjc_note_reused "$job_name" "$key"
+      log_step "reused: ${job_name} (recorded pass, inputs unchanged)"
+      prec_pr_reused_count=$(( prec_pr_reused_count + 1 ))
+      return 0
+    fi
+    start_parallel_job "$job_name" prec_run_and_record "$job_name" "$key" \
+      "${prec_pr_jobs_dir}/${job_name}.log" "$check_root" "$@"
+    return 0
+  fi
+  start_parallel_job "$job_name" "$@"
+}
+
 job_bash_n() {
   local -a files=()
   prec_collect_shell_files "$check_root" files
@@ -272,10 +307,76 @@ job_shellcheck() {
     export CI_SHELLCHECK_BIN_DIR="${HOME}/.cache/repository-helpers/bin"
     export PATH="${CI_SHELLCHECK_BIN_DIR}:${PATH}"
     ci_shellcheck_ensure
+    # Per-file reuse (#1027): shellcheck judges a file by its own text and the pinned version, so a file whose
+    # recorded pass still matches is not checked again. A failing run records nothing and drops nothing.
+    local -a todo=() keys=() all_keys=()
+    local f key sc_status
+    sc_ver="$(runner_exec_stdout "pre-pr shellcheck version" --probe -- shellcheck --version)" || sc_ver=''
+    sc_ver="${sc_ver#*version: }"
+    sc_ver="${sc_ver%%$'\n'*}"
+    sc_checker="$(ppjc_file_hashes "${script_dir}/../lib/ci-shellcheck" "${script_dir}/../lib/ci-shellcheck-policy" \
+      "${script_dir}/pre-pr-checks")"
+    sc_env="$(ppjc_env_lines SHELLCHECK_VERSION 'CI_SHELLCHECK_*')"$'\n'"$(prec_user_shellcheckrc_hash)"$'\n'"sc=${sc_ver}"
+    ppjc_context "$check_root" >/dev/null || true
+    for f in "${files[@]}"; do
+      if file_pass_key key "$f" "$sc_checker" "$sc_env"; then
+        all_keys+=("$key")
+        if ! ppjc_forced shellcheck && ppjc_hit "$check_root" "shellcheck:${f#"${check_root}"/}" "$key"; then
+          continue
+        fi
+        keys+=("$key")
+      else
+        keys+=('')
+      fi
+      todo+=("$f")
+    done
+    if (( ${#todo[@]} == 0 )); then
+      ppjc_note_reused shellcheck "$(ppjc_sha "${all_keys[@]}")"
+      exit 0
+    fi
     # Match .github/workflows/ci.yml severity (no suppressions) for helpers-style.
-    run_command "pre-pr shellcheck" shellcheck -S info "${files[@]}"
+    # run_command returns its status; under `|| rc=$?` set -e is off, so stop here before anything is recorded.
+    sc_status=0
+    run_command "pre-pr shellcheck" shellcheck -S info "${todo[@]}" || sc_status=$?
+    if (( sc_status != 0 )); then
+      # a failed run does not say which file failed: drop every record of the files it checked
+      for f in "${todo[@]}"; do ppjc_forget "$check_root" "shellcheck:${f#"${check_root}"/}"; done
+      exit "$sc_status"
+    fi
+    # re-read the files and store a pass only for a file whose key is unchanged since it was computed
+    ppjc_manifest_reset
+    for i in "${!todo[@]}"; do
+      [[ -n "${keys[$i]}" ]] || continue
+      if file_pass_key key "${todo[$i]}" "$sc_checker" "$sc_env" && [[ "$key" == "${keys[$i]}" ]]; then
+        ppjc_store "$check_root" "shellcheck:${todo[$i]#"${check_root}"/}" "${keys[$i]}"
+      fi
+    done
   ) || rc=$?
   return "$rc"
+}
+
+# file_pass_key <out-var> <abs-path> <checker> <env> — the key of one file's shellcheck pass: its content and mode, the
+# pinned shellcheck version and the checker. Non-zero when the tree cannot be read (the file is then checked).
+file_pass_key() {
+  local -n _sfk_out=$1
+  local -r abs="$2" checker="$3" env_text="$4"
+  local -r rel="${abs#"${check_root}"/}"
+
+  _sfk_out=''
+  ppjc_enabled || return 1
+  ppjc_manifest_load "$check_root" || return 1
+  # A file is judged together with the files it sources (SC2154 depends on what they assign), so every
+  # other checked file whose base name this one mentions is part of its key
+  local -a deps=("$rel")
+  local other tok
+  local -A toks=()
+  while IFS= read -r tok; do toks["$tok"]=1; done < <(grep -oE '[A-Za-z0-9._-]+' "$abs" 2>/dev/null | LC_ALL=C sort -u)
+  for other in "${files[@]}"; do
+    [[ "$other" != "$abs" && -n "${toks[${other##*/}]+x}" ]] && deps+=("${other#"${check_root}"/}")
+  done
+  _sfk_out="$({ ppjc_inputs_for "${deps[@]}"; ppjc_inputs_matching '(^|/)\.?shellcheckrc$'; } | ppjc_key "shellcheck:${rel}" "$check_root" "$checker" "$env_text")" \
+    || return 1
+  [[ -n "$_sfk_out" ]]
 }
 
 job_actionlint() {
@@ -325,7 +426,7 @@ job_all_tests() {
   # TMPDIR is disposable per gate; the layout (and a failing test's kept artifacts) lives under the real one.
   layout_tmpdir="${TMPDIR:-/tmp}"
   TMP_LAYOUT_TMPDIR="$layout_tmpdir" TMPDIR="$prec_pr_test_isolate_dir" \
-    "$BASH" "${script_dir}/run-tests" --dir "$check_root" --jobs "$test_jobs"
+    "$BASH" "${script_dir}/run-tests" --dir "$check_root" --jobs "$test_jobs" --reuse
 }
 
 # PRE_PR_CHECKS_JOBS: unset means every planned job starts at once; otherwise a positive integer of at most
@@ -350,32 +451,38 @@ start_planned_parallel_checks() {
 
   for job in "${prec_planned_jobs[@]+"${prec_planned_jobs[@]}"}"; do
     case "$job" in
-      bash-n) start_parallel_job 'bash-n' job_bash_n ;;
-      shellcheck) start_parallel_job 'shellcheck' job_shellcheck ;;
-      actionlint) start_parallel_job 'actionlint' job_actionlint ;;
-      tests) start_parallel_job 'tests' job_all_tests ;;
-      python-static) start_parallel_job 'python-static' prec_run_python_static "$check_root" ;;
-      pytest-hermetic) start_parallel_job 'pytest-hermetic' prec_run_pytest_hermetic "$check_root" ;;
-      ts-web) start_parallel_job 'ts-web' prec_run_ts_web "$check_root" ;;
-      ts-root) start_parallel_job 'ts-root' prec_run_ts_root "$check_root" ;;
-      cargo-fmt) start_parallel_job 'cargo-fmt' prec_run_cargo_fmt "$check_root" ;;
-      cargo-clippy) start_parallel_job 'cargo-clippy' prec_run_cargo_clippy "$check_root" ;;
-      e2e-smoke) start_parallel_job 'e2e-smoke' prec_run_e2e_smoke "$check_root" ;;
-      repo-practices-lint) start_parallel_job 'repo-practices-lint' prec_run_repo_practices_lint "$check_root" ;;
-      markdown-wrap) start_parallel_job 'markdown-wrap' prec_run_markdown_wrap "$check_root" ;;
-      secret-scan) start_parallel_job 'secret-scan' prec_run_secret_scan "$check_root" ;;
-      desloppify) start_parallel_job 'desloppify' prec_run_desloppify "$check_root" ;;
-      verified-commits) start_parallel_job 'verified-commits' prec_run_verified_commits "$check_root" ;;
-      coderabbit-cli) start_parallel_job 'coderabbit-cli' prec_run_coderabbit_cli "$check_root" ;;
-      model-review) start_parallel_job 'model-review' prec_run_model_review "$check_root" ;;
+      bash-n) start_cached_job 'bash-n' job_bash_n ;;
+      shellcheck) start_cached_job 'shellcheck' job_shellcheck ;;
+      actionlint) start_cached_job 'actionlint' job_actionlint ;;
+      tests) start_cached_job 'tests' job_all_tests ;;
+      python-static) start_cached_job 'python-static' prec_run_python_static "$check_root" ;;
+      pytest-hermetic) start_cached_job 'pytest-hermetic' prec_run_pytest_hermetic "$check_root" ;;
+      ts-web) start_cached_job 'ts-web' prec_run_ts_web "$check_root" ;;
+      ts-root) start_cached_job 'ts-root' prec_run_ts_root "$check_root" ;;
+      cargo-fmt) start_cached_job 'cargo-fmt' prec_run_cargo_fmt "$check_root" ;;
+      cargo-clippy) start_cached_job 'cargo-clippy' prec_run_cargo_clippy "$check_root" ;;
+      e2e-smoke) start_cached_job 'e2e-smoke' prec_run_e2e_smoke "$check_root" ;;
+      repo-practices-lint) start_cached_job 'repo-practices-lint' prec_run_repo_practices_lint "$check_root" ;;
+      markdown-wrap) start_cached_job 'markdown-wrap' prec_run_markdown_wrap "$check_root" ;;
+      secret-scan) start_cached_job 'secret-scan' prec_run_secret_scan "$check_root" ;;
+      desloppify) start_cached_job 'desloppify' prec_run_desloppify "$check_root" ;;
+      verified-commits) start_cached_job 'verified-commits' prec_run_verified_commits "$check_root" ;;
+      coderabbit-cli) start_cached_job 'coderabbit-cli' prec_run_coderabbit_cli "$check_root" ;;
+      model-review) start_cached_job 'model-review' prec_run_model_review "$check_root" ;;
       *)
         die "Unknown planned job: ${job}"
         ;;
     esac
   done
 
+  if (( prec_pr_reused_count > 0 )); then
+    log_step "reused ${prec_pr_reused_count} job(s) with a recorded pass for unchanged inputs (--force reruns them)"
+  fi
+
   if [[ "$prec_pr_job_count" -eq 0 ]]; then
-    log_step 'No planned jobs (nothing to run)'
+    if (( prec_pr_reused_count == 0 )); then
+      log_step 'No planned jobs (nothing to run)'
+    fi
     return 0
   fi
   log_step "Running ${prec_pr_job_count} checks in parallel (test files in parallel, isolated TMPDIR)…"
@@ -465,6 +572,11 @@ parse_args() {
         ;;
       --fix)
         prec_pr_format_apply=1
+        shift
+        ;;
+      --force)
+        # Rerun every job: ignore the recorded passes (a passing job still records its new pass).
+        export PRE_PR_CHECKS_FORCE_RERUN=1
         shift
         ;;
       *)

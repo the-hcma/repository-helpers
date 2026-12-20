@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+# Tests for the pass reuse beyond the gate's own jobs (#1027): per-file shellcheck, a verified commit id, a clean
+# secret scan and a per-repository audit.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+helpers_dir="$(cd "${script_dir}/.." && pwd)"
+readonly helpers_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+# an inherited repository-location variable would point the fixtures' git calls at the caller's repository
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE GIT_CEILING_DIRECTORIES
+test_init
+
+work_dir="$(mktemp -d)"
+readonly work_dir
+trap 'rm -rf "${work_dir}"' EXIT
+
+export PRE_PR_CHECKS_CACHE_DIR="${work_dir}/cache"
+unset PRE_PR_CHECKS_JOB_CACHE PRE_PR_CHECKS_FORCE PRE_PR_CHECKS_FORCE_RERUN SECRET_AUDIT_REUSE_TTL_S GITHUB_REPO_LINT_REUSE_TTL_S
+export PRE_PR_CHECKS_SKIP='model-review,coderabbit-cli,actionlint'
+
+# shellcheck disable=SC1091
+source "${helpers_dir}/scripts/lib/runner-bootstrap"
+# shellcheck disable=SC1091
+source "${helpers_dir}/scripts/lib/pre-pr-job-cache"
+
+git_fixture() {
+  mkdir -p "$1"
+  (
+    cd "$1"
+    git init -q --initial-branch=main
+    git config user.email 'test@example.com'
+    git config user.name 'Test'
+    git config commit.gpgsign false
+  )
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+printf '\n=== shellcheck: a file with a recorded pass is not checked again ===\n'
+pinned="$(sed --quiet "s/^ci_shellcheck_version='\\([0-9.]*\\)'.*/\\1/p" "${helpers_dir}/scripts/lib/ci-shellcheck" | head --lines=1)"
+fake_bin="${work_dir}/fake-bin"
+mkdir -p "$fake_bin"
+cat >"${fake_bin}/shellcheck" <<STUB
+#!/usr/bin/env bash
+if [[ "\${1:-}" == --version ]]; then
+  printf 'ShellCheck - shell script analysis tool\nversion: ${pinned}\n'
+  exit 0
+fi
+printf '%s\n' "\$*" >>"\${COUNTER_DIR}/shellcheck-calls"
+exit 0
+STUB
+chmod +x "${fake_bin}/shellcheck"
+# the gate installs and finds its pinned shellcheck under $HOME/.cache/repository-helpers/bin
+fake_home="${work_dir}/home"
+mkdir -p "${fake_home}/.cache/repository-helpers/bin"
+cp "${fake_bin}/shellcheck" "${fake_home}/.cache/repository-helpers/bin/shellcheck"
+export COUNTER_DIR="${work_dir}/counters"
+mkdir -p "$COUNTER_DIR"
+
+sc_primary="${work_dir}/sc-primary"
+git_fixture "$sc_primary"
+mkdir -p "${sc_primary}/scripts/dev"
+printf '#!/usr/bin/env bash\ntrue\n' >"${sc_primary}/scripts/dev/pre-pr-checks"
+printf '#!/usr/bin/env bash\necho a\n' >"${sc_primary}/scripts/alpha"
+printf '#!/usr/bin/env bash\necho b\n' >"${sc_primary}/scripts/beta"
+(cd "$sc_primary" && git add -A && git commit -q -m init)
+sc_wt="${work_dir}/sc-wt"
+(cd "$sc_primary" && git worktree add -q -b feature "$sc_wt")
+calls="${COUNTER_DIR}/shellcheck-calls"
+# run_gate_sc: runs the gate with a fake shellcheck as the cached binary.
+run_gate_sc() {
+  gate_rc=0
+  gate_out="$(cd "$sc_wt" && HOME="$fake_home" PATH="${fake_bin}:${PATH}" \
+    bash "${helpers_dir}/scripts/dev/pre-pr-checks" 2>&1)" || gate_rc=$?
+}
+run_gate_sc
+assert_contains 'the first gate passes' "rc=${gate_rc}" 'rc=0'
+assert_contains 'the first run checks alpha' "$(cat "$calls")" 'scripts/alpha'
+assert_contains 'the first run checks beta' "$(cat "$calls")" 'scripts/beta'
+: >"$calls"
+printf '#!/usr/bin/env bash\necho b, edited\n' >"${sc_wt}/scripts/beta"
+run_gate_sc
+assert_contains 'the gate passes after one file changed' "rc=${gate_rc}" 'rc=0'
+assert_contains 'only the changed file is checked' "$(cat "$calls")" 'scripts/beta'
+assert_not_contains 'the unchanged file is not checked again' "$(cat "$calls")" 'scripts/alpha'
+: >"$calls"
+run_gate_sc
+assert_contains 'an unchanged tree reuses the whole job' "$gate_out" 'PRE_PR_JOB_REUSED job=shellcheck'
+assert_contains 'no shellcheck process ran for it' "calls=$(wc -c <"$calls" | tr -d ' ')" 'calls=0'
+: >"$calls"
+PRE_PR_CHECKS_FORCE_RERUN=1 run_gate_sc
+assert_contains 'a force flag checks every file' "$(cat "$calls")" 'scripts/alpha'
+# an rc file anywhere in the tree (shellcheck reads the nearest one) changes every file's verdict
+run_gate_sc
+: >"$calls"
+printf 'disable=SC2034\n' >"${sc_wt}/scripts/.shellcheckrc"
+run_gate_sc
+assert_contains 'a new rc file in a subdirectory rechecks alpha' "$(cat "$calls")" 'scripts/alpha'
+: >"$calls"
+run_gate_sc
+assert_contains 'an unchanged rc file leaves the files reused' "calls=$(wc -c <"$calls" | tr -d ' ')" 'calls=0'
+# a failing shellcheck run fails the gate, records nothing and is checked again next time
+printf '#!/usr/bin/env bash\necho b, broken\n' >"${sc_wt}/scripts/beta"
+sed -i "s/^exit 0\$/exit \"\${STUB_SC_RC:-0}\"/" "${fake_home}/.cache/repository-helpers/bin/shellcheck"
+: >"$calls"
+STUB_SC_RC=1 run_gate_sc
+assert_contains 'a failing shellcheck fails the gate' "rc=${gate_rc}" 'rc=1'
+: >"$calls"
+run_gate_sc
+assert_contains 'the files of a failed run are checked again, not reused' "$(cat "$calls")" 'scripts/beta'
+assert_contains 'the gate passes once shellcheck passes' "rc=${gate_rc}" 'rc=0'
+
+# ---------------------------------------------------------------------------------------------------------------
+printf '\n=== verified-commits: a verified commit id is not asked about again ===\n'
+sha_a='1111111111111111111111111111111111111111'
+sha_b='2222222222222222222222222222222222222222'
+ppjc_fact_hit github-verified the-hcma/x "$sha_a" && before=yes || before=no
+assert_contains 'nothing is recorded before GitHub says verified' "hit=${before}" 'hit=no'
+ppjc_fact_store github-verified the-hcma/x "$sha_a"
+ppjc_fact_hit github-verified the-hcma/x "$sha_a" && after=yes || after=no
+assert_contains 'a recorded commit id is reused' "hit=${after}" 'hit=yes'
+ppjc_fact_hit github-verified the-hcma/x "$sha_b" && other=yes || other=no
+assert_contains 'another commit id is not' "hit=${other}" 'hit=no'
+ppjc_fact_hit github-verified the-hcma/y "$sha_a" && repo=yes || repo=no
+assert_contains 'the same id in another repository is not' "hit=${repo}" 'hit=no'
+PRE_PR_CHECKS_FORCE=verified-commits ppjc_fact_hit github-verified the-hcma/x "$sha_a" && forced_named_hit=yes || forced_named_hit=no
+assert_contains 'PRE_PR_CHECKS_FORCE=verified-commits asks GitHub again' "hit=${forced_named_hit}" 'hit=no'
+PRE_PR_CHECKS_FORCE_RERUN=1 ppjc_fact_hit github-verified the-hcma/x "$sha_a" && forced_hit=yes || forced_hit=no
+assert_contains 'a force flag asks GitHub again' "hit=${forced_hit}" 'hit=no'
+ppjc_fact_store github-verified the-hcma/x 'not-a-commit-id'
+ppjc_fact_hit github-verified the-hcma/x 'not-a-commit-id' && unsafe=yes || unsafe=no
+assert_contains 'an id that is not a commit hash is never recorded' "hit=${unsafe}" 'hit=no'
+vc_lib="${helpers_dir}/scripts/lib/pre-pr-verified-commits"
+if awk '/ppjc_fact_hit/ {hit=NR} /gh api/ {api=NR} END {exit !(hit && api && hit < api)}' "$vc_lib" \
+  && grep -q "ppjc_fact_store 'github-verified'" "$vc_lib"; then
+  pass_case 'verified-commits consults the record before it calls GitHub and records a verified id'
+else
+  fail_case 'verified-commits consults the record before it calls GitHub and records a verified id'
+fi
+
+# ---------------------------------------------------------------------------------------------------------------
+printf '\n=== secret-audit: a clean scan is reused while every ref, the scanner and the settings are unchanged ===\n'
+# shellcheck disable=SC1091
+source "${helpers_dir}/scripts/lib/secret-audit"
+sa_repo="${work_dir}/sa-repo"
+git_fixture "$sa_repo"
+printf 'one\n' >"${sa_repo}/f"
+(cd "$sa_repo" && git add -A && git commit -q -m one)
+th_bin="${work_dir}/th-bin"
+mkdir -p "$th_bin"
+cat >"${th_bin}/trufflehog" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == --version ]]; then
+  [[ -z "${STUB_TH_NO_VERSION:-}" ]] || exit 1
+  echo "trufflehog ${STUB_TH_VERSION:-3.0.0}"
+  exit 0
+fi
+printf x >>"${COUNTER_DIR}/trufflehog"
+exit "${STUB_TH_RC:-0}"
+STUB
+chmod +x "${th_bin}/trufflehog"
+export PATH="${th_bin}:${PATH}"
+# sa_scan — one scan; leaves its stderr in sa_out and its status in sa_rc. Reuse is announced on stderr.
+sa_scan() {
+  sa_rc=0
+  sa_out="$(secret_audit_run_git_scan "$sa_repo" 'verified,unknown' 2>&1)" || sa_rc=$?
+}
+th_runs() { if [[ -f "${COUNTER_DIR}/trufflehog" ]]; then wc -c <"${COUNTER_DIR}/trufflehog" | tr -d ' '; else printf 0; fi; }
+sa_scan
+assert_contains 'the first scan runs trufflehog' "runs=$(th_runs)" 'runs=1'
+sa_scan
+assert_contains 'an unchanged repository reuses the clean scan' "$sa_out" 'NOTE: SECRET_AUDIT_CLEAN_REUSED'
+assert_contains 'trufflehog did not run again' "runs=$(th_runs)" 'runs=1'
+assert_contains 'the reuse is a pass' "rc=${sa_rc}" 'rc=0'
+(cd "$sa_repo" && printf 'two\n' >f && git commit -q -am two)
+sa_scan
+assert_contains 'a new commit is scanned' "runs=$(th_runs)" 'runs=2'
+(cd "$sa_repo" && git branch other)
+sa_scan
+assert_contains 'a new ref is scanned: the scan reads every ref' "runs=$(th_runs)" 'runs=3'
+STUB_TH_VERSION=3.1.0 sa_scan
+assert_contains 'a new scanner version is scanned' "runs=$(th_runs)" 'runs=4'
+STUB_TH_VERSION=3.1.0 sa_scan
+assert_contains 'the next run with that version reuses it' "runs=$(th_runs)" 'runs=4'
+STUB_TH_VERSION=3.1.0 SECRET_AUDIT_REUSE_TTL_S=0 sa_scan
+assert_contains 'a TTL of 0 turns reuse off' "runs=$(th_runs)" 'runs=5'
+before_runs="$(th_runs)"
+(cd "$sa_repo" && printf 'three\n' >f && git commit -q -am three)
+STUB_TH_RC=2 sa_scan
+assert_contains 'a failing scan fails' "rc=${sa_rc}" 'rc=2'
+STUB_TH_RC=2 sa_scan
+assert_contains 'a failed scan is not recorded, so it runs again' "runs=$(( $(th_runs) - before_runs ))" 'runs=2'
+printf '%s %s\n' "$(secret_audit_clean_key "$sa_repo" 'verified,unknown' trufflehog --no-update git "file://${sa_repo}" --results=verified,unknown --fail)" \
+  "$(( EPOCHSECONDS - 700000 ))" >"$(secret_audit_clean_record "$sa_repo")"
+sa_scan
+assert_contains 'a record older than the TTL is scanned again' "runs=$(( $(th_runs) - before_runs ))" 'runs=3'
+
+# a key that cannot be built still scans, and must not leave the older clean record standing
+sa_scan
+sa_scan
+assert_contains 'a clean record exists before the key fails' "$sa_out" 'NOTE: SECRET_AUDIT_CLEAN_REUSED'
+before_runs="$(th_runs)"
+STUB_TH_NO_VERSION=1 sa_scan
+assert_contains 'a scan whose key cannot be built still runs' "runs=$(( $(th_runs) - before_runs ))" 'runs=1'
+sa_scan
+assert_contains 'the older clean record did not survive the unkeyed scan' "runs=$(( $(th_runs) - before_runs ))" 'runs=2'
+
+# a staged but uncommitted change is read by the scan, so it is part of the key
+sa_scan
+before_runs="$(th_runs)"
+sa_scan
+assert_contains 'the unchanged index is reused first' "runs=$(( $(th_runs) - before_runs ))" 'runs=0'
+(cd "$sa_repo" && printf 'staged secret\n' >staged-file && git add staged-file)
+sa_scan
+assert_contains 'a staged change is scanned, not reused' "runs=$(( $(th_runs) - before_runs ))" 'runs=1'
+# an invalid knob is an error, not a silent miss
+SECRET_AUDIT_REUSE_TTL_S=soon sa_scan
+assert_contains 'an invalid SECRET_AUDIT_REUSE_TTL_S fails the scan' "rc=${sa_rc}" 'rc=2'
+assert_contains 'the invalid value is named' "$sa_out" 'SECRET_AUDIT_REUSE_TTL_S must be a non-negative integer'
+
+# ---------------------------------------------------------------------------------------------------------------
+printf '\n=== github-repo-lint: a repository whose audit passed is not audited again within the TTL ===\n'
+# shellcheck disable=SC1091
+source "${helpers_dir}/scripts/lib/repo-practices"
+audit_runs=0
+audit_rc=0
+audit_warn=0
+audit_suggest=0
+rp_check_one_repo() {
+  audit_runs=$(( audit_runs + 1 ))
+  rp_warn_count=$(( rp_warn_count + audit_warn ))
+  rp_suggest_count=$(( rp_suggest_count + audit_suggest ))
+  return "$audit_rc"
+}
+# audit <slug> — leaves its stderr in audit_out and its status in audit_status (no subshell: the count must persist).
+audit() {
+  audit_status=0
+  audit_out_file="${work_dir}/audit.err"
+  rp_check_one_repo_reusing "$1" 2>"$audit_out_file" || audit_status=$?
+  audit_out="$(cat "$audit_out_file")"
+}
+audit the-hcma/one
+assert_contains 'the first audit runs' "runs=${audit_runs}" 'runs=1'
+audit the-hcma/one
+assert_contains 'the second audit of that repository is reused' "$audit_out" 'NOTE: REPO_LINT_REUSED repo=the-hcma/one'
+assert_contains 'it did not audit again' "runs=${audit_runs}" 'runs=1'
+assert_contains 'the reuse is a pass' "rc=${audit_status}" 'rc=0'
+audit the-hcma/two
+assert_contains 'another repository is audited' "runs=${audit_runs}" 'runs=2'
+rp_suggest=1
+audit the-hcma/one
+assert_contains 'a changed audit mode misses the record' "runs=${audit_runs}" 'runs=3'
+rp_suggest=0
+GITHUB_REPO_LINT_REUSE_TTL_S=0 audit the-hcma/one
+assert_contains 'a TTL of 0 audits' "runs=${audit_runs}" 'runs=4'
+rp_apply_fix=1
+audit the-hcma/one
+assert_contains '--apply-fix always audits' "runs=${audit_runs}" 'runs=5'
+rp_apply_fix=0
+audit_rc=1
+audit the-hcma/three
+assert_contains 'a failing audit fails' "rc=${audit_status}" 'rc=1'
+audit the-hcma/three
+assert_contains 'a failed audit is not recorded, so it audits again' "runs=${audit_runs}" 'runs=7'
+audit_rc=0
+audit_warn=1
+audit the-hcma/four
+audit the-hcma/four
+assert_contains 'an audit that warned is not recorded' "runs=${audit_runs}" 'runs=9'
+audit_warn=0
+PRE_PR_CHECKS_FORCE_RERUN=1 audit the-hcma/one
+assert_contains 'a force flag audits a reused repository' "runs=${audit_runs}" 'runs=10'
+
+
+printf '\n=== repo audit: an audit that printed a suggestion is not reused, so the hint is never dropped ===\n'
+audit_suggest=1
+audit the-hcma/hinted
+runs_after_first="$audit_runs"
+audit the-hcma/hinted
+assert_contains 'a repository with a suggestion is audited again' "runs=$(( audit_runs - runs_after_first ))" 'runs=1'
+if [[ "$audit_out" != *REPO_LINT_REUSED* ]]; then pass_case 'the second audit of a repository with a suggestion is not reused'; else fail_case 'the second audit of a repository with a suggestion is not reused'; fi
+audit_suggest=0
+
+printf '\n=== repo audit: an invalid reuse TTL is an error ===\n'
+inv_rc=0
+inv_out="$(GITHUB_REPO_LINT_REUSE_TTL_S=soon rp_check_one_repo_reusing the-hcma/one 2>&1)" || inv_rc=$?
+assert_contains 'an invalid GITHUB_REPO_LINT_REUSE_TTL_S exits non-zero' "rc=${inv_rc}" 'rc=1'
+assert_contains 'the invalid value is named' "$inv_out" 'GITHUB_REPO_LINT_REUSE_TTL_S must be a non-negative integer'
+printf '\n=== repo audit: a SKIP line is output a reuse would drop, so it is not recorded ===\n'
+rp_check_one_repo() { audit_runs=$(( audit_runs + 1 )); rp_log_plan_skip the-hcma/skipped 'ruleset'; return 0; }
+audit the-hcma/skipped
+runs_after_first="$audit_runs"
+audit the-hcma/skipped
+assert_contains 'an audit that printed a plan-limit SKIP is audited again' "runs=$(( audit_runs - runs_after_first ))" 'runs=1'
+assert_contains 'the SKIP line is printed again' "$audit_out" 'SKIP: the-hcma/skipped'
+
+printf '\n=== review fixes: branch moves, damaged fact markers, forced audits ===\n'
+ctx_repo="${work_dir}/ctx-repo"
+git_fixture "$ctx_repo"
+(cd "$ctx_repo" && git commit -q --allow-empty -m init)
+# warm the cache in this shell: a call inside $(...) would leave it cold for the next one
+ppjc_context "$ctx_repo" >/dev/null
+ctx_main="$(ppjc_context "$ctx_repo")"
+(cd "$ctx_repo" && git checkout -q -b moved-branch)
+ctx_moved="$(ppjc_context "$ctx_repo")"
+if [[ "$ctx_main" != "$ctx_moved" && "$ctx_moved" == *moved-branch ]]; then pass_case 'the context follows a branch switch in the same process'; else fail_case 'the context follows a branch switch in the same process'; fi
+fact_file="$(ppjc_fact_file github-verified the-hcma/damaged "$sha_a")"
+ppjc_fact_store github-verified the-hcma/damaged "$sha_a"
+ppjc_fact_hit github-verified the-hcma/damaged "$sha_a" && intact=yes || intact=no
+assert_contains 'a fact marker written whole is a hit' "hit=${intact}" 'hit=yes'
+: >"$fact_file"
+ppjc_fact_hit github-verified the-hcma/damaged "$sha_a" && damaged=yes || damaged=no
+assert_contains 'an empty fact marker is no proof' "hit=${damaged}" 'hit=no'
+leftover="$(find "${fact_file%/*}" -name '*.tmp.*' | wc -l | tr -d ' ')"
+assert_contains 'storing a fact leaves no temporary file' "tmp=${leftover}" 'tmp=0'
+PRE_PR_CHECKS_FORCE=repo-practices-lint ppjc_forced repo-practices-lint && forced_lint=yes || forced_lint=no
+assert_contains 'PRE_PR_CHECKS_FORCE names the repo audit' "forced=${forced_lint}" 'forced=yes'
+
+test_summary

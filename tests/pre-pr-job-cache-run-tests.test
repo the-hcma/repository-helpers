@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Tests for scripts/dev/run-tests --reuse (#1027): a passing test file is reused while it and the sources it reads are
+# unchanged. Split from tests/pre-pr-job-cache.test so each file stays under the 60s budget.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+helpers_dir="$(cd "${script_dir}/.." && pwd)"
+readonly helpers_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+# an inherited repository-location variable would point the fixtures' git calls at the caller's repository
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE GIT_CEILING_DIRECTORIES
+test_init
+
+run_tests="${helpers_dir}/scripts/dev/run-tests"
+readonly run_tests
+
+work_dir="$(mktemp -d)"
+readonly work_dir
+trap 'rm -rf "${work_dir}"' EXIT
+
+export PRE_PR_CHECKS_CACHE_DIR="${work_dir}/cache"
+unset PRE_PR_CHECKS_FORCE PRE_PR_CHECKS_FORCE_RERUN PRE_PR_CHECKS_JOB_CACHE
+
+# git_fixture <dir> — a repository with one commit on main.
+git_fixture() {
+  mkdir -p "$1"
+  (
+    cd "$1"
+    git init -q --initial-branch=main
+    git config user.email 'test@example.com'
+    git config user.name 'Test'
+    git config commit.gpgsign false
+  )
+}
+
+# shellcheck disable=SC1091
+source "${helpers_dir}/scripts/lib/runner-bootstrap"
+# shellcheck disable=SC1091
+source "${helpers_dir}/scripts/lib/pre-pr-job-cache"
+
+export COUNTER_DIR="${work_dir}/counters"
+mkdir -p "$COUNTER_DIR"
+# count <job> — how many times the stub test ran.
+count() { if [[ -f "${COUNTER_DIR}/$1" ]]; then wc -c <"${COUNTER_DIR}/$1" | tr -d ' '; else printf 0; fi; }
+
+# ---------------------------------------------------------------------------------------------------------------
+printf '\n=== run-tests --reuse: a passing test file is reused while it and its sources are unchanged ===\n'
+rt_repo="${work_dir}/rt-repo"
+git_fixture "$rt_repo"
+mkdir -p "${rt_repo}/tests" "${rt_repo}/scripts/lib"
+printf 'alpha\n' >"${rt_repo}/scripts/lib/alpha-lib"
+printf 'beta\n' >"${rt_repo}/scripts/lib/beta-lib"
+# a.test reads alpha-lib, b.test reads beta-lib, c.test enumerates scripts/* so it cannot name what it reads
+cat >"${rt_repo}/tests/a.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/a"
+cat "$(dirname "${BASH_SOURCE[0]}")/../scripts/lib/alpha-lib" >/dev/null
+STUB
+cat >"${rt_repo}/tests/b.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/b"
+cat "$(dirname "${BASH_SOURCE[0]}")/../scripts/lib/beta-lib" >/dev/null
+[[ "${STUB_FAIL_B:-0}" != 1 ]] || exit 1
+STUB
+cat >"${rt_repo}/tests/c.test" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/c"
+for f in "$(dirname "${BASH_SOURCE[0]}")"/../scripts/*; do :; done
+STUB
+(cd "$rt_repo" && git add -A && git commit -q -m init)
+
+# rt — run-tests over the fixture with reuse; leaves its output in rt_out and its status in rt_rc.
+rt() {
+  rt_rc=0
+  rt_out="$(TMPDIR="${work_dir}/rt-tmp" "$BASH" "$run_tests" --dir "$rt_repo" --reuse 2>&1)" || rt_rc=$?
+}
+mkdir -p "${work_dir}/rt-tmp"
+rm -f "${COUNTER_DIR}/a" "${COUNTER_DIR}/b" "${COUNTER_DIR}/c"
+rt
+assert_contains 'the first run passes every file' "rc=${rt_rc}" 'rc=0'
+assert_contains 'the first run executed a.test' "runs=$(count a)" 'runs=1'
+rt
+assert_contains 'the second run passes' "rc=${rt_rc}" 'rc=0'
+assert_contains 'the second run reuses a.test and names its hash' "$rt_out" 'PRE_PR_JOB_REUSED job=tests/a.test key='
+assert_contains 'the second run reports the reused file as a pass' "$rt_out" '[PASS] tests/a.test (reused'
+assert_contains 'the second run did not rerun a.test' "runs=$(count a)" 'runs=1'
+assert_contains 'the second run did not rerun b.test' "runs=$(count b)" 'runs=1'
+assert_contains 'the second run did not rerun c.test' "runs=$(count c)" 'runs=1'
+
+printf 'alpha, edited\n' >"${rt_repo}/scripts/lib/alpha-lib"
+rt
+assert_contains 'a source only a.test reads reruns a.test' "runs=$(count a)" 'runs=2'
+assert_contains 'b.test did not read it and is reused' "runs=$(count b)" 'runs=1'
+assert_contains 'c.test cannot name its sources and hashes the tree, so it reran' "runs=$(count c)" 'runs=2'
+printf 'unrelated\n' >"${rt_repo}/NOTES.md"
+rt
+assert_contains 'an unrelated file leaves a.test reused' "runs=$(count a)" 'runs=2'
+assert_contains 'an unrelated file leaves b.test reused' "runs=$(count b)" 'runs=1'
+assert_contains 'an unrelated file reruns the test that hashes the tree' "runs=$(count c)" 'runs=3'
+
+printf '\n=== run-tests --reuse: a failed file is not reused, a force flag and no flag rerun everything ===\n'
+printf 'beta, edited\n' >"${rt_repo}/scripts/lib/beta-lib"
+STUB_FAIL_B=1 rt
+assert_contains 'a failing file fails the run' "rc=${rt_rc}" 'rc=1'
+assert_contains 'the failure is reported' "$rt_out" '[FAIL] tests/b.test'
+before_b="$(count b)"
+STUB_FAIL_B=1 rt
+assert_contains 'the failing file runs again' "runs=$(( $(count b) - before_b ))" 'runs=1'
+assert_contains 'the run still fails' "rc=${rt_rc}" 'rc=1'
+rt
+assert_contains 'the run passes once the file passes' "rc=${rt_rc}" 'rc=0'
+before_a="$(count a)"
+PRE_PR_CHECKS_FORCE_RERUN=1 rt
+assert_contains 'the force flag reruns a reused file' "runs=$(( $(count a) - before_a ))" 'runs=1'
+before_a="$(count a)"
+plain_out="$(TMPDIR="${work_dir}/rt-tmp" "$BASH" "$run_tests" --dir "$rt_repo" 2>&1)"
+assert_contains 'without --reuse every file runs' "runs=$(( $(count a) - before_a ))" 'runs=1'
+assert_not_contains 'without --reuse nothing is reused' "$plain_out" 'PRE_PR_JOB_REUSED'
+
+test_summary

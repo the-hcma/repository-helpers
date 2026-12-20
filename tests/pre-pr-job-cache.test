@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# Tests for reusing a passing pre-PR job when the hash of its inputs is unchanged (#1027): the shared library, the
+# gate (scripts/dev/pre-pr-checks), scripts/dev/run-tests --reuse and scripts/dev/submit-stack.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+helpers_dir="$(cd "${script_dir}/.." && pwd)"
+readonly helpers_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+# an inherited repository-location variable would point the fixtures' git calls at the caller's repository
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE GIT_CEILING_DIRECTORIES
+test_init
+
+pre_pr_checks="${helpers_dir}/scripts/dev/pre-pr-checks"
+submit_stack="${helpers_dir}/scripts/dev/submit-stack"
+readonly pre_pr_checks submit_stack
+
+work_dir="$(mktemp -d)"
+readonly work_dir
+trap 'rm -rf "${work_dir}"' EXIT
+
+export PRE_PR_CHECKS_CACHE_DIR="${work_dir}/cache"
+# model-review and coderabbit-cli depend on the host's reviewers; they keep their own replay and are never reused.
+export PRE_PR_CHECKS_SKIP='model-review,coderabbit-cli'
+unset PRE_PR_CHECKS_FORCE PRE_PR_CHECKS_FORCE_RERUN PRE_PR_CHECKS_JOB_CACHE
+
+# git_fixture <dir> — a repository with one commit on main.
+git_fixture() {
+  mkdir -p "$1"
+  (
+    cd "$1"
+    git init -q --initial-branch=main
+    git config user.email 'test@example.com'
+    git config user.name 'Test'
+    git config commit.gpgsign false
+  )
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+printf '\n=== the library: a key covers the inputs, the checker, the environment, the branch and the job ===\n'
+# shellcheck disable=SC1091
+source "${helpers_dir}/scripts/lib/runner-bootstrap"
+# shellcheck disable=SC1091
+source "${helpers_dir}/scripts/lib/pre-pr-job-cache"
+
+lib_repo="${work_dir}/lib-repo"
+git_fixture "$lib_repo"
+printf 'one\n' >"${lib_repo}/a.txt"
+printf 'two\n' >"${lib_repo}/b.txt"
+(cd "$lib_repo" && git add -A && git commit -q -m init)
+
+# key_for <job> <checker> <env> <paths…> — a key over the named files of the lib repo.
+key_for() {
+  local -r job="$1" checker="$2" env_text="$3"
+  shift 3
+  ppjc_mf_root=''
+  ppjc_manifest_load "$lib_repo"
+  ppjc_inputs_for "$@" | ppjc_key "$job" "$lib_repo" "$checker" "$env_text"
+}
+base_key="$(key_for job-a 'checker-1' 'env-1' a.txt)"
+assert_contains 'the same inputs give the same key' "$(key_for job-a 'checker-1' 'env-1' a.txt)" "$base_key"
+assert_not_contains 'a different job gives another key' "$(key_for job-b 'checker-1' 'env-1' a.txt)" "$base_key"
+assert_not_contains 'a changed checker misses' "$(key_for job-a 'checker-2' 'env-1' a.txt)" "$base_key"
+assert_not_contains 'a changed environment misses' "$(key_for job-a 'checker-1' 'env-2' a.txt)" "$base_key"
+printf 'edited, not committed\n' >"${lib_repo}/b.txt"
+assert_contains 'an uncommitted edit of a file the job does not read keeps the key' \
+  "$(key_for job-a 'checker-1' 'env-1' a.txt)" "$base_key"
+printf 'edited, not committed\n' >"${lib_repo}/a.txt"
+assert_not_contains 'an uncommitted edit of a file the job reads misses' \
+  "$(key_for job-a 'checker-1' 'env-1' a.txt)" "$base_key"
+printf 'one\n' >"${lib_repo}/a.txt"
+printf 'new\n' >"${lib_repo}/untracked.txt"
+untracked_key="$(key_for job-a 'checker-1' 'env-1' untracked.txt)"
+printf 'newer\n' >"${lib_repo}/untracked.txt"
+assert_not_contains 'an untracked file is hashed by content' \
+  "$(key_for job-a 'checker-1' 'env-1' untracked.txt)" "$untracked_key"
+rm -f "${lib_repo}/untracked.txt"
+assert_contains 'a deleted input is part of the key' "$(ppjc_inputs_for gone.txt)" 'gone.txt missing'
+
+printf '\n=== the library: only a pass is recorded, per repository and branch ===\n'
+ppjc_hit "$lib_repo" job-a "$base_key" && hit_before=yes || hit_before=no
+assert_contains 'nothing is recorded before a pass' "hit=${hit_before}" 'hit=no'
+ppjc_store "$lib_repo" job-a "$base_key"
+ppjc_hit "$lib_repo" job-a "$base_key" && hit_after=yes || hit_after=no
+assert_contains 'a stored pass is reused under the same key' "hit=${hit_after}" 'hit=yes'
+ppjc_hit "$lib_repo" job-a 'another-key' && hit_other=yes || hit_other=no
+assert_contains 'a stored pass is not reused under another key' "hit=${hit_other}" 'hit=no'
+ppjc_hit "$lib_repo" job-b "$base_key" && hit_job=yes || hit_job=no
+assert_contains 'a stored pass is not reused by another job' "hit=${hit_job}" 'hit=no'
+(cd "$lib_repo" && git checkout -q -b other-branch)
+ppjc_hit "$lib_repo" job-a "$base_key" && hit_branch=yes || hit_branch=no
+assert_contains 'a stored pass is not reused on another branch' "hit=${hit_branch}" 'hit=no'
+(cd "$lib_repo" && git checkout -q main)
+ppjc_forget "$lib_repo" job-a
+ppjc_hit "$lib_repo" job-a "$base_key" && hit_forgotten=yes || hit_forgotten=no
+assert_contains 'a forgotten pass is not reused' "hit=${hit_forgotten}" 'hit=no'
+ppjc_store "$lib_repo" job-a "$base_key"
+ppjc_hit "$lib_repo" job-a "$base_key" 1000 && hit_ttl=yes || hit_ttl=no
+assert_contains 'a pass younger than its TTL is reused' "hit=${hit_ttl}" 'hit=yes'
+printf '%s %s job-a\n' "$base_key" "$(( EPOCHSECONDS - 100 ))" >"$(ppjc_record_file "$lib_repo" job-a)"
+ppjc_hit "$lib_repo" job-a "$base_key" 50 && hit_old=yes || hit_old=no
+assert_contains 'a pass older than its TTL is not reused' "hit=${hit_old}" 'hit=no'
+PRE_PR_CHECKS_FORCE=job-a ppjc_forced job-a && forced_named=yes || forced_named=no
+assert_contains 'PRE_PR_CHECKS_FORCE names a job to rerun' "forced=${forced_named}" 'forced=yes'
+PRE_PR_CHECKS_FORCE=job-a ppjc_forced job-b && forced_other=yes || forced_other=no
+assert_contains 'PRE_PR_CHECKS_FORCE does not force other jobs' "forced=${forced_other}" 'forced=no'
+PRE_PR_CHECKS_FORCE_RERUN=1 ppjc_forced job-b && forced_all=yes || forced_all=no
+assert_contains 'PRE_PR_CHECKS_FORCE_RERUN reruns every job' "forced=${forced_all}" 'forced=yes'
+
+# ---------------------------------------------------------------------------------------------------------------
+printf '\n=== the gate: an unchanged tree reuses every recorded pass ===\n'
+gate_primary="${work_dir}/gate-primary"
+git_fixture "$gate_primary"
+mkdir -p "${gate_primary}/.github/ci" "${gate_primary}/scripts"
+# Each wrapper counts its runs in $COUNTER_DIR; STUB_FAIL_<JOB>=1 fails it, STUB_SKIP_<JOB>=1 passes by skipping.
+cat >"${gate_primary}/.github/ci/shellcheck" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/shellcheck"
+[[ "${STUB_FAIL_SHELLCHECK:-0}" != 1 ]] || { echo "shellcheck stub failed" >&2; exit 1; }
+STUB
+cat >"${gate_primary}/.github/ci/desloppify" <<'STUB'
+#!/usr/bin/env bash
+printf x >>"${COUNTER_DIR}/desloppify"
+[[ "${STUB_FAIL_DESLOPPIFY:-0}" != 1 ]] || { echo "desloppify stub failed" >&2; exit 1; }
+[[ "${STUB_SKIP_DESLOPPIFY:-0}" != 1 ]] || echo "SKIPPED: nothing to scan"
+STUB
+printf '#!/usr/bin/env bash\necho hello\n' >"${gate_primary}/scripts/tool"
+printf 'readme\n' >"${gate_primary}/README.md"
+(cd "$gate_primary" && git add -A && git commit -q -m init)
+gate_wt="${work_dir}/gate-wt"
+(cd "$gate_primary" && git worktree add -q -b feature "$gate_wt")
+
+export COUNTER_DIR="${work_dir}/counters"
+mkdir -p "$COUNTER_DIR"
+# count <job> — how many times the stub wrapper ran.
+count() { if [[ -f "${COUNTER_DIR}/$1" ]]; then wc -c <"${COUNTER_DIR}/$1" | tr -d ' '; else printf 0; fi; }
+# gate [args…] — run the gate in the fixture worktree; leaves its output in gate_out and its status in gate_rc.
+gate() {
+  gate_rc=0
+  gate_out="$(cd "$gate_wt" && bash "$pre_pr_checks" "$@" 2>&1)" || gate_rc=$?
+}
+
+gate
+assert_contains 'the first run passes' "rc=${gate_rc}" 'rc=0'
+assert_contains 'the first run ends with the gate verdict' "$gate_out" 'pre-pr-checks passed'
+assert_not_contains 'the first run reuses nothing' "$gate_out" 'PRE_PR_JOB_REUSED'
+assert_contains 'the first run executed the shellcheck wrapper once' "runs=$(count shellcheck)" 'runs=1'
+assert_contains 'the first run executed the desloppify wrapper once' "runs=$(count desloppify)" 'runs=1'
+
+gate
+assert_contains 'the second run passes' "rc=${gate_rc}" 'rc=0'
+assert_contains 'the second run names the reused shellcheck pass and its hash' "$gate_out" \
+  'NOTE: PRE_PR_JOB_REUSED job=shellcheck key='
+assert_contains 'the second run names the reused desloppify pass and its hash' "$gate_out" \
+  'NOTE: PRE_PR_JOB_REUSED job=desloppify key='
+assert_contains 'the second run still ends with the gate verdict' "$gate_out" 'pre-pr-checks passed'
+assert_contains 'the second run did not rerun shellcheck' "runs=$(count shellcheck)" 'runs=1'
+assert_contains 'the second run did not rerun desloppify' "runs=$(count desloppify)" 'runs=1'
+
+printf '\n=== the gate: a consumer shellcheck wrapper picks its own files, so any change reruns it ===\n'
+printf 'readme, edited\n' >"${gate_wt}/README.md"
+gate
+assert_contains 'the run after a README edit passes' "rc=${gate_rc}" 'rc=0'
+assert_contains 'the whole-tree job desloppify reran' "runs=$(count desloppify)" 'runs=2'
+assert_contains 'the wrapper may check the README, so shellcheck reran too' "runs=$(count shellcheck)" 'runs=2'
+assert_not_contains 'a rerun job is not reported as reused' "$gate_out" 'PRE_PR_JOB_REUSED job=shellcheck'
+printf '#!/usr/bin/env bash\necho goodbye\n' >"${gate_wt}/scripts/tool"
+gate
+assert_contains 'an edit of a shell file reruns shellcheck' "runs=$(count shellcheck)" 'runs=3'
+printf 'untracked\n' >"${gate_wt}/scripts/new-tool"
+gate
+assert_contains 'an untracked shell file reruns shellcheck' "runs=$(count shellcheck)" 'runs=4'
+gate
+assert_contains 'an unchanged tree reuses the wrapper pass again' "$gate_out" 'PRE_PR_JOB_REUSED job=shellcheck'
+before="$(count shellcheck)"
+SHELLCHECK_VERSION=0.0.1 gate
+assert_contains 'a changed shellcheck pin reruns shellcheck' "runs=$(( $(count shellcheck) - before ))" 'runs=1'
+before="$(count shellcheck)"
+SHELLCHECK_VERSION=0.0.1 gate
+assert_contains 'an unchanged run with that pin reuses the pass' "runs=$(( $(count shellcheck) - before ))" 'runs=0'
+before_d="$(count desloppify)"
+before_s="$(count shellcheck)"
+gate --force
+assert_contains 'the force flag reruns shellcheck' "runs=$(( $(count shellcheck) - before_s ))" 'runs=1'
+assert_contains 'the force flag reruns desloppify' "runs=$(( $(count desloppify) - before_d ))" 'runs=1'
+assert_not_contains 'a forced run reuses nothing' "$gate_out" 'PRE_PR_JOB_REUSED'
+before_d="$(count desloppify)"
+PRE_PR_CHECKS_FORCE=desloppify gate
+assert_contains 'PRE_PR_CHECKS_FORCE=job reruns only that job' "runs=$(( $(count desloppify) - before_d ))" 'runs=1'
+assert_contains 'the other job is still reused' "$gate_out" 'PRE_PR_JOB_REUSED job=shellcheck'
+PRE_PR_CHECKS_FORCE=tests ppjc_forced tests && forced_tests=yes || forced_tests=no
+assert_contains 'PRE_PR_CHECKS_FORCE=tests forces the per-file test reuse too' "forced=${forced_tests}" 'forced=yes'
+before_d="$(count desloppify)"
+PRE_PR_CHECKS_JOB_CACHE=0 gate
+assert_contains 'PRE_PR_CHECKS_JOB_CACHE=0 reruns every job' "runs=$(( $(count desloppify) - before_d ))" 'runs=1'
+assert_not_contains 'a run with the cache off reuses nothing' "$gate_out" 'PRE_PR_JOB_REUSED'
+
+printf '\n=== the gate: a failed job is not recorded and the gate fails until it passes ===\n'
+printf 'readme, edited again\n' >"${gate_wt}/README.md"
+before_d="$(count desloppify)"
+STUB_FAIL_DESLOPPIFY=1 gate
+assert_contains 'a failing job fails the gate' "rc=${gate_rc}" 'rc=1'
+assert_contains 'the failure is reported' "$gate_out" 'FAILED: desloppify'
+STUB_FAIL_DESLOPPIFY=1 gate
+assert_contains 'the gate still fails on the same tree' "rc=${gate_rc}" 'rc=1'
+assert_contains 'the failed job ran again, it was not reused' "runs=$(( $(count desloppify) - before_d ))" 'runs=2'
+gate
+assert_contains 'the gate passes once the job passes' "rc=${gate_rc}" 'rc=0'
+assert_contains 'the job ran for that pass' "runs=$(( $(count desloppify) - before_d ))" 'runs=3'
+gate
+assert_contains 'that pass is then reused' "$gate_out" 'PRE_PR_JOB_REUSED job=desloppify'
+
+printf '\n=== the gate: a failing job drops an older pass, so a flaky job cannot keep it alive ===\n'
+before_d="$(count desloppify)"
+PRE_PR_CHECKS_FORCE=desloppify STUB_FAIL_DESLOPPIFY=1 gate
+assert_contains 'a forced failing run fails the gate' "rc=${gate_rc}" 'rc=1'
+gate
+assert_contains 'the older pass was dropped and the job reran' "runs=$(( $(count desloppify) - before_d ))" 'runs=2'
+
+printf '\n=== the gate: a skipped job is never recorded as a pass ===\n'
+printf 'readme, third edit\n' >"${gate_wt}/README.md"
+before_d="$(count desloppify)"
+STUB_SKIP_DESLOPPIFY=1 gate
+assert_contains 'a job that passes by skipping passes the gate' "rc=${gate_rc}" 'rc=0'
+STUB_SKIP_DESLOPPIFY=1 gate
+assert_contains 'a SKIPPED: notice is not stored as a pass, so the job reran' \
+  "runs=$(( $(count desloppify) - before_d ))" 'runs=2'
+before_d="$(count desloppify)"
+before_s="$(count shellcheck)"
+PRE_PR_CHECKS_SKIP='model-review,coderabbit-cli,desloppify' gate
+assert_contains 'a job in the skip set does not run' "runs=$(( $(count desloppify) - before_d ))" 'runs=0'
+assert_contains 'the other job is reused under that skip set' "runs=$(( $(count shellcheck) - before_s ))" 'runs=0'
+gate
+assert_contains 'a later run that does not skip the job executes it' "runs=$(( $(count desloppify) - before_d ))" 'runs=1'
+
+printf '\n=== the gate: model-review, coderabbit-cli and e2e-smoke are never reused by the job cache ===\n'
+cacheable_out="$(
+  # shellcheck disable=SC1091
+  source "${helpers_dir}/scripts/lib/pre-pr-ecosystem"
+  for job in e2e-smoke coderabbit-cli model-review tests repo-practices-lint bash-n shellcheck actionlint \
+    markdown-wrap secret-scan desloppify verified-commits python-static ts-web cargo-fmt; do
+    if prec_job_cacheable "$job"; then printf '%s=cached\n' "$job"; else printf '%s=never\n' "$job"; fi
+  done
+)"
+for job in e2e-smoke coderabbit-cli model-review; do
+  assert_contains "${job} is never reused by the gate" "$cacheable_out" "${job}=never"
+done
+for job in bash-n shellcheck actionlint markdown-wrap secret-scan desloppify verified-commits python-static ts-web cargo-fmt; do
+  assert_contains "${job} is reused when its inputs match" "$cacheable_out" "${job}=cached"
+done
+assert_contains 'tests are reused per file inside run-tests, not as one job' "$cacheable_out" 'tests=never'
+
+# ---------------------------------------------------------------------------------------------------------------
+printf '\n=== submit-stack shares the gate'"'"'s per-job records ===\n'
+submit_help="$(bash "$submit_stack" --help 2>&1)"
+assert_contains 'submit-stack --help documents the reuse of recorded job passes' "$submit_help" 'recorded pass'
+assert_contains 'submit-stack --help documents --force' "$submit_help" '--force'
+gate_help="$(bash "$pre_pr_checks" --help 2>&1)"
+assert_contains 'pre-pr-checks --help documents --force' "$gate_help" '--force'
+assert_contains 'pre-pr-checks --help names the reuse note' "$gate_help" 'PRE_PR_JOB_REUSED'
+if awk '/"\$\{script_dir\}\/pre-pr-checks"/ { n++ } END { exit !(n >= 1) }' "$submit_stack" \
+  && ! grep -q 'PRE_PR_CHECKS_JOB_CACHE' "$submit_stack"; then
+  pass_case 'submit-stack runs the same pre-pr-checks and does not switch the cache off'
+else
+  fail_case 'submit-stack runs the same pre-pr-checks and does not switch the cache off'
+fi
+if awk '/--force/ && /pre-pr-checks/ { found = 1 } END { exit !found }' "$submit_stack"; then
+  pass_case 'submit-stack --force reaches pre-pr-checks --force'
+else
+  fail_case 'submit-stack --force reaches pre-pr-checks --force'
+fi
+
+printf '\n=== static: the gate reuses through one code path ===\n'
+if grep -q 'start_cached_job' "$pre_pr_checks" && ! grep -Eq '^[[:space:]]+[a-z0-9-]+\) start_parallel_job ' "$pre_pr_checks"; then
+  pass_case 'every planned job starts through start_cached_job'
+else
+  fail_case 'every planned job starts through start_cached_job'
+fi
+if grep -q -- '--reuse' "$pre_pr_checks"; then
+  pass_case 'the tests job asks run-tests for per-file reuse'
+else
+  fail_case 'the tests job asks run-tests for per-file reuse'
+fi
+if ! grep -q -- '--reuse' "${script_dir}/../.github/workflows/ci.yml"; then
+  pass_case 'CI never runs run-tests with --reuse'
+else
+  fail_case 'CI never runs run-tests with --reuse'
+fi
+
+test_summary

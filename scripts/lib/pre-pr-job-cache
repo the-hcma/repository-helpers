@@ -1,0 +1,471 @@
+# shellcheck shell=bash
+# scripts/lib/pre-pr-job-cache — reuse a passing pre-PR job when nothing it reads has changed (#1027).
+#
+# Each job's pass is recorded under a key: a hash of the job's name, the repository, the branch, the
+# job's checker (the scripts and libraries that run it), the environment that changes it and the content
+# of every file and commit it reads, uncommitted and untracked files included. A later run recomputes the
+# key and reruns only the jobs whose key no longer matches. Only a pass is recorded: a failing job drops
+# its record, a job that passed by skipping (a `SKIPPED:` notice) is never recorded, and a job that
+# cannot name its inputs is not cached at all.
+#
+# Records live under ${PRE_PR_CHECKS_CACHE_DIR:-~/scratch/repository-helpers}/pre-pr-jobs/<scope>/<job>,
+# one file per job holding "<key> <epoch> <job>". They are advisory and best effort: an unreadable or
+# unwritable record directory only means the job runs.
+#
+# Switches: PRE_PR_CHECKS_JOB_CACHE=0 turns reuse and recording off; PRE_PR_CHECKS_FORCE_RERUN=1
+# (scripts/dev/pre-pr-checks --force) reruns every job; PRE_PR_CHECKS_FORCE=<job,...> reruns the named
+# jobs (and `all` every one). A forced job still records its pass.
+
+if declare -F ppjc_enabled >/dev/null 2>&1; then
+  return 0
+fi
+
+_ppjc_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly _ppjc_lib_dir
+# shellcheck disable=SC1091  # runner-ensure loads scripts/lib/runner at runtime
+source "${_ppjc_lib_dir}/runner-ensure"
+
+# Per-run state (lowercase, not exported). ppjc_mf maps a repo-relative path to "<mode> <hash>".
+declare -gA ppjc_mf=()
+ppjc_mf_root=''
+ppjc_mf_ok=0
+
+# ppjc_enabled — true unless PRE_PR_CHECKS_JOB_CACHE=0.
+ppjc_enabled() {
+  [[ "${PRE_PR_CHECKS_JOB_CACHE:-1}" != '0' ]]
+}
+
+# ppjc_forced <job> — true when a force flag asks for this job to run whatever the record says.
+ppjc_forced() {
+  local -r job="$1"
+  local f raw
+  local -a forced=()
+
+  [[ "${PRE_PR_CHECKS_FORCE_RERUN:-0}" == '1' ]] && return 0
+  raw="${PRE_PR_CHECKS_FORCE:-}"
+  raw="${raw//[[:space:]]/}"
+  IFS=',' read -r -a forced <<<"$raw"
+  for f in "${forced[@]+"${forced[@]}"}"; do
+    [[ "$f" == "$job" || "$f" == 'all' ]] && return 0
+  done
+  return 1
+}
+
+# ppjc_sha <text…> — sha256 of the arguments joined by newlines.
+ppjc_sha() {
+  printf '%s\n' "$@" | sha256sum | cut -d' ' -f1
+}
+
+# ppjc_state_dir — where the records live.
+ppjc_state_dir() {
+  printf '%s/pre-pr-jobs\n' "${PRE_PR_CHECKS_CACHE_DIR:-${HOME}/scratch/repository-helpers}"
+}
+
+# ppjc_scope <root> — a short id of the repository and branch, so one branch never reuses another's pass.
+ppjc_scope() {
+  local -r root="$1"
+  local ctx
+
+  ctx="$(ppjc_context "$root")" || return 1
+  ppjc_sha "$ctx" | cut -c1-24
+}
+
+# ppjc_record_file <root> <job> — the record of one job (a per-file test name is hashed into one file name).
+ppjc_record_file() {
+  local scope
+  scope="$(ppjc_scope "$1")" || return 1
+  printf '%s/%s/%s\n' "$(ppjc_state_dir)" "$scope" "$(ppjc_sha "$2" | cut -c1-32)"
+}
+
+# ppjc_hit <root> <job> <key> [ttl_seconds] — true when the job has a recorded pass under exactly this key
+# (and, with a TTL, a young enough one).
+ppjc_hit() {
+  local -r root="$1" job="$2" key="$3" ttl="${4:-0}"
+  local file rec_key rec_at
+
+  file="$(ppjc_record_file "$root" "$job")" || return 1
+  [[ -f "$file" ]] || return 1
+  read -r rec_key rec_at _ <"$file" || return 1
+  [[ "$rec_key" == "$key" && "$rec_at" =~ ^[0-9]+$ ]] || return 1
+  if (( ttl > 0 )); then
+    (( rec_at <= EPOCHSECONDS && EPOCHSECONDS - rec_at < ttl )) || return 1
+  fi
+  return 0
+}
+
+# ppjc_store <root> <job> <key> — record a pass (atomic, best effort).
+ppjc_store() {
+  local -r root="$1" job="$2" key="$3"
+  local file
+
+  file="$(ppjc_record_file "$root" "$job")" || return 0
+  mkdir -p -- "${file%/*}" 2>/dev/null || return 0
+  printf '%s %s %s\n' "$key" "$EPOCHSECONDS" "$job" >"${file}.$$.tmp" 2>/dev/null || return 0
+  mv -- "${file}.$$.tmp" "$file" 2>/dev/null || rm -f -- "${file}.$$.tmp"
+  return 0
+}
+
+# ppjc_forget <root> <job> — drop the record of a job that failed, so an older pass cannot outlive it.
+ppjc_forget() {
+  local file
+  file="$(ppjc_record_file "$1" "$2")" || return 0
+  rm -f -- "$file" 2>/dev/null || true
+  return 0
+}
+
+# ppjc_note_reused <job> <key> — the one line every reused job prints.
+ppjc_note_reused() {
+  printf 'NOTE: PRE_PR_JOB_REUSED job=%s key=%s\n' "$1" "$2" >&2
+}
+
+# ppjc_manifest_reset — forget the loaded manifest, so the next load reads the tree again (a job that ran for a while).
+ppjc_manifest_reset() {
+  ppjc_mf_root=''
+  ppjc_mf_ok=0
+  ppjc_graph_ready=0
+}
+
+# ppjc_manifest_load <root> — read every file the working tree holds (tracked plus untracked, not ignored)
+# into ppjc_mf once per root. Returns non-zero when any path cannot be listed safely (a path git would quote),
+# so the caller runs the job instead of trusting a partial view.
+ppjc_manifest_load() {
+  local -r root="$1"
+  local listing path hashes line i j target ignored sub
+  local -a paths=() links=() chunk=()
+
+  if [[ "$ppjc_mf_root" == "$root" ]]; then
+    (( ppjc_mf_ok == 1 ))
+    return
+  fi
+  ppjc_mf=()
+  ppjc_mf_root="$root"
+  ppjc_mf_ok=0
+
+  listing="$(runner_exec_stdout "ppjc list files" -- git -C "$root" -c core.quotePath=false ls-files \
+    --cached --others --exclude-standard)" || return 1
+  # Ignored files are inputs too (a .env, generated sources, .sqlx data, a local config). Whole ignored directories
+  # collapse to one entry; dependency and build output (node_modules, .venv, target, ...) is recreated from the
+  # lockfiles and stays out, every other ignored directory is listed file by file.
+  ignored="$(runner_exec_stdout "ppjc list ignored files" -- git -C "$root" -c core.quotePath=false ls-files \
+    --others --ignored --exclude-standard --directory)" || return 1
+  while IFS= read -r path || [[ -n "$path" ]]; do
+    [[ -n "$path" ]] || continue
+    if [[ "$path" == */ ]]; then
+      case "/${path%/}" in
+        */node_modules | */.venv | */venv | */target | */dist | */build | */coverage | */__pycache__ | */.pytest_cache \
+          | */.mypy_cache | */.ruff_cache | */.next | */.cache | */.worktrees | */.tox | */.gradle) continue ;;
+      esac
+      sub="$(runner_exec_stdout "ppjc list ignored directory" -- git -C "$root" -c core.quotePath=false ls-files \
+        --others --ignored --exclude-standard -- "$path")" || return 1
+      listing+=$'\n'"$sub"
+    else
+      listing+=$'\n'"$path"
+    fi
+  done <<<"$ignored"
+  while IFS= read -r path || [[ -n "$path" ]]; do
+    [[ -n "$path" ]] || continue
+    [[ "$path" != '"'* ]] || return 1
+    if [[ -L "${root}/${path}" ]]; then
+      links+=("$path")
+    elif [[ -f "${root}/${path}" ]]; then
+      paths+=("$path")
+    elif [[ -d "${root}/${path}" ]]; then
+      # a submodule's dirty state cannot be fingerprinted without capturing its patch in the runner logs (which can
+      # hold local configuration), so a tree with a checked-out submodule is not reused: every job runs
+      return 1
+    fi
+    # a path that no longer exists (deleted, not committed yet) is simply not an input
+  done <<<"$listing"
+
+  # hashed in chunks so a big tree stays under the argument-length limit
+  i=0
+  while (( i < ${#paths[@]} )); do
+    chunk=("${paths[@]:i:400}")
+    hashes="$(runner_exec_stdout "ppjc hash files" -- git -C "$root" hash-object --no-filters -- "${chunk[@]}")" \
+      || return 1
+    j=0
+    while IFS= read -r line; do
+      path="${chunk[$j]}"
+      if [[ -x "${root}/${path}" ]]; then
+        ppjc_mf["$path"]="x ${line}"
+      else
+        ppjc_mf["$path"]="- ${line}"
+      fi
+      j=$(( j + 1 ))
+    done <<<"$hashes"
+    (( j == ${#chunk[@]} )) || return 1
+    i=$(( i + 400 ))
+  done
+  for path in "${links[@]+"${links[@]}"}"; do
+    target="$(runner_exec_stdout "ppjc readlink" -- readlink -- "${root}/${path}")" || return 1
+    ppjc_mf["$path"]="L $(ppjc_sha "$target") $(ppjc_link_content_hash "${root}/${path}")"
+  done
+  ppjc_mf_ok=1
+}
+
+# ppjc_link_content_hash <path> — the content hash of what a symlink points at (a checker reads the target's text), or
+# "none" when the target is not a regular file.
+ppjc_link_content_hash() {
+  if [[ -f "$1" ]]; then
+    runner_exec_stdout "ppjc hash link target" --probe -- git hash-object --no-filters -- "$1" 2>/dev/null || printf 'unreadable'
+  else
+    printf 'none'
+  fi
+}
+
+# ppjc_inputs_for <path…> — one "<path> <mode> <hash>" line per path, sorted; a path that is not in the tree
+# prints "<path> missing", so a deleted input is part of the key.
+ppjc_inputs_for() {
+  local p
+  for p in "$@"; do
+    if [[ -n "${ppjc_mf[$p]+x}" ]]; then
+      printf '%s %s\n' "$p" "${ppjc_mf[$p]}"
+    else
+      printf '%s missing\n' "$p"
+    fi
+  done | LC_ALL=C sort
+}
+
+# ppjc_inputs_matching <ere> — the inputs of every tree path matching the regular expression.
+ppjc_inputs_matching() {
+  local -r re="$1"
+  local p
+  local -a matched=()
+
+  for p in "${!ppjc_mf[@]}"; do
+    if [[ "$p" =~ $re ]]; then
+      matched+=("$p")
+    fi
+  done
+  if (( ${#matched[@]} > 0 )); then
+    ppjc_inputs_for "${matched[@]}"
+  fi
+}
+
+# ppjc_inputs_all — the inputs of the whole working tree.
+ppjc_inputs_all() {
+  ppjc_inputs_matching '.'
+}
+
+# ppjc_tree_hash — one hash of the whole working tree (the fallback for a job that cannot name its inputs).
+ppjc_tree_hash() {
+  ppjc_inputs_all | sha256sum | cut -d' ' -f1
+}
+
+# ppjc_pathspec_hash <checkout> <pathspec> — one hash of the files under a pathspec of another checkout (tracked and
+# untracked, not ignored), for a checker that lives outside the repository under test.
+ppjc_pathspec_hash() {
+  local -r checkout="$1"
+  shift
+  local list hashes
+  local -a files=()
+
+  list="$(runner_exec_stdout "ppjc pathspec list" -- git -C "$checkout" -c core.quotePath=false ls-files \
+    --cached --others --exclude-standard -- "$@")" || return 1
+  mapfile -t files <<<"$list"
+  (( ${#files[@]} > 0 )) || { printf 'empty\n'; return 0; }
+  hashes="$(cd "$checkout" && runner_exec_stdout "ppjc pathspec hash" -- git hash-object --no-filters -- "${files[@]}")" \
+    || return 1
+  printf '%s\n' "$list" "$hashes" | ppjc_sha_stdin
+}
+
+# ppjc_sha_stdin — the hash of standard input.
+ppjc_sha_stdin() {
+  sha256sum | cut -d' ' -f1
+}
+
+# ppjc_file_hashes <abs-path…> — "<name> <sha256>" per file, for a checker's own scripts and libraries
+# (read from the running helpers checkout, not from the repository under test).
+ppjc_file_hashes() {
+  local f
+  for f in "$@"; do
+    if [[ -f "$f" ]]; then
+      printf '%s %s\n' "${f##*/}" "$(sha256sum <"$f" | cut -d' ' -f1)"
+    else
+      printf '%s missing\n' "${f##*/}"
+    fi
+  done
+}
+
+# ppjc_env_lines <name-or-prefix…> — "NAME=value" for each set variable matching an exact name or a
+# trailing-* prefix, sorted. The values are only hashed, never printed.
+ppjc_env_lines() {
+  local spec var
+  for spec in "$@"; do
+    if [[ "$spec" == *'*' ]]; then
+      while IFS= read -r var; do
+        printf '%s=%s\n' "$var" "${!var}"
+      done < <(compgen -v "${spec%\*}" || true)
+    elif [[ -n "${!spec+x}" ]]; then
+      printf '%s=%s\n' "$spec" "${!spec}"
+    fi
+  done | LC_ALL=C sort
+}
+
+# ppjc_context <root> — print "<remote>\n<branch>" for the repository, read once per root and run (a key is
+# computed once per job or file, and a gate holds hundreds of them).
+declare -g ppjc_ctx_root=''
+declare -g ppjc_ctx_remote=''
+ppjc_context() {
+  local -r root="$1"
+  local remote branch
+
+  # the remote is cached per root, the branch is read every call: a checkout in the same process moves it
+  if [[ "$ppjc_ctx_root" != "$root" ]]; then
+    remote="$(runner_exec_stdout "ppjc origin url" --probe -- git -C "$root" config --get remote.origin.url)" \
+      || remote="$root"
+    ppjc_ctx_root="$root"
+    ppjc_ctx_remote="$remote"
+  fi
+  branch="$(runner_exec_stdout "ppjc branch" --probe -- git -C "$root" rev-parse --abbrev-ref HEAD)" \
+    || return 1
+  printf '%s\n%s\n' "$ppjc_ctx_remote" "$branch"
+}
+
+# ppjc_key <job> <root> <checker_text> <env_text> — read the job's input lines on stdin and print the key.
+# Call it where the context is already loaded (ppjc_context in the main shell) so a subshell does not re-read it.
+ppjc_key() {
+  local -r job="$1" root="$2" checker="$3" env_text="$4"
+  local ctx inputs
+
+  ctx="$(ppjc_context "$root")" || return 1
+  inputs="$(cat)"
+  {
+    printf 'pre-pr-job-cache v1\njob=%s\nrepo+branch=%s\n' "$job" "$ctx"
+    printf 'checker:\n%s\nenv:\n%s\ninputs:\n%s\n' "$checker" "$env_text" "$inputs"
+  } | sha256sum | cut -d' ' -f1
+}
+
+# --- Test files: a test's key covers the file and the sources it reads (run-tests --reuse) ---
+
+# Adjacency of the source graph, built once per run: a file points at every tree file whose base name it
+# mentions as a path component ("/name"). Over-inclusion only costs a reuse; a miss would reuse a stale pass, so the match is by
+# base name (which also follows `source "${dir}/../lib/name"` and `$repo_dir/scripts/name`).
+declare -gA ppjc_edges=()
+declare -gA ppjc_by_base=()
+declare -gA ppjc_unnameable=()
+declare -gA ppjc_gitmeta=()
+ppjc_graph_ready=0
+
+# Anything this analysis cannot prove literal reads files it cannot name, so the test falls back to hashing the whole
+# tree: a glob over a tree directory, find / ls / git ls-files / recursive grep or rg, a variable used as a path
+# component ("${dir}/${name}") and a PATH that points into the tree. Over-detection only costs a rerun.
+ppjc_dynamic_ere='(^|[[:space:];|&(])(python3?|pytest|uv|uvx|node|npm|npx|pnpm|yarn|cargo|rustc|go|make|cmake|gradle|mvn|dotnet|ruby|bundle|php|java)([[:space:]]|$)|(scripts|tests|actions|\.github|workflows)(/[A-Za-z0-9_.*-]+)*/\*|[A-Za-z0-9_.}"-]/[A-Za-z0-9_.{}"\$-]*[*?[]|rp_assert_no_hardcoded[A-Za-z_]*[[:space:]]+[^[:space:](]|(^|[[:space:];|&(])(find|ls|rg|git[[:space:]]+(-C[[:space:]]+[^[:space:]]+[[:space:]]+)?ls-files)([[:space:]]|$)|(^|[[:space:];|&(])grep[[:space:]]+-[a-zA-Z]*[rR]|/\$\{?[A-Za-z_]|(^|[[:space:];|&(<>])(cat|head|tail|source|\.|sed|awk|jq|diff|cmp|wc|sort|cp|mv|test|stat|read|grep|egrep|fgrep|rg|tr|cut|od|xxd|file|md5sum|sha256sum|shasum)[[:space:]]+([^;|&#(\$]*[[:space:]])?"?\$\{?[A-Za-z_]|PATH=[^#]*(scripts|script_dir|repo_dir|helpers_dir|ROOT|rh_root)'
+
+# ppjc_graph_build <root> — index the tree by base name and read every candidate source once.
+ppjc_graph_build() {
+  local -r root="$1"
+  local path base
+
+  ppjc_edges=()
+  ppjc_by_base=()
+  ppjc_unnameable=()
+  ppjc_gitmeta=()
+  for path in "${!ppjc_mf[@]}"; do
+    [[ "${ppjc_mf[$path]}" == '- '* || "${ppjc_mf[$path]}" == 'x '* || "${ppjc_mf[$path]}" == 'L '* ]] || continue
+    # another test file can be read by name (a grep over it), and a symlink is read through its target
+    base="${path##*/}"
+    ppjc_by_base["$base"]+="${path}"$'\n'
+  done
+  for path in "${!ppjc_mf[@]}"; do
+    [[ "${ppjc_mf[$path]}" == '- '* || "${ppjc_mf[$path]}" == 'x '* || "${ppjc_mf[$path]}" == 'L '* ]] || continue
+    [[ "$path" == tests/*.test || -n "${ppjc_by_base[${path##*/}]:-}" ]] || continue
+    ppjc_graph_read "$root" "$path"
+  done
+  ppjc_graph_ready=1
+}
+
+# ppjc_graph_read <root> <path> — record the edges of one file and whether it enumerates directories.
+ppjc_graph_read() {
+  local -r root="$1" path="$2"
+  local token edges=''
+  local -A once=()
+
+  [[ -r "${root}/${path}" ]] || return 0
+  # a document, workflow or data file is read, never run: it is a leaf of the graph (it names paths in prose)
+  if [[ "$path" == *.md || "$path" == *.mdc || "$path" == *.yml || "$path" == *.yaml || "$path" == *.json \
+    || "$path" == *.snippet || "$path" == *.txt || "$path" == *.toml ]]; then
+    ppjc_edges["$path"]=''
+    return 0
+  fi
+  # comment lines may name a directory without reading it
+  # only code reads the tree; a document that mentions a glob is data
+  # grep without -q reads all of its input, so an early match cannot SIGPIPE the producer under pipefail
+  if grep -Ev '^[[:space:]]*#' "${root}/${path}" 2>/dev/null | grep -E 'git[^|;&]*[[:space:]](log|show|describe|cat-file|rev-list|merge-base|verify-commit)([[:space:]]|$)|--format=|%(H|s|B)' >/dev/null; then
+    ppjc_gitmeta["$path"]=1
+  fi
+  if grep -Ev '^[[:space:]]*#' "${root}/${path}" 2>/dev/null | grep -E "$ppjc_dynamic_ere" >/dev/null; then
+    ppjc_unnameable["$path"]=1
+  fi
+  while IFS= read -r token; do
+    [[ -n "$token" && -z "${once[$token]+x}" ]] || continue
+    once["$token"]=1
+    if [[ -n "${ppjc_by_base[$token]:-}" ]]; then
+      edges+="${ppjc_by_base[$token]}"
+    fi
+  done < <(grep -Ev '^[[:space:]]*#' "${root}/${path}" 2>/dev/null | grep -oE '[A-Za-z0-9._-]+' | LC_ALL=C sort -u)
+  ppjc_edges["$path"]="$edges"
+}
+
+# ppjc_test_sources <test-rel-path> — print the files the test can read (itself included), one per
+# line. Returns 1 when any of them enumerates directories (the caller hashes the whole tree instead).
+ppjc_test_sources() {
+  local -r test_path="$1"
+  local -a queue=("$test_path")
+  local -A visited=()
+  local cur next unnameable=0 gitmeta=0
+
+  (( ppjc_graph_ready == 1 )) || return 1
+  visited["$test_path"]=1
+  while (( ${#queue[@]} > 0 )); do
+    cur="${queue[0]}"
+    queue=("${queue[@]:1}")
+    [[ -z "${ppjc_unnameable[$cur]+x}" ]] || unnameable=1
+    [[ -z "${ppjc_gitmeta[$cur]+x}" ]] || gitmeta=1
+    while IFS= read -r next; do
+      [[ -n "$next" && -z "${visited[$next]+x}" ]] || continue
+      visited["$next"]=1
+      queue+=("$next")
+    done <<<"${ppjc_edges[$cur]:-}"
+  done
+  (( unnameable == 0 )) || return 1
+  printf '%s\n' "${!visited[@]}"
+  # a test that reads commit metadata (a subject, an author) depends on the commit, not only on the tree
+  (( gitmeta == 0 )) || printf '@gitmeta\n'
+  return 0
+}
+
+# --- Immutable facts keyed by an id: a commit id's GitHub verification never changes (#1027) ---
+
+# ppjc_fact_file <kind> <scope> <id> — the file that records one fact (empty output when the id is unsafe).
+ppjc_fact_file() {
+  local -r kind="$1" scope="$2" id="$3"
+  [[ "$id" =~ ^[0-9a-f]{40,64}$ ]] || return 1
+  printf '%s/facts/%s/%s/%s\n' "$(ppjc_state_dir)" "$kind" "$(ppjc_sha "$scope" | cut -c1-24)" "$id"
+}
+
+# ppjc_fact_hit <kind> <scope> <id> — true when the fact was recorded.
+ppjc_fact_hit() {
+  local file
+  ppjc_enabled || return 1
+  ! ppjc_forced verified-commits || return 1
+  file="$(ppjc_fact_file "$1" "$2" "$3")" || return 1
+  [[ -f "$file" ]] || return 1
+  # a marker that is not a plain epoch (an empty or damaged file) is no proof
+  [[ "$(<"$file")" =~ ^[0-9]+$ ]]
+}
+
+# ppjc_fact_store <kind> <scope> <id> — record the fact (best effort).
+ppjc_fact_store() {
+  local file
+  ppjc_enabled || return 0
+  file="$(ppjc_fact_file "$1" "$2" "$3")" || return 0
+  mkdir -p -- "${file%/*}" 2>/dev/null || return 0
+  # written through a temporary name so a reader never sees a half-written marker
+  if printf '%s\n' "$EPOCHSECONDS" >"${file}.tmp.$$" 2>/dev/null; then
+    mv -f -- "${file}.tmp.$$" "$file" 2>/dev/null || rm -f -- "${file}.tmp.$$" 2>/dev/null
+  else
+    rm -f -- "${file}.tmp.$$" 2>/dev/null
+  fi
+  return 0
+}

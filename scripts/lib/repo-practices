@@ -74,6 +74,8 @@ source "${rp_lib_dir}/stacking-tool"
 
 # shellcheck source=scripts/lib/secret-audit
 source "${rp_lib_dir}/secret-audit"
+# shellcheck disable=SC1091
+source "${rp_lib_dir}/pre-pr-job-cache"
 
 # shellcheck source=scripts/lib/agent-review-reviewers
 source "${rp_lib_dir}/agent-review-reviewers"
@@ -151,6 +153,7 @@ rp_last_api_error_is_plan_limit() {
 # but is always printed so a skipped baseline check stays visible.
 rp_log_plan_skip() {
   # Printed in compact mode too: a skipped baseline check must stay visible (strict onboarding).
+  rp_suggest_count=$(( rp_suggest_count + 1 ))  # a SKIP line is output a reuse would drop, so it is never recorded
   printf 'SKIP: %s: %s unavailable on this plan (private repository without GitHub Pro)\n' "$1" "$2" >&2
 }
 
@@ -350,6 +353,8 @@ rp_audit_total_fail=0
 rp_audit_workdir=""
 rp_single_repo=0
 rp_warn_count=0
+# Suggestions logged so far; a reused audit would drop them, so an audit that logged any is not recorded (#1027).
+rp_suggest_count=0
 rp_current_slug=""
 declare -a rp_repo_slugs=()
 declare -a rp_compact_passed_repos=()
@@ -758,6 +763,7 @@ rp_print_final_status() {
 }
 
 rp_log_suggest() {
+  rp_suggest_count=$(( rp_suggest_count + 1 ))
   if [[ "$rp_compact" -eq 1 && -n "$rp_current_slug" ]]; then
     rp_compact_record_fix "$rp_current_slug" "$*"
     return 0
@@ -13381,6 +13387,89 @@ rp_check_one_repo() {
   return "$total_fail"
 }
 
+# --- Per-repository pass reuse (#1027) ---
+
+# rp_repo_reuse_ttl — seconds a repository's passing audit stays valid (GITHUB_REPO_LINT_REUSE_TTL_S, default 21600;
+# 0 turns reuse off). A repository's settings live on GitHub and are not in the key, so the TTL bounds how long a
+# change there goes unnoticed. Prints nothing and returns non-zero for an invalid value.
+rp_repo_reuse_ttl() {
+  local -r ttl="${GITHUB_REPO_LINT_REUSE_TTL_S:-21600}"
+  [[ "$ttl" =~ ^[0-9]{1,9}$ ]] || return 1
+  printf '%s\n' "$((10#$ttl))"
+}
+
+# rp_repo_reuse_key <slug> — a hash of the audit's own inputs (this checkout's audit script, the libraries and
+# templates that decide its verdicts) and of the audit mode, for one repository. Non-zero when it cannot be built.
+rp_repo_reuse_key() {
+  local -r slug="$1"
+  local helpers_root inputs
+
+  helpers_root="$(cd -P -- "${rp_lib_dir}/../.." 2>/dev/null && pwd -P)" || return 1
+  ppjc_manifest_load "$helpers_root" || return 1
+  ppjc_context "$helpers_root" >/dev/null || return 1
+  inputs="$(ppjc_inputs_matching '^(scripts/github-repo-lint|scripts/lib/(repo-practices|release-age-defaults|agent-review-|ci-(shellcheck|secret-scan|desloppify)|stacking-tool|secret-audit|github-repo-slug|run-context|github-api-rate-limit|pre-pr-job-cache)|\.agents/rules/)')" \
+    || return 1
+  [[ -n "$inputs" ]] || return 1
+  local ledger_hash='none' local_ignore='none' local_dir ledger_file
+  ledger_file="$(secret_audit_ledger_path 2>/dev/null)" || ledger_file=''
+  # the intake ledger is host state the strict audit judges, and a local clone's .gitignore feeds the ignore probes
+  [[ -n "$ledger_file" && -f "$ledger_file" ]] && ledger_hash="$(ppjc_link_content_hash "$ledger_file")"
+  if local_dir="$(rp_resolve_local_repo_dir "$slug" 2>/dev/null)" && [[ -d "$local_dir" ]]; then
+    # the audit reads the resolved clone's own rules, shims and ignore policy, which can be another worktree's
+    # an unreadable clone fails the key, so the audit runs without reuse (a constant here would hide later edits)
+    local_ignore="$(ppjc_pathspec_hash "$local_dir" .gitignore AGENTS.md CLAUDE.md .agents .cursor .github scripts/lib/repo-practices-agents scripts/lib/repo-practices-cursor 2>/dev/null)" \
+      || return 1
+  fi
+  # git check-ignore also reads .git/info/exclude and the configured global excludes of the resolved clone
+  if [[ -n "${local_dir:-}" && -d "$local_dir" ]]; then
+    local excl_file excl_global
+    excl_file="$(runner_exec_stdout "rp repo reuse exclude path" --probe -- git -C "$local_dir" rev-parse --git-path info/exclude 2>/dev/null || true)"
+    [[ "$excl_file" == /* ]] || excl_file="${local_dir}/${excl_file}"
+    excl_global="$(runner_exec_stdout "rp repo reuse global excludes" --probe -- git -C "$local_dir" config --get core.excludesFile 2>/dev/null || true)"
+    excl_global="${excl_global/#\~/${HOME}}"
+    [[ -n "$excl_global" ]] || excl_global="${XDG_CONFIG_HOME:-${HOME}/.config}/git/ignore"
+    local_ignore+="+excl:$(ppjc_link_content_hash "$excl_file"):$(ppjc_link_content_hash "$excl_global")"
+  fi
+  printf '%s\n' "$inputs" | ppjc_key "repo-lint:${slug}" "$helpers_root" "audit" \
+    "ledger=${ledger_hash} local_gitignore=${local_ignore}"$'\n'"merge_only=${rp_merge_only} suggest=${rp_suggest} new_repo=${rp_new_repo} strict=${rp_strict_onboarding} private=${rp_include_private}"$'\n'"$(ppjc_env_lines 'GITHUB_REPO_LINT_*' 'AGENT_REVIEW_*')"
+}
+
+# rp_check_one_repo_reusing <slug> — audit one repository, reusing its passing result when the audit's inputs are unchanged and
+# the result is younger than the TTL. Only a clean pass (status 0 and no new warning) is recorded; a failing audit
+# drops the record. --apply-fix, --dry-run and --print always audit.
+rp_check_one_repo_reusing() {
+  local -r slug="$1"
+  # an invalid knob is an error, like GITHUB_REPO_LINT_JOBS (checked here, in the main shell, not in $(...))
+  [[ "${GITHUB_REPO_LINT_REUSE_TTL_S:-21600}" =~ ^[0-9]{1,9}$ ]] \
+    || rp_die "GITHUB_REPO_LINT_REUSE_TTL_S must be a non-negative integer, got: ${GITHUB_REPO_LINT_REUSE_TTL_S}"
+  local key='' ttl helpers_root status=0 warn_before suggest_before
+
+  if (( rp_apply_fix || rp_dry_run || rp_apply_print )) || ! ppjc_enabled \
+    || ! ttl="$(rp_repo_reuse_ttl)" || (( ttl == 0 )) || ! key="$(rp_repo_reuse_key "$slug")"; then
+    rp_check_one_repo "$slug" || status=$?
+    if (( status != 0 )) && ppjc_enabled \
+      && helpers_root="$(cd -P -- "${rp_lib_dir}/../.." 2>/dev/null && pwd -P)"; then
+      # an audit that ran unrecorded and failed: an older pass must not stand for the same repository
+      ppjc_forget "$helpers_root" "repo-lint:${slug}"
+    fi
+    return "$status"
+  fi
+  helpers_root="$(cd -P -- "${rp_lib_dir}/../.." && pwd -P)"
+  if [[ "${PRE_PR_CHECKS_FORCE_RERUN:-0}" != '1' ]] && ! ppjc_forced repo-practices-lint && ppjc_hit "$helpers_root" "repo-lint:${slug}" "$key" "$ttl"; then
+    printf 'NOTE: REPO_LINT_REUSED repo=%s key=%s ttl=%ss\n' "$slug" "$key" "$ttl" >&2
+    return 0
+  fi
+  warn_before="$rp_warn_count"
+  suggest_before="$rp_suggest_count"
+  rp_check_one_repo "$slug" || status=$?
+  if (( status == 0 && rp_warn_count == warn_before && rp_suggest_count == suggest_before )); then
+    ppjc_store "$helpers_root" "repo-lint:${slug}" "$key"
+  else
+    ppjc_forget "$helpers_root" "repo-lint:${slug}"
+  fi
+  return "$status"
+}
+
 # rp_audit_record_result <slug> <exit-status>
 # Folds one repository's audit result into the report state (shared by the serial and parallel paths).
 rp_audit_record_result() {
@@ -13409,7 +13498,7 @@ rp_audit_repos_serial() {
     fi
     rp_current_slug="$slug"
     status=0
-    rp_check_one_repo "$slug" || status=$?
+    rp_check_one_repo_reusing "$slug" || status=$?
     rp_audit_record_result "$slug" "$status"
     rp_current_slug=""
   done
@@ -13442,7 +13531,7 @@ rp_audit_repo_worker() {
     export GITHUB_API_PACE_LIVE_FD=201
     export GITHUB_API_PACE_LIVE_LABEL="$slug"
   fi
-  rp_check_one_repo "$slug" >"${prefix}.out" 2>"${prefix}.err" || status=$?
+  rp_check_one_repo_reusing "$slug" >"${prefix}.out" 2>"${prefix}.err" || status=$?
   printf '%s\n' "$status" >"${prefix}.status"
   printf '%s\n' "$rp_warn_count" >"${prefix}.warn"
   printf '%s' "${rp_compact_entries[$slug]:-}" >"${prefix}.entries"

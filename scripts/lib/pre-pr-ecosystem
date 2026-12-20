@@ -21,6 +21,8 @@ source "${_prec_lib_dir}/github-markdown"
 source "${_prec_lib_dir}/github-repo-slug"
 # shellcheck disable=SC1091
 source "${_prec_lib_dir}/pre-pr-verified-commits"
+# shellcheck disable=SC1091
+source "${_prec_lib_dir}/pre-pr-job-cache"
 
 # Populated by prec_detect_profile / prec_load_skip_env (lowercase; not exported).
 prec_detected=()
@@ -1577,4 +1579,244 @@ prec_collect_actionlint_files() {
     _al_out+=("$f")
   done
   shopt -u nullglob
+}
+
+# --- Per-job pass reuse (#1027): the key of a job covers what the job reads; see scripts/lib/pre-pr-job-cache ---
+
+# prec_job_cacheable <job> — jobs the gate may reuse. e2e-smoke reads the host (containers, browsers, ports) that the key
+# cannot name, so it always runs. coderabbit-cli and model-review keep their own replay by head and base: it covers the
+# committed diff only, so the gate never treats it as covering the uncommitted edits the other jobs checked. tests are
+# reused per file inside scripts/dev/run-tests, and repo-practices-lint keeps its own org-wide cache and TTL.
+prec_job_cacheable() {
+  case "$1" in
+    e2e-smoke | coderabbit-cli | model-review | tests | repo-practices-lint) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# prec_helpers_files <name…> — absolute paths of checker files in the helpers checkout that is running.
+prec_helpers_files() {
+  local n
+  for n in "$@"; do
+    printf '%s\n' "${_prec_lib_dir}/../${n}"
+  done
+}
+
+# prec_verified_commits_inputs <root> — the commits the job judges: the ids ahead of the base, the upstream the GitHub
+# check would read, and the attribution allowlist. Non-zero when the base cannot be read (the job then always runs).
+prec_verified_commits_inputs() {
+  local -r root="$1"
+  local ref='' head base ids upstream f
+
+  head="$(runner_exec_stdout "prec vc key head" -- git -C "$root" rev-parse HEAD)" || return 1
+  if runner_exec "prec vc key origin/main" --probe -- git -C "$root" rev-parse --verify --quiet origin/main; then
+    ref='origin/main'
+  elif runner_exec "prec vc key main" --probe -- git -C "$root" rev-parse --verify --quiet main; then
+    ref='main'
+  else
+    return 1
+  fi
+  base="$(runner_exec_stdout "prec vc key merge-base" -- git -C "$root" merge-base "$ref" "$head")" || return 1
+  ids="$(runner_exec_stdout "prec vc key rev-list" -- git -C "$root" rev-list --no-merges "${base}..${head}")" || return 1
+  upstream="$(runner_exec_stdout "prec vc key upstream" --probe -- git -C "$root" rev-parse '@{u}')" || upstream='none'
+  local trust_file trust=''
+  for trust_file in "$(runner_exec_stdout "prec vc allowed signers" --probe -- git -C "$root" config --get gpg.ssh.allowedSignersFile 2>/dev/null || true)" \
+    "$(runner_exec_stdout "prec vc revocation" --probe -- git -C "$root" config --get gpg.ssh.revocationFile 2>/dev/null || true)"; do
+    trust_file="${trust_file/#\~/${HOME}}"
+    [[ -n "$trust_file" && -f "$trust_file" ]] || continue
+    trust+="${trust_file}:$(runner_exec_stdout "prec vc trust hash" --probe -- git hash-object -- "$trust_file" 2>/dev/null || printf unreadable);"
+  done
+  printf 'trust %s\n' "$trust"
+  # the OpenPGP side of the verifier: which program, format and key git uses, and the public keys it can verify with
+  local cfg_name verifier=''
+  for cfg_name in gpg.program gpg.format gpg.openpgp.program gpg.ssh.program user.signingkey; do
+    verifier+="${cfg_name}=$(runner_exec_stdout "prec vc verifier config" --probe -- git -C "$root" config --get "$cfg_name" 2>/dev/null || true);"
+  done
+  verifier+="keys=$(ppjc_sha "$(runner_exec_stdout "prec vc keyring" --probe -- gpg --batch --list-keys --with-colons 2>/dev/null || printf none)")"
+  printf 'verifier %s\n' "$verifier"
+  printf 'base %s\nhead %s\nupstream %s\ngh %s\nallow %s\n' "$base" "$head" "$upstream" \
+    "$(command -v gh >/dev/null 2>&1 && printf yes || printf no)" "${PRE_PR_CHECKS_ALLOW_COAUTHOR:-}"
+  while IFS= read -r f || [[ -n "$f" ]]; do
+    [[ -z "$f" ]] || printf 'commit %s\n' "$f"
+  done <<<"$ids"
+}
+
+# prec_range_inputs <root> — the head and merge-base ids a range job (secret-scan, desloppify) reads.
+prec_range_inputs() {
+  local -r root="$1"
+  local head base ref=''
+
+  head="$(runner_exec_stdout "prec range head" -- git -C "$root" rev-parse HEAD)" || return 1
+  if runner_exec "prec range origin/main" --probe -- git -C "$root" rev-parse --verify --quiet origin/main; then
+    ref='origin/main'
+  elif runner_exec "prec range main" --probe -- git -C "$root" rev-parse --verify --quiet main; then
+    ref='main'
+  fi
+  base='none'
+  if [[ -n "$ref" ]]; then
+    base="$(runner_exec_stdout "prec range merge-base" -- git -C "$root" merge-base "$ref" "$head")" || base='none'
+  fi
+  printf 'head %s\nbase %s\n' "$head" "$base"
+}
+
+# prec_tool_version <cmd> [arg] — the first line of a tool's version output, or "absent".
+prec_tool_version() {
+  local out
+  command -v "$1" >/dev/null 2>&1 || { printf 'absent\n'; return 0; }
+  out="$(runner_exec_stdout "prec tool version $1" --probe -- "$1" "${2:---version}" 2>&1)" || true
+  out="${out%%$'\n'*}"
+  printf '%s\n' "${out:-unknown}"
+}
+
+# prec_user_shellcheckrc_hash — shellcheck also reads ~/.shellcheckrc and the XDG config, which are outside the tree.
+prec_user_shellcheckrc_hash() {
+  local f h
+  for f in "${HOME}/.shellcheckrc" "${XDG_CONFIG_HOME:-${HOME}/.config}/shellcheckrc"; do
+    [[ -f "$f" ]] || continue
+    h="$(runner_exec_stdout "pre-pr user shellcheckrc hash" --probe -- git hash-object -- "$f" 2>/dev/null)" || h='unreadable'
+    printf 'user-rc %s %s\n' "$f" "$h"
+  done
+}
+
+# prec_job_cache_key <out-var> <job> <root>
+# Sets <out-var> to the job's key and returns 0, or returns 1 when the job is not cached this run (cache off,
+# an uncacheable job, or inputs that cannot be read: it then runs). Needs the working tree manifest.
+prec_job_cache_key() {
+  local -n _pjck_out=$1
+  local -r job="$2" root="$3"
+  local f inputs='' checker='' env_text='' common
+  local -a files=() rels=() extra=()
+
+  _pjck_out=''
+  ppjc_enabled || return 1
+  prec_job_cacheable "$job" || return 1
+  ppjc_manifest_load "$root" || return 1
+  # read once in this shell, so the key helpers that run in subshells do not each re-read it
+  ppjc_context "$root" >/dev/null || return 1
+
+  mapfile -t extra < <(prec_helpers_files dev/pre-pr-checks lib/pre-pr-ecosystem lib/pre-pr-job-cache lib/runner \
+    lib/runner-ensure lib/runner-bootstrap)
+  common="$(ppjc_file_hashes "${extra[@]}")"
+  checker="$common"
+  env_text="bash=${BASH_VERSION}"
+
+  case "$job" in
+    bash-n | shellcheck)
+      prec_collect_shell_files "$root" files
+      for f in "${files[@]+"${files[@]}"}"; do rels+=("${f#"${root}"/}"); done
+      if [[ "$job" == 'shellcheck' && -f "${root}/.github/ci/shellcheck" ]]; then
+        # a consumer wrapper picks its own files, so the whole tree is its input
+        inputs="$(ppjc_inputs_all)" || return 1
+      else
+        inputs="$(ppjc_inputs_for "${rels[@]+"${rels[@]}"}")" || return 1
+        inputs+=$'\n'"$(ppjc_inputs_matching '(^|/)\.?shellcheckrc$')" || return 1
+      fi
+      if [[ "$job" == 'shellcheck' ]]; then
+        mapfile -t extra < <(prec_helpers_files lib/ci-shellcheck lib/ci-shellcheck-policy)
+        checker+=$'\n'"$(ppjc_file_hashes "${extra[@]}")"
+        env_text+=$'\n'"$(ppjc_env_lines SHELLCHECK_VERSION 'CI_SHELLCHECK_*')"
+        env_text+=$'\n'"$(prec_user_shellcheckrc_hash)"
+      fi
+      ;;
+    actionlint)
+      prec_collect_actionlint_files "$root" files
+      for f in "${files[@]+"${files[@]}"}"; do rels+=("${f#"${root}"/}"); done
+      inputs="$(ppjc_inputs_for "${rels[@]+"${rels[@]}"}" .github/actionlint.yaml .github/actionlint.yml)" || return 1
+      # actionlint checks `with:` inputs against the action.yml of every local action a workflow calls
+      inputs+=$'\n'"$(ppjc_inputs_matching '(^|/)action\.ya?ml$')" || return 1
+      env_text+=$'\n'"actionlint=$(prec_tool_version actionlint -version)"
+      # actionlint runs shellcheck and pyflakes over run: blocks, so their versions change its verdict
+      env_text+=$'\n'"shellcheck=$(prec_tool_version shellcheck)"$'\n'"pyflakes=$(prec_tool_version pyflakes)"
+      ;;
+    markdown-wrap)
+      prec_collect_changed_markdown_files "$root" rels
+      inputs="$(ppjc_inputs_for "${rels[@]+"${rels[@]}"}")" || return 1
+      mapfile -t extra < <(prec_helpers_files lib/github-markdown lint-github-markdown)
+      checker+=$'\n'"$(ppjc_file_hashes "${extra[@]}")"
+      env_text+=$'\nformat_apply='"${prec_pr_format_apply:-0}"
+      ;;
+    secret-scan)
+      inputs="$(prec_range_inputs "$root")" || return 1
+      inputs+=$'\n'"$(ppjc_inputs_all)" || return 1
+      mapfile -t extra < <(prec_helpers_files lib/ci-secret-scan lib/ci-secret-scan-policy dev/secret-scan)
+      checker+=$'\n'"$(ppjc_file_hashes "${extra[@]}")"
+      env_text+=$'\n'"$(ppjc_env_lines 'CI_SECRET_SCAN_*' 'GITLEAKS_*')"
+      ;;
+    desloppify)
+      inputs="$(prec_range_inputs "$root")" || return 1
+      # an explicit base or head ref moves without HEAD or the tree moving: key the commits it resolves to
+      inputs+=$'\n'"desloppify-base $(runner_exec_stdout "prec desloppify base" --probe -- git -C "$root" rev-parse --verify --quiet "${DESLOPPIFY_BASE:-HEAD}" 2>/dev/null || printf none)"
+      inputs+=$'\n'"desloppify-head $(runner_exec_stdout "prec desloppify head" --probe -- git -C "$root" rev-parse --verify --quiet "${DESLOPPIFY_HEAD:-HEAD}" 2>/dev/null || printf none)"
+      inputs+=$'\n'"$(ppjc_inputs_all)" || return 1
+      mapfile -t extra < <(prec_helpers_files lib/ci-desloppify lib/ci-desloppify-policy)
+      checker+=$'\n'"$(ppjc_file_hashes "${extra[@]}")"
+      env_text+=$'\n'"$(ppjc_env_lines 'DESLOPPIFY_*' 'CI_DESLOPPIFY_*')"
+      ;;
+    verified-commits)
+      inputs="$(prec_verified_commits_inputs "$root")" || return 1
+      mapfile -t extra < <(prec_helpers_files lib/pre-pr-verified-commits lib/github-api-rate-limit)
+      checker+=$'\n'"$(ppjc_file_hashes "${extra[@]}")"
+      ;;
+    python-static | pytest-hermetic)
+      mapfile -t extra < <(prec_helpers_files dev/with-tmp-layout lib/tmp-layout)
+      checker+=$'\n'"$(ppjc_file_hashes "${extra[@]}")"
+      inputs="$(ppjc_inputs_all)"
+      env_text+=$'\n'"uv=$(prec_tool_version uv)"$'\nformat_apply='"${prec_pr_format_apply:-0}"
+      ;;
+    ts-web)
+      mapfile -t extra < <(prec_helpers_files dev/with-tmp-layout lib/tmp-layout)
+      checker+=$'\n'"$(ppjc_file_hashes "${extra[@]}")"
+      # The job may read root files too (pnpm-workspace.yaml, .npmrc, a root tsconfig), so the whole tree is the input.
+      inputs="$(ppjc_inputs_all)"
+      env_text+=$'\n'"pnpm=$(prec_tool_version pnpm)"$'\n'"node=$(prec_tool_version node)"
+      ;;
+    ts-root)
+      mapfile -t extra < <(prec_helpers_files dev/with-tmp-layout lib/tmp-layout)
+      checker+=$'\n'"$(ppjc_file_hashes "${extra[@]}")"
+      inputs="$(ppjc_inputs_all)"
+      env_text+=$'\n'"pnpm=$(prec_tool_version pnpm)"$'\n'"node=$(prec_tool_version node)"
+      ;;
+    cargo-fmt | cargo-clippy)
+      # clippy also reads include_str! files, .sqlx data and build.rs inputs, so the whole tree is the input.
+      inputs="$(ppjc_inputs_all)"
+      env_text+=$'\n'"cargo=$(prec_tool_version cargo)"$'\n'"rustc=$(prec_tool_version rustc)"
+      env_text+=$'\n'"$(ppjc_env_lines 'RUSTFLAGS' 'RUSTC*' 'RUSTDOCFLAGS' 'CARGO_*' 'RUSTUP_*' 'SQLX_*')"
+      env_text+=$'\nformat_apply='"${prec_pr_format_apply:-0}"
+      ;;
+    *) return 1 ;;
+  esac
+  _pjck_out="$(printf '%s\n' "$inputs" | ppjc_key "$job" "$root" "$checker" "$env_text")" || return 1
+  [[ -n "$_pjck_out" ]]
+}
+
+# prec_run_and_record <job> <key> <log-file> <root> <cmd…> — run a job in its child shell and record the pass. A job
+# that exits 0 only by skipping (a SKIPPED: notice or a "warn: … skipped" line) is not a pass and is not recorded; a
+# failing job drops any older record, so a flaky job cannot keep an old pass alive.
+prec_run_and_record() {
+  local -r job="$1" key="$2" log_file="$3" root="$4"
+  shift 4
+  local rc=0
+
+  # The job subshell already runs with errexit off (start_parallel_job), so the status is read, not trapped.
+  "$@"
+  rc=$?
+  if [[ -n "$key" ]]; then
+    if (( rc != 0 )); then
+      ppjc_forget "$root" "$job"
+    elif runner_exec "prec job log skipped notice" --probe -- grep -Eq '^[[:space:]]*SKIPPED: |^==> warn: .*skipped' "$log_file"; then
+      # a skip is not a pass, and it must not leave an older pass standing for the same job
+      ppjc_forget "$root" "$job"
+    else
+      # A pass is stored only for the inputs the job could have read: if the tree moved while it ran, the key
+      # computed at the start describes content it never checked.
+      local key_after=''
+      ppjc_manifest_reset
+      if prec_job_cache_key key_after "$job" "$root" && [[ "$key_after" == "$key" ]]; then
+        ppjc_store "$root" "$job" "$key"
+      else
+        ppjc_forget "$root" "$job"
+      fi
+    fi
+  fi
+  return "$rc"
 }
