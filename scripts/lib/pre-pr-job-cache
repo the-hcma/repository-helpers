@@ -7,11 +7,13 @@
 # key and reruns only the jobs whose key no longer matches. Only a pass is recorded: a failing job drops
 # its record, a job that passed by skipping (a `SKIPPED:` notice) is never recorded, and a job that
 # cannot name its inputs is not cached at all. The one exception is a test file run by run-tests --reuse:
-# its pass is recorded with the [SKIP] / SKIPPED: lines it printed in a ".skips" sidecar (ppjc_store_skips),
-# the lines are printed again on every reuse, and run-tests bounds such a pass with RUN_TESTS_SKIP_REUSE_TTL_S.
+# its pass is recorded with the [SKIP] / SKIPPED: lines it printed, kept after the first line of the same record
+# file so key and lines are published in one rename (ppjc_store's fourth argument), the lines are printed again on
+# every reuse (ppjc_hit_skips), and a pass that carries them is reused only within the skip TTL its caller gives
+# ppjc_hit (run-tests: RUN_TESTS_SKIP_REUSE_TTL_S); a caller that gives none never reuses one.
 #
 # Records live under ${PRE_PR_CHECKS_CACHE_DIR:-~/scratch/repository-helpers}/pre-pr-jobs/<scope>/<job>,
-# one file per job holding "<key> <epoch> <job>". They are advisory and best effort: an unreadable or
+# one file per job holding "<key> <epoch> <job>" and, for a pass that printed skip lines, those lines after it. They are advisory and best effort: an unreadable or
 # unwritable record directory only means the job runs.
 #
 # Switches: PRE_PR_CHECKS_JOB_CACHE=0 turns reuse and recording off; PRE_PR_CHECKS_FORCE_RERUN=1
@@ -79,30 +81,47 @@ ppjc_record_file() {
   printf '%s/%s/%s\n' "$(ppjc_state_dir)" "$scope" "$(ppjc_sha "$2" | cut -c1-32)"
 }
 
-# ppjc_hit <root> <job> <key> [ttl_seconds] — true when the job has a recorded pass under exactly this key
-# (and, with a TTL, a young enough one).
+# ppjc_hit <root> <job> <key> [ttl_seconds [skip_ttl_seconds]] — true when the job has a recorded pass under exactly
+# this key, and, with a ttl above 0, one younger than that many seconds. A pass that carries skip lines depends on host
+# facts the key cannot see, so it is a hit only with a skip TTL above 0 and younger than it (no skip TTL, or 0, never
+# reuses it); its lines are left in ppjc_hit_skips, read in the same pass over the record as the key.
+ppjc_hit_skips=''
 ppjc_hit() {
-  local -r root="$1" job="$2" key="$3" ttl="${4:-0}"
+  local -r root="$1" job="$2" key="$3" ttl="${4:-0}" skip_ttl="${5:-0}"
   local file rec_key rec_at
+  local -a rec=()
 
+  ppjc_hit_skips=''
   file="$(ppjc_record_file "$root" "$job")" || return 1
   [[ -f "$file" ]] || return 1
-  read -r rec_key rec_at _ <"$file" || return 1
+  mapfile -t rec <"$file" 2>/dev/null || return 1
+  read -r rec_key rec_at _ <<<"${rec[0]:-}"
   [[ "$rec_key" == "$key" && "$rec_at" =~ ^[0-9]+$ ]] || return 1
   if (( ttl > 0 )); then
     (( rec_at <= EPOCHSECONDS && EPOCHSECONDS - rec_at < ttl )) || return 1
   fi
+  if (( ${#rec[@]} > 1 )); then
+    (( skip_ttl > 0 && rec_at <= EPOCHSECONDS && EPOCHSECONDS - rec_at < skip_ttl )) || return 1
+    printf -v ppjc_hit_skips '%s\n' "${rec[@]:1}"
+    ppjc_hit_skips="${ppjc_hit_skips%$'\n'}"
+  fi
   return 0
 }
 
-# ppjc_store <root> <job> <key> — record a pass (atomic, best effort).
+# ppjc_store <root> <job> <key> [skip-lines] — record a pass: "<key> <epoch> <job>", then the skip lines the run
+# printed (none for a job that printed none), in one file renamed into place, so a reader never sees a key without
+# the lines that belong to it. Best effort like the rest: a write that fails records nothing.
 ppjc_store() {
-  local -r root="$1" job="$2" key="$3"
+  local -r root="$1" job="$2" key="$3" lines="${4:-}"
   local file
 
   file="$(ppjc_record_file "$root" "$job")" || return 0
   mkdir -p -- "${file%/*}" 2>/dev/null || return 0
-  printf '%s %s %s\n' "$key" "$EPOCHSECONDS" "$job" >"${file}.$$.tmp" 2>/dev/null || return 0
+  if [[ -n "$lines" ]]; then
+    printf '%s %s %s\n%s\n' "$key" "$EPOCHSECONDS" "$job" "$lines" >"${file}.$$.tmp" 2>/dev/null || return 0
+  else
+    printf '%s %s %s\n' "$key" "$EPOCHSECONDS" "$job" >"${file}.$$.tmp" 2>/dev/null || return 0
+  fi
   mv -- "${file}.$$.tmp" "$file" 2>/dev/null || rm -f -- "${file}.$$.tmp"
   return 0
 }
@@ -111,45 +130,8 @@ ppjc_store() {
 ppjc_forget() {
   local file
   file="$(ppjc_record_file "$1" "$2")" || return 0
-  rm -f -- "$file" "${file}.skips" 2>/dev/null || true
+  rm -f -- "$file" 2>/dev/null || true
   return 0
-}
-
-# ppjc_store_skips <root> <job> <skip-lines> — keep the skip lines a recorded pass printed beside its record, written
-# through a temporary name so a reader never sees half of them. Call it before ppjc_store, and drop the record when it
-# fails: a pass whose skip lines were lost would look like a pass with none. An empty list removes a sidecar left by an
-# older pass of the same job. The caller bounds a pass that carries skips (ppjc_has_skips) with a TTL of its own.
-ppjc_store_skips() {
-  local -r root="$1" job="$2" lines="$3"
-  local file
-
-  file="$(ppjc_record_file "$root" "$job")" || return 1
-  if [[ -z "$lines" ]]; then
-    rm -f -- "${file}.skips" 2>/dev/null || true
-    return 0
-  fi
-  mkdir -p -- "${file%/*}" 2>/dev/null || return 1
-  if printf '%s\n' "$lines" >"${file}.skips.$$.tmp" 2>/dev/null && mv -f -- "${file}.skips.$$.tmp" "${file}.skips" 2>/dev/null; then
-    return 0
-  fi
-  rm -f -- "${file}.skips.$$.tmp" 2>/dev/null || true
-  return 1
-}
-
-# ppjc_skips <root> <job> — print the skip lines stored with the pass, nothing when it carries none.
-ppjc_skips() {
-  local file
-  file="$(ppjc_record_file "$1" "$2")" || return 0
-  [[ -f "${file}.skips" ]] || return 0
-  cat -- "${file}.skips" 2>/dev/null || true
-  return 0
-}
-
-# ppjc_has_skips <root> <job> — whether the recorded pass printed skip lines.
-ppjc_has_skips() {
-  local file
-  file="$(ppjc_record_file "$1" "$2")" || return 1
-  [[ -s "${file}.skips" ]]
 }
 
 # ppjc_note_reused <job> <key> — the one line every reused job prints.
