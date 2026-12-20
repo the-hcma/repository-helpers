@@ -82,6 +82,8 @@ Top-level scripts (see [README.md](./README.md) for operator-oriented summaries)
 
 Shared libraries live under `scripts/lib/` (runner, repo-practices, agent-review, on-deploy-deps, release-age-defaults, …).
 
+Mail-sending tools pass their own display name to `repo_helpers_email_from_header` and do not format the `From` header themselves. The header is `"<tool name> (<host>)" <bare-address>`, and the envelope sender stays the bare address.
+
 ---
 
 ## Language & Runtime
