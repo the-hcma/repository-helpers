@@ -307,16 +307,18 @@ job_shellcheck() {
     export CI_SHELLCHECK_BIN_DIR="${HOME}/.cache/repository-helpers/bin"
     export PATH="${CI_SHELLCHECK_BIN_DIR}:${PATH}"
     ci_shellcheck_ensure
-    # Per-file reuse (#1027): shellcheck judges a file by its own text and the pinned version, so a file whose
-    # recorded pass still matches is not checked again. A failing run records nothing and drops nothing.
+    # Reuse (#1027): when every file's recorded pass still matches (its text, the pinned version and the list of
+    # checked files, since a file is judged together with the files it sources) nothing is checked again. When any
+    # file misses, the whole set is checked in one run, as CI does, so a sourced file is always among the inputs.
     local -a todo=() keys=() all_keys=()
-    local f key sc_status
+    local f i key sc_status
     sc_ver="$(runner_exec_stdout "pre-pr shellcheck version" --probe -- shellcheck --version)" || sc_ver=''
     sc_ver="${sc_ver#*version: }"
     sc_ver="${sc_ver%%$'\n'*}"
     sc_checker="$(ppjc_file_hashes "${script_dir}/../lib/ci-shellcheck" "${script_dir}/../lib/ci-shellcheck-policy" \
       "${script_dir}/pre-pr-checks")"
     sc_env="$(ppjc_env_lines SHELLCHECK_VERSION 'CI_SHELLCHECK_*')"$'\n'"$(prec_user_shellcheckrc_hash)"$'\n'"sc=${sc_ver}"
+    sc_env+=$'\n'"files=$(printf '%s\n' "${files[@]#"${check_root}"/}" | LC_ALL=C sort | ppjc_sha_stdin)"
     ppjc_context "$check_root" >/dev/null || true
     for f in "${files[@]}"; do
       if file_pass_key key "$f" "$sc_checker" "$sc_env"; then
@@ -324,10 +326,10 @@ job_shellcheck() {
         if ! ppjc_forced shellcheck && ppjc_hit "$check_root" "shellcheck:${f#"${check_root}"/}" "$key"; then
           continue
         fi
-        keys+=("$key")
       else
-        keys+=('')
+        key=''
       fi
+      keys+=("$key")
       todo+=("$f")
     done
     if (( ${#todo[@]} == 0 )); then
@@ -337,21 +339,10 @@ job_shellcheck() {
     # Match .github/workflows/ci.yml severity (no suppressions) for helpers-style.
     # run_command returns its status; under `|| rc=$?` set -e is off, so stop here before anything is recorded.
     sc_status=0
-    local -a run_list=("${todo[@]}")
-    local -A in_run=()
-    for f in "${todo[@]}"; do in_run["$f"]=1; done
-    for f in "${todo[@]}"; do
-      sc_dep_files "$f"
-      for key in "${sc_dep_out[@]+"${sc_dep_out[@]}"}"; do
-        [[ -z "${in_run[$key]+x}" ]] || continue
-        in_run["$key"]=1
-        run_list+=("$key")
-      done
-    done
-    run_command "pre-pr shellcheck" shellcheck -S info "${run_list[@]}" || sc_status=$?
+    run_command "pre-pr shellcheck" shellcheck -S info "${files[@]}" || sc_status=$?
     if (( sc_status != 0 )); then
       # a failed run does not say which file failed: drop every record of the files it checked
-      for f in "${run_list[@]}"; do ppjc_forget "$check_root" "shellcheck:${f#"${check_root}"/}"; done
+      for f in "${files[@]}"; do ppjc_forget "$check_root" "shellcheck:${f#"${check_root}"/}"; done
       exit "$sc_status"
     fi
     # re-read the files and store a pass only for a file whose key is unchanged since it was computed
@@ -366,46 +357,8 @@ job_shellcheck() {
   return "$rc"
 }
 
-# sc_dep_files <abs-path> — fill sc_dep_out with every other checked file the file reaches through `source` / `.` lines,
-# directly or through the files those source in turn. A source resolves only against the files the linter is given, so
-# a partial run must name the whole chain or it reports SC1091 for each one a full run would have found. Only real
-# source lines count (a comment or a word in prose does not), so the chain stays as small as the linter's own. Call it
-# in the current shell (not inside $(...) or <(...)): the per-file lookups are cached in sc_direct_cache between calls.
-declare -A sc_direct_cache=()
-declare -a sc_dep_out=()
-sc_dep_files() {
-  local -r abs="$1"
-  local cur other tok
-  local -a queue=("$abs")
-  local -A seen=(["$abs"]=1)
-  local -A toks=()
-
-  sc_dep_out=()
-  while (( ${#queue[@]} > 0 )); do
-    cur="${queue[0]}"
-    queue=("${queue[@]:1}")
-    if [[ -z "${sc_direct_cache[$cur]+x}" ]]; then
-      toks=()
-      while IFS= read -r tok; do toks["$tok"]=1; done < <(grep -E '^[[:space:]]*(source|\.)[[:space:]]' "$cur" 2>/dev/null \
-        | grep -oE '[A-Za-z0-9._-]+' | LC_ALL=C sort -u)
-      sc_direct_cache["$cur"]=''
-      for other in "${files[@]}"; do
-        if [[ "$other" != "$cur" && -n "${toks[${other##*/}]+x}" ]]; then
-          sc_direct_cache["$cur"]+="${other}"$'\n'
-        fi
-      done
-    fi
-    while IFS= read -r other; do
-      [[ -n "$other" && -z "${seen[$other]+x}" ]] || continue
-      seen["$other"]=1
-      queue+=("$other")
-      sc_dep_out+=("$other")
-    done <<<"${sc_direct_cache[$cur]}"
-  done
-}
-
 # file_pass_key <out-var> <abs-path> <checker> <env> — the key of one file's shellcheck pass: its content and mode, the
-# pinned shellcheck version and the checker. Non-zero when the tree cannot be read (the file is then checked).
+# pinned shellcheck version, the checker and (through <env>) the list of checked files. Non-zero when the tree cannot be read (the file is then checked).
 file_pass_key() {
   local -n _sfk_out=$1
   local -r abs="$2" checker="$3" env_text="$4"
@@ -414,15 +367,7 @@ file_pass_key() {
   _sfk_out=''
   ppjc_enabled || return 1
   ppjc_manifest_load "$check_root" || return 1
-  # A file is judged together with the files it sources (SC2154 depends on what they assign), so every other
-  # checked file whose base name this one mentions is part of its key
-  local -a deps=("$rel")
-  local other
-  sc_dep_files "$abs"
-  for other in "${sc_dep_out[@]+"${sc_dep_out[@]}"}"; do
-    deps+=("${other#"${check_root}"/}")
-  done
-  _sfk_out="$({ ppjc_inputs_for "${deps[@]}"; ppjc_inputs_matching '(^|/)\.?shellcheckrc$'; } | ppjc_key "shellcheck:${rel}" "$check_root" "$checker" "$env_text")" \
+  _sfk_out="$({ ppjc_inputs_for "$rel"; ppjc_inputs_matching '(^|/)\.?shellcheckrc$'; } | ppjc_key "shellcheck:${rel}" "$check_root" "$checker" "$env_text")" \
     || return 1
   [[ -n "$_sfk_out" ]]
 }
