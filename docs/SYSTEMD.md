@@ -139,7 +139,9 @@ chmod 600 ~/.config/dep-updater.env
 | --- | --- |
 | `DEP_UPDATER_SMTP_HOST` | Mail host (`localhost` uses local **sendmail**; only required setting) |
 | `DEP_UPDATER_REPORT_TO` | Report recipient (default `johndoe@example.com`) |
-| `DEP_UPDATER_REPORT_FROM` | Sender address (default `dep-updater-batch@example.com`) |
+| `DEP_UPDATER_REPORT_FROM` | Bare sender address (default `dep-updater-batch@example.com`). The From header shows this tool's own name, `dep-updater batch (<host>)`, via the shared mail helper |
+| `DEP_UPDATER_BATCH_REPORT_FROM_NAME` | Display name for batch mail (default `dep-updater batch`) |
+| `DEP_UPDATER_NOTIFIER_REPORT_FROM_NAME` | Display name for notifier mail (default `dep-updater notifier`) |
 | `DEP_UPDATER_SMTP_PORT` | Remote SMTP port (default `587`; `25` for localhost) |
 | `DEP_UPDATER_SMTP_TLS` | `starttls` (default), `ssl`, or `plain` |
 | `DEP_UPDATER_SMTP_USER` / `DEP_UPDATER_SMTP_PASSWORD` | Remote SMTP AUTH (optional) |
@@ -151,7 +153,7 @@ Preview a report email without running the batch (uses the same env file):
 ./scripts/dep-updater-batch-run --print
 ```
 
-**Separate tool:** `scripts/dep-updater-notifier` emails when scans find *available* updates (dry-run). It loads the same `~/.config/dep-updater.env` for `DEP_UPDATER_REPORT_TO` / `DEP_UPDATER_REPORT_FROM`. The timer batch job applies updates and emails *run results* (success/failure per repo).
+**Separate tool:** `scripts/dep-updater-notifier` emails when scans find *available* updates (dry-run). It loads the same `~/.config/dep-updater.env` for `DEP_UPDATER_REPORT_TO` / `DEP_UPDATER_REPORT_FROM`. Its From header uses its own name, `dep-updater notifier (<host>)`. The timer batch job applies updates and emails *run results* (success/failure per repo). Every mail-sending tool passes its own name to `repo_helpers_email_from_header`. The envelope sender stays the bare address.
 
 ### Install
 
