@@ -219,8 +219,26 @@ sd_runner_readlink() {
   runner_exec_stdout "$label" -- sh -c 'readlink "$1" 2>/dev/null || true' _ "$path"
 }
 
+# Commit both refresh checks read. Set once so opt-out and deploy cannot mix
+# declarations from two HEAD values.
+sd_refresh_pinned_commit=""
+# Blob id of the deploy entry accepted by sd_refresh_deploy_declared.
+sd_refresh_deploy_object=""
+
+# sd_refresh_pin_commit
+# Records the primary checkout HEAD once for the refresh deploy decision.
+sd_refresh_pin_commit() {
+  if [[ -z "$sd_refresh_pinned_commit" ]]; then
+    sd_refresh_pinned_commit="$(
+      sd_runner_git_c_stdout "$main_repo" "start-development pin refresh commit" -- \
+        rev-parse HEAD
+    )" || return 1
+  fi
+  [[ -n "$sd_refresh_pinned_commit" ]]
+}
+
 # sd_refresh_head_object <path> <mode>
-# Prints the HEAD object id when <path> is exactly one blob with <mode>.
+# Prints the pinned-commit object id when <path> is exactly one blob with <mode>.
 # A missing path, a directory, a descendant, or any other mode prints nothing
 # and returns 1.
 sd_refresh_head_object() {
@@ -232,9 +250,10 @@ sd_refresh_head_object() {
   local head_object=""
   local head_path=""
 
+  sd_refresh_pin_commit || return 1
   head_entry="$(
     sd_runner_git_c_stdout "$main_repo" "start-development head entry ${path}" -- \
-      ls-tree HEAD -- "$path"
+      ls-tree "$sd_refresh_pinned_commit" -- "$path"
   )" || return 1
   if [[ -z "$head_entry" || "$head_entry" == *$'\n'* ]]; then
     return 1
@@ -272,11 +291,12 @@ sd_refresh_deploy_declared() {
   head_object="$(sd_refresh_head_object scripts/deploy 100755)" || return 1
   work_object="$(
     sd_runner_git_c_stdout "$main_repo" "start-development deploy entry bytes" -- \
-      hash-object -- scripts/deploy
+      hash-object --no-filters -- scripts/deploy
   )" || return 1
   if [[ "$work_object" != "$head_object" ]]; then
     return 1
   fi
+  sd_refresh_deploy_object="$head_object"
 }
 
 # sd_refresh_run_repo_deploy
@@ -287,6 +307,25 @@ sd_refresh_run_repo_deploy() {
   local -r deploy_entry="${main_repo}/scripts/deploy"
   local deploy_exit=0
   local deploy_uuid=""
+  local current_commit=""
+  local current_object=""
+
+  # Re-read the commit and the checkout bytes immediately before exec. A change
+  # after the declaration check must not run unverified bytes.
+  current_commit="$(
+    sd_runner_git_c_stdout "$main_repo" "start-development refresh commit before deploy" -- \
+      rev-parse HEAD
+  )" || current_commit=""
+  current_object="$(
+    sd_runner_git_c_stdout "$main_repo" "start-development deploy bytes before exec" -- \
+      hash-object --no-filters -- scripts/deploy
+  )" || current_object=""
+  if [[ -z "$sd_refresh_pinned_commit" || "$current_commit" != "$sd_refresh_pinned_commit" \
+    || -z "$sd_refresh_deploy_object" || "$current_object" != "$sd_refresh_deploy_object" ]]; then
+    printf 'ERROR: REFRESH_DEPLOY_FAILED repo=%s entry=scripts/deploy exit=%s\n' \
+      "$gh_repo" "2" >&2
+    exit 1
+  fi
 
   echo "Running scripts/deploy to apply any updates..."
   # cd failure must not use status 1: refresh treats deploy exit 1 as "no change".
@@ -314,21 +353,30 @@ sd_repo_manages_own_setup_service() {
   local -r generic_setup_service="${_sd_script_dir}/../setup-service"
   local head_object=""
   local cmp_exit=0
-  local cmp_script=""
+  local blob_file=""
   local main_q=""
   local object_q=""
-  local generic_q=""
+  local blob_q=""
 
   if [[ ! -f "$generic_setup_service" ]]; then
     return 1
   fi
   head_object="$(sd_refresh_head_object scripts/setup-service 100755)" || return 1
+  if [[ -z "${RUNNER_SESSION_DIR:-}" ]]; then
+    return 1
+  fi
+  blob_file="${RUNNER_SESSION_DIR}/refresh-setup-service.blob"
   printf -v main_q '%q' "$main_repo"
   printf -v object_q '%q' "$head_object"
-  printf -v generic_q '%q' "$generic_setup_service"
-  cmp_script="set -o pipefail; git -C ${main_q} cat-file blob ${object_q} | cmp -s - ${generic_q}"
-  runner_sh "start-development cmp HEAD setup-service vs generic" --probe \
-    -- "$cmp_script" || cmp_exit=$?
+  printf -v blob_q '%q' "$blob_file"
+  # Write the blob to a file before comparing. A pipe into cmp can SIGPIPE
+  # cat-file, and pipefail would then report 141 instead of a content difference.
+  runner_sh "start-development write HEAD setup-service blob" -- \
+    "git -C ${main_q} cat-file blob ${object_q} > ${blob_q}" || return 1
+  runner_exec "start-development cmp HEAD setup-service vs generic" --probe \
+    -- cmp -s "$blob_file" "$generic_setup_service" || cmp_exit=$?
+  runner_exec "start-development remove HEAD setup-service blob" -- \
+    rm -f "$blob_file" || true
   if (( cmp_exit == 1 )); then
     return 0
   fi
@@ -1103,8 +1151,16 @@ if [[ "$refresh" == "true" ]]; then
     if [[ "$strict_lockfiles" == "true" ]]; then
         setup_service_args+=(--strict-lockfiles)
     fi
-    if sd_repo_manages_own_setup_service && sd_refresh_deploy_declared; then
-        sd_refresh_run_repo_deploy
+    sd_refresh_pin_commit
+    if sd_repo_manages_own_setup_service; then
+        if sd_refresh_deploy_declared; then
+            sd_refresh_run_repo_deploy
+        else
+            # HEAD already opted out. Do not hand the checkout to generic
+            # setup-service, which rechecks the working tree and can adopt units
+            # when the local installer is missing.
+            echo "ℹ️  ${service_name} manages its own systemd deployment (scripts/setup-service) — skipping generic adoption."
+        fi
     elif [[ -x "$setup_service" ]]; then
         echo "Running setup-service to apply any updates..."
         "$setup_service" "${setup_service_args[@]}"
