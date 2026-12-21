@@ -73,9 +73,10 @@ cat >"$stub" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == '--version' || "${1:-}" == 'version' ]]; then printf 'desloppify 1.0\n'; exit 0; fi
-lang='' scan_path='' state_file=''
+lang='' scan_path='' state_file='' excludes_seen=''
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --exclude) excludes_seen+="$2 "; shift 2 ;;
     --lang) lang="$2"; shift 2 ;;
     --path) scan_path="$2"; shift 2 ;;
     --state) state_file="$2"; shift 2 ;;
@@ -84,6 +85,7 @@ while [[ $# -gt 0 ]]; do
 done
 files="$(cd "$scan_path" && find . -type f -not -path './.desloppify/*' -not -path './.git/*' | sort | tr '\n' ' ')"
 printf '%s %s %s\n' "$lang" "$(basename "$scan_path")" "$files" >>"$STUB_LOG"
+printf 'excludes: %s\n' "$excludes_seen" >>"${STUB_LOG}.excludes"
 finding=''
 if [[ -n "${STUB_FINDING_FILE:-}" && "$(basename "$scan_path")" != base* ]]; then
   finding="\"shellcheck_warning::${STUB_FINDING_FILE}::1\": {\"id\": \"shellcheck_warning::${STUB_FINDING_FILE}::1\", \"status\": \"open\", \"tier\": 3, \"detector\": \"shellcheck_warning\", \"file\": \"${STUB_FINDING_FILE}\", \"summary\": \"SC2086 quote it\"}"
@@ -255,6 +257,92 @@ nometrics_out="$(STUB_NO_METRICS=1 run_gate "$nx_repo" --mode full)" || nometric
 assert_exit_nonzero 'a state file with no codebase_metrics fails closed' "$nometrics_out" "$nometrics_rc"
 assert_contains 'and names the zero-scan error' "$nometrics_out" 'ERROR: DESLOPPIFY_NO_FILES_SCANNED lang=bash'
 
+printf '\n=== classifier edge cases raised in review (#1037) ===\n'
+ec_repo="${work_tmp}/edge-cases"
+init_test_git_repo "$ec_repo"
+mkdir -p "${ec_repo}/scripts" "${ec_repo}/tests" "${ec_repo}/outside"
+printf '#!/usr/bin/env bash\necho b\n' >"${ec_repo}/scripts/build"
+printf '#!/usr/bin/env bash\necho t\n' >"${ec_repo}/tests/run.test"
+printf 'x = 1\n' >"${ec_repo}/gone.py"
+printf 'x = 1\n' >"${ec_repo}/kept.py"
+ln -s /etc/hosts "${ec_repo}/link.py"
+commit_all "$ec_repo"
+rm -f "${ec_repo}/gone.py"
+ec_all="$(classify "$ec_repo" '' all '["build"]')"
+assert_contains 'a file named like an excluded directory is still classified' "$ec_all" $'bash\tscripts/build'
+assert_contains 'a bash harness with an unknown suffix is classified by its shebang' "$ec_all" $'bash\ttests/run.test'
+assert_contains 'a file that exists is classified' "$ec_all" $'python\tkept.py'
+assert_not_contains 'a tracked file deleted from the working tree is not source' "$ec_all" 'gone.py'
+assert_not_contains 'a symlink with a source extension is not source' "$ec_all" 'link.py'
+ec_paths="$(printf 'gone.py\nkept.py\n' | classify "$ec_repo" '' paths)"
+assert_contains 'a deletion in the changed set still counts by its extension' "$ec_paths" $'python\tgone.py'
+ec_excl="$(classify "$ec_repo" '' all '["scripts/build"]')"
+assert_not_contains 'an explicit path exclusion still removes the file' "$ec_excl" 'scripts/build'
+# a symlinked parent directory leads outside the repository
+sl_repo="${work_tmp}/symlinked-parent"
+init_test_git_repo "$sl_repo"
+mkdir -p "${work_tmp}/elsewhere"
+printf '#!/usr/bin/env bash\necho x\n' >"${work_tmp}/elsewhere/tool"
+ln -s "${work_tmp}/elsewhere" "${sl_repo}/scripts"
+commit_all "$sl_repo"
+assert_not_contains 'a file reached through a symlinked directory is not classified' "$(classify "$sl_repo" '' all)" 'scripts/tool'
+# an unreadable candidate fails the classification instead of vanishing
+un_repo="${work_tmp}/unreadable"
+init_test_git_repo "$un_repo"
+printf '#!/usr/bin/env bash\necho x\n' >"${un_repo}/secret-tool"
+commit_all "$un_repo"
+chmod 000 "${un_repo}/secret-tool"
+un_rc=0
+un_out="$(classify "$un_repo" '' all 2>&1)" || un_rc=$?
+chmod 644 "${un_repo}/secret-tool"
+if [[ "$(id -u)" != 0 ]]; then
+  assert_exit_nonzero 'an unreadable extensionless script fails the classification' "$un_out" "$un_rc"
+  assert_contains 'and names the path' "$un_out" 'DESLOPPIFY_CLASSIFY_FAILED secret-tool'
+fi
+# an extensionless script over 1 MB is still classified by its first line
+big_repo="${work_tmp}/big-script"
+init_test_git_repo "$big_repo"
+{ printf '#!/usr/bin/env bash\n'; head -c 1200000 /dev/zero | tr '\0' '#'; printf '\n'; } >"${big_repo}/huge"
+commit_all "$big_repo"
+assert_contains 'a large extensionless script is classified from its first line' "$(classify "$big_repo" '' all)" $'bash\thuge'
+big_commit="$(git -C "$big_repo" rev-parse HEAD)"
+assert_contains 'and so is one read from a commit' "$(classify "$big_repo" "$big_commit" all)" $'bash\thuge'
+
+printf '\n=== an exclude written for one file does not remove another that is only staged under that name (#1037) ===\n'
+ex_repo="${work_tmp}/exclude-staged"
+init_test_git_repo "$ex_repo"
+mkdir -p "${ex_repo}/scripts" "${ex_repo}/.github/ci"
+printf '#!/usr/bin/env bash\necho a\n' >"${ex_repo}/scripts/tool"
+printf '#!/usr/bin/env bash\necho b\n' >"${ex_repo}/scripts/tool.sh"
+printf '#!/usr/bin/env bash\necho c\n' >"${ex_repo}/scripts/other"
+printf '{"excludes": ["scripts/tool.sh"]}\n' >"${ex_repo}/.github/ci/desloppify.json"
+commit_all "$ex_repo"
+rm -f "${work_tmp}/stub.log" "${work_tmp}/stub.log.excludes"
+ex_rc=0
+ex_out="$(STUB_FINDING_FILE='scripts/tool.sh' run_gate "$ex_repo" --mode full)" || ex_rc=$?
+ex_seen="$(cat "${work_tmp}/stub.log")"
+assert_contains 'the extensionless script that is not excluded is staged and scanned' "$ex_seen" './scripts/other.sh'
+assert_not_contains 'the staged scan is not given the original-path exclude' "$(cat "${work_tmp}/stub.log.excludes")" 'scripts/tool.sh'
+
+printf '\n=== a finding keeps its identity when another file takes the staged name (#1037) ===\n'
+id_probe="$(python3 - "$lib" <<'PYP'
+import re, sys
+text = open(sys.argv[1]).read()
+start = text.index('def finding_name(')
+end = text.index('def load_findings(')
+ns = {"re": re}
+exec(text[start:end], ns)
+fn = ns["finding_name"]
+item = {"id": "security::scripts/tool.py::security::B110::scripts/tool.py::6"}
+# the staged copy of scripts/tool was named tool.py in the base and tool.py.py in the head
+base = fn(item, None, "security", "scripts/tool.py", "s", "scripts/tool")
+item_head = {"id": "security::scripts/tool.py.py::security::B110::scripts/tool.py.py::6"}
+head = fn(item_head, None, "security", "scripts/tool.py.py", "s", "scripts/tool")
+print("same" if base == head else f"differ {base} {head}")
+PYP
+)"
+assert_eq 'the identity does not depend on which staged name the script got' "$id_probe" 'same'
+
 printf '\n=== bash needs shellcheck, and its absence is an error not a silent pass ===\n'
 # A PATH holding the tools the gate needs, each linked from where this host has it, and no shellcheck, so the
 # host's own cannot hide the check (filtering directories out of PATH could drop bash with it).
@@ -268,10 +356,19 @@ for tool in bash python3 git awk sed cut sort find tr cat mktemp rm cp mkdir dir
 done
 no_tool_path="$bare_bin"
 nt_rc=0
+mkdir -p "${work_tmp}/empty-cache"
 nt_out="$(STUB_LOG="${work_tmp}/stub.log" PATH="$no_tool_path" DESLOPPIFY_BIN="$stub" \
-  "$dev" --mode full "$nx_repo" 2>&1)" || nt_rc=$?
+  CI_SHELLCHECK_BIN_DIR="${work_tmp}/empty-cache" "$dev" --mode full "$nx_repo" 2>&1)" || nt_rc=$?
 assert_exit_nonzero 'a bash scan without shellcheck fails' "$nt_out" "$nt_rc"
 assert_contains 'the failure names the tool' "$nt_out" 'ERROR: DESLOPPIFY_TOOL_MISSING lang=bash tool=shellcheck'
+# the pinned binary the pre-PR shellcheck job installs is found without being on PATH
+mkdir -p "${work_tmp}/cached-sc"
+cp "${tool_bin}/shellcheck" "${work_tmp}/cached-sc/shellcheck"
+rm -f "${work_tmp}/stub.log"
+nc_rc=0
+nc_out="$(STUB_LOG="${work_tmp}/stub.log" PATH="$no_tool_path" DESLOPPIFY_BIN="$stub" \
+  CI_SHELLCHECK_BIN_DIR="${work_tmp}/cached-sc" "$dev" --mode full "$nx_repo" 2>&1)" || nc_rc=$?
+assert_exit_0 'a shellcheck in the helpers cache directory is used when none is on PATH' "$nc_out" "$nc_rc"
 
 printf '\n=== a classifier that fails fails detection instead of reading as no source files (#1037) ===\n'
 not_git="${work_tmp}/not-a-git-dir"

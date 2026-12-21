@@ -342,24 +342,36 @@ for lang, spec in table.items():
         shebang_lang[prog] = lang
 
 
+def fail(message):
+    sys.stderr.write(f"ERROR: DESLOPPIFY_CLASSIFY_FAILED {message}\n")
+    raise SystemExit(1)
+
+
 def excluded(path):
-    parts = path.split("/")
+    # A bare name excludes a directory of that name, never a file that is merely called that: the file's
+    # own name is left out of the components compared.
+    directories = path.split("/")[:-1]
     for pattern in excludes:
-        if path == pattern or path.startswith(pattern + "/") or pattern in parts or fnmatch.fnmatchcase(path, pattern):
+        if path == pattern or path.startswith(pattern + "/") or pattern in directories or fnmatch.fnmatchcase(path, pattern):
             return True
     return False
 
 
+def has_suffix(path):
+    return "." in os.path.basename(path).lstrip(".")
+
+
 def by_extension(path):
+    # None means "no verdict from the name": a file with no suffix, or one this tool has no language for
+    # (a Bash harness named tests/x.test), is judged by its first line. The last suffix decides
+    # (a.test.py is python), except a .d.ts declaration file, which the TypeScript plugin skips and which is
+    # therefore no source.
     base = os.path.basename(path)
-    if "." not in base.lstrip("."):
-        return None
-    # The last suffix decides (a.test.py is python), except a .d.ts declaration file, which the
-    # TypeScript plugin skips and which is therefore no source.
     if base.endswith(".d.ts"):
         return ""
-    ext = os.path.splitext(base)[1]
-    return ext_lang.get(ext, "")
+    if not has_suffix(path):
+        return None
+    return ext_lang.get(os.path.splitext(base)[1])
 
 
 def by_shebang(head):
@@ -397,68 +409,99 @@ def git(*args, stdin=None):
     return done.stdout
 
 
+real_repo = os.path.realpath(repo)
+
+
+def regular_file(path):
+    # A regular file that stays inside the repository: not a symlink, and no symlinked parent directory
+    # either (a tracked scripts/tool under a scripts -> /elsewhere link is not the repository's own file).
+    full = os.path.join(repo, path)
+    if os.path.islink(full) or not os.path.isfile(full):
+        return False
+    return os.path.realpath(full) == os.path.join(real_repo, path)
+
+
 wanted = None
 if mode == "paths":
     wanted = {line.strip() for line in sys.stdin.read().splitlines() if line.strip()}
 
-# (path, blob id or None, is_regular): the tree of the ref, or the working tree (tracked and
-# untracked, not ignored), the same view the changed-file list uses.
+# (path, blob id or None, is_regular, is_missing, size): the tree of the ref, or the working tree (tracked
+# and untracked, not ignored), the same view the changed-file list uses.
 entries = []
 if ref:
-    # -l gives each blob's size, so an oversized extensionless file is never fetched to be skipped.
+    # -l gives each blob's size, so an oversized file with a suffix is never fetched to be skipped.
     for record in git("ls-tree", "-r", "-l", "-z", ref).split(b"\0"):
         if not record:
             continue
         meta, _, name = record.partition(b"\t")
         mode_bits, kind, oid, size = meta.decode().split()
-        readable = kind == "blob" and mode_bits != "120000" and size.isdigit() and int(size) <= max_script_bytes
-        entries.append((name.decode("utf-8", "surrogateescape"), oid, readable))
+        regular = kind == "blob" and mode_bits != "120000"
+        entries.append((name.decode("utf-8", "surrogateescape"), oid, regular, False, int(size) if size.isdigit() else 0))
 else:
     for name in git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0"):
         if name:
             path = name.decode("utf-8", "surrogateescape")
-            full = os.path.join(repo, path)
-            entries.append((path, None, os.path.isfile(full) and not os.path.islink(full)))
+            entries.append((path, None, regular_file(path), not os.path.lexists(os.path.join(repo, path)), -1))
 if wanted is not None:
-    known = {path for path, _, _ in entries}
-    entries = [e for e in entries if e[0] in wanted]
+    known = {entry[0] for entry in entries}
+    entries = [entry for entry in entries if entry[0] in wanted]
     # A changed file that is gone from the snapshot (a deletion) still counts by its extension.
-    entries += [(path, None, False) for path in sorted(wanted - known)]
+    entries += [(path, None, False, True, 0) for path in sorted(wanted - known)]
 
 result = {}
 pending = []
-for path, oid, regular in entries:
+for path, oid, regular, missing, size in entries:
     if excluded(path):
         continue
     lang = by_extension(path)
     if lang:
-        result[path] = lang
+        # Only a file that is there counts, except that a deletion in the changed set still participates.
+        if regular or (wanted is not None and missing):
+            result[path] = lang
     elif lang is None and regular:
+        if has_suffix(path):
+            if size < 0:
+                size = os.path.getsize(os.path.join(repo, path))
+            if size > max_script_bytes:
+                continue
         pending.append((path, oid))
 
 if ref and pending:
-    out = git("cat-file", "--batch", stdin="".join(f"{oid}\n" for _, oid in pending).encode())
-    pos = 0
-    for path, _ in pending:
-        end = out.index(b"\n", pos)
-        header = out[pos:end].split()
-        pos = end + 1
-        if len(header) == 3 and header[1] == b"blob":
+    import tempfile
+    with tempfile.TemporaryFile() as feed, tempfile.TemporaryFile() as errors:
+        feed.write("".join(f"{oid}\n" for _, oid in pending).encode())
+        feed.seek(0)
+        proc = subprocess.Popen(["git", "-C", repo, "cat-file", "--batch"], stdin=feed, stdout=subprocess.PIPE,
+                                stderr=errors)
+        # Streamed: only the first 256 bytes of a blob are kept, the rest is read and dropped.
+        for path, _ in pending:
+            header = proc.stdout.readline().split()
+            if len(header) != 3 or header[1] != b"blob":
+                fail(f"{path}: git cat-file could not read it")
             size = int(header[2])
-            lang = by_shebang(out[pos:pos + min(size, 256)]) if size <= max_script_bytes else None
-            pos += size + 1
+            head = proc.stdout.read(min(size, 256))
+            left = size - len(head)
+            while left > 0:
+                chunk = proc.stdout.read(min(left, 65536))
+                if not chunk:
+                    fail(f"{path}: the blob ended early")
+                left -= len(chunk)
+            proc.stdout.read(1)
+            lang = by_shebang(head)
             if lang:
                 result[path] = lang
+        proc.stdout.close()
+        if proc.wait() != 0:
+            errors.seek(0)
+            sys.stderr.write(errors.read().decode("utf-8", "replace"))
+            raise SystemExit(1)
 else:
     for path, _ in pending:
-        full = os.path.join(repo, path)
         try:
-            if os.path.getsize(full) > max_script_bytes:
-                continue
-            with open(full, "rb") as fh:
+            with open(os.path.join(repo, path), "rb") as fh:
                 lang = by_shebang(fh.read(256))
-        except OSError:
-            continue
+        except OSError as exc:
+            fail(f"{path}: {exc}")
         if lang:
             result[path] = lang
 
@@ -785,6 +828,7 @@ import json, os, shutil, sys
 # mode: check (count the files that need a staged name, copy nothing), auto (stage only when some do) or
 # force (stage whatever the count, so the head and the base of a ratchet are scanned from the same kind of tree).
 root, dest, lang, map_out, mode = sys.argv[1:6]
+real_root = os.path.realpath(root)
 exts = json.loads(os.environ["DESLOPPIFY_LANG_TABLE"])[lang]["ext"]
 paths = [line.split("\t", 1)[1] for line in sys.stdin.read().splitlines() if line.startswith(lang + "\t")]
 renamed = [path for path in paths if not path.endswith(tuple(exts))]
@@ -807,7 +851,9 @@ for path in paths:
         used.add(target)
         mapping[target] = path
     source = os.path.join(root, path)
-    if not os.path.isfile(source):
+    # Only the repository's own regular files are copied: never a symlink, and never a file reached through
+    # a symlinked directory, whose content lives outside the repository.
+    if os.path.islink(source) or not os.path.isfile(source) or os.path.realpath(source) != os.path.join(real_root, path):
         continue
     out = os.path.join(dest, target)
     os.makedirs(os.path.dirname(out), exist_ok=True)
@@ -872,7 +918,13 @@ ci_desloppify_scan_lang() {
     cd_target="$cd_stage_dir"
     printf '%s\t%s\n' "$cd_state_file" "$cd_map_file" >>"$cd_maps_file"
   fi
-  ci_desloppify_run_scan "$cd_target" "$cd_lang" "$cd_profile" "$cd_state_file" "$@"
+  if [[ "$cd_target" == "$cd_stage_dir" ]]; then
+    # The staged tree holds only files that passed the excludes under their original names, and a staged
+    # name (tool.sh for tool) must not be excluded by a rule written for another file (scripts/tool.sh).
+    ci_desloppify_run_scan "$cd_target" "$cd_lang" "$cd_profile" "$cd_state_file"
+  else
+    ci_desloppify_run_scan "$cd_target" "$cd_lang" "$cd_profile" "$cd_state_file" "$@"
+  fi
 
   if [[ "$cd_check_files" == '1' ]]; then
     mapfile -t cd_files < <(awk -F'\t' -v lang="$cd_lang" '$1 == lang { print $2 }' "$cd_classified")
@@ -901,8 +953,16 @@ raise SystemExit(0 if isinstance(total, int) and not isinstance(total, bool) and
 # the plugin hides a missing one (the scan reads the files and reports nothing), so a green run would
 # not mean the tool ran. Fails naming the tool. Other languages' tools are reported by desloppify itself.
 ci_desloppify_require_tools() {
-  local cd_lang
+  local cd_lang cd_sc_dir
   for cd_lang in "$@"; do
+    if [[ "$cd_lang" == 'bash' ]] && ! command -v shellcheck >/dev/null 2>&1; then
+      # The pre-PR shellcheck job installs its pinned binary here without touching the PATH of other jobs.
+      cd_sc_dir="${CI_SHELLCHECK_BIN_DIR:-${HOME:-}/.cache/repository-helpers/bin}"
+      if [[ -x "${cd_sc_dir}/shellcheck" ]]; then
+        PATH="${cd_sc_dir}:${PATH}"
+        export PATH
+      fi
+    fi
     if [[ "$cd_lang" == 'bash' ]] && ! command -v shellcheck >/dev/null 2>&1; then
       printf 'ERROR: DESLOPPIFY_TOOL_MISSING lang=bash tool=shellcheck: install it (apt-get install shellcheck, '
       printf 'brew install shellcheck); without it the bash scan reads the files and reports nothing\n'
@@ -1248,7 +1308,7 @@ def parse_specs(raw: str) -> list[tuple[str, str]]:
             out.append((lang.strip(), path.strip()))
     return out
 
-def finding_name(item: dict, dict_key, detector: str, raw_file: str, summary: str) -> str:
+def finding_name(item: dict, dict_key, detector: str, raw_file: str, summary: str, original_file: str = "") -> str:
     """Stable identity of a finding inside its file.
 
     desloppify builds ids as "<detector>::<file>::<name>", so the name segment survives a change
@@ -1258,6 +1318,10 @@ def finding_name(item: dict, dict_key, detector: str, raw_file: str, summary: st
     prefix = f"{detector}::{raw_file}"
     if ident.startswith(prefix):
         name = ident[len(prefix):].lstrip(":")
+        # Some detectors repeat the file in the name segment. A staged copy has another name in the base and
+        # in the head when a real tool.sh appears beside an extensionless tool, so the original name stands in.
+        if original_file and original_file != raw_file:
+            name = name.replace(raw_file, original_file)
         # Some detectors name a finding by its line (empty_catch::<line>), so adding lines above it
         # would change the key and read as a new finding. A trailing line number is dropped from the
         # key; the evaluator keeps the occurrence count per key, so a second finding of the same
@@ -1299,7 +1363,7 @@ def load_findings(
         summary = str(item.get("summary", "")).strip()
         if (file_path, detector, summary) in allowlist:
             continue
-        key = (lang, file_path, detector, finding_name(item, dict_key, detector, staged_file, summary))
+        key = (lang, file_path, detector, finding_name(item, dict_key, detector, staged_file, summary, raw_file))
         out[key].append({"lang": lang, "tier": tier, "detector": detector, "file": file_path, "summary": summary})
     return out
 
