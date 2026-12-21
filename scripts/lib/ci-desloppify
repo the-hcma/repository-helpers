@@ -405,12 +405,14 @@ if mode == "paths":
 # untracked, not ignored), the same view the changed-file list uses.
 entries = []
 if ref:
-    for record in git("ls-tree", "-r", "-z", ref).split(b"\0"):
+    # -l gives each blob's size, so an oversized extensionless file is never fetched to be skipped.
+    for record in git("ls-tree", "-r", "-l", "-z", ref).split(b"\0"):
         if not record:
             continue
         meta, _, name = record.partition(b"\t")
-        mode_bits, kind, oid = meta.decode().split()
-        entries.append((name.decode("utf-8", "surrogateescape"), oid, kind == "blob" and mode_bits != "120000"))
+        mode_bits, kind, oid, size = meta.decode().split()
+        readable = kind == "blob" and mode_bits != "120000" and size.isdigit() and int(size) <= max_script_bytes
+        entries.append((name.decode("utf-8", "surrogateescape"), oid, readable))
 else:
     for name in git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0"):
         if name:
@@ -490,7 +492,7 @@ ci_desloppify_detect_languages() {
   local -r cd_ref="${2:-}"
   local -r cd_excludes="${3:-[]}"
   local -a cd_langs=() cd_from_files=()
-  local cd_lang cd_known cd_seen
+  local cd_lang cd_known cd_seen cd_classified
 
   if ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" pyproject.toml; then
     cd_langs+=('python')
@@ -517,9 +519,12 @@ ci_desloppify_detect_languages() {
     cd_langs+=('swift')
   fi
 
-  mapfile -t cd_from_files < <(
-    ci_desloppify_classify "$cd_repo_dir" "$cd_ref" all "$cd_excludes" | cut -f1 | sort --unique
-  )
+  # Captured first, so a classifier that fails (python or git) fails the detection instead of reading as
+  # "no source files", which would let the gate skip with nothing examined.
+  cd_classified="$(ci_desloppify_classify "$cd_repo_dir" "$cd_ref" all "$cd_excludes")" || return 1
+  if [[ -n "$cd_classified" ]]; then
+    mapfile -t cd_from_files < <(printf '%s\n' "$cd_classified" | cut -f1 | sort --unique)
+  fi
   for cd_lang in "${cd_from_files[@]}"; do
     cd_seen=0
     for cd_known in "${cd_langs[@]}"; do
@@ -769,6 +774,10 @@ ci_desloppify_run_scan() {
 # Copies the files of one language into a staging directory, giving an extensionless script the
 # language's first extension (the plugins discover files by extension only), and writes the
 # "staged<TAB>original" map. Prints how many files were renamed; with none renamed nothing is staged.
+# Limit: the copy holds only that language's source files, not the project config next to them
+# (pyproject.toml, tsconfig.json, ...), so a language scanned this way does not see it; a language
+# whose files all carry an extension is scanned from the real tree and does. The staged name only
+# routes a file to its plugin: findings are keyed by detector and finding name, never by the staged file.
 ci_desloppify_stage_py() {
   cat <<'PY'
 import json, os, shutil, sys
@@ -781,6 +790,11 @@ if not renamed:
     print(0)
     raise SystemExit(0)
 used = set(paths)
+for path in paths:
+    parent = os.path.dirname(path)
+    while parent:
+        used.add(parent)
+        parent = os.path.dirname(parent)
 mapping = {}
 for path in paths:
     target = path
@@ -843,6 +857,11 @@ ci_desloppify_scan_lang() {
 metrics = (json.load(open(sys.argv[1])).get("codebase_metrics") or {}).get(sys.argv[2])
 raise SystemExit(3 if isinstance(metrics, dict) and metrics.get("total_files") == 0 else 0)' \
         "$cd_state_file" "$cd_lang" || cd_rc=$?
+      if (( cd_rc != 0 && cd_rc != 3 )); then
+        printf 'ERROR: desloppify state %s is unreadable; cannot confirm that the %s scan read any file\n' \
+          "$cd_state_file" "$cd_lang" >&2
+        return 1
+      fi
       if (( cd_rc == 3 )); then
         printf 'ERROR: DESLOPPIFY_NO_FILES_SCANNED lang=%s: %s %s file(s) in %s, but the scan read 0 (first: %s)\n' \
           "$cd_lang" "$cd_count" "$cd_lang" "$cd_scan_dir" "$(printf '%s, ' "${cd_files[@]:0:5}" | sed 's/, $//')" >&2
@@ -886,7 +905,7 @@ ci_desloppify_run() {
 ci_desloppify_run_at_root() {
   local -r cd_repo_dir="$1"
   local cd_config_path cd_cfg_json cd_mode cd_profile cd_min_tier
-  local cd_head cd_base cd_fork cd_lang cd_file cd_matched cd_classify_ref cd_excludes_json
+  local cd_head cd_base cd_fork cd_lang cd_file cd_matched cd_classify_ref cd_excludes_json cd_changed_classified
   local -a cd_langs=() cd_excludes=() cd_changed=() cd_active_langs=() cd_changed_langs=()
   local -a cd_head_specs=() cd_base_specs=()
 
@@ -1025,11 +1044,11 @@ if langs is not None:
     fi
     # The changed files are classified as the head snapshot has them (a shebang is read from the file),
     # so an extensionless script counts as a change in its language.
-    mapfile -t cd_changed_langs < <(
-      printf '%s\n' "${cd_changed[@]}" \
-        | ci_desloppify_classify "$cd_repo_dir" "$cd_classify_ref" paths "$cd_excludes_json" \
-        | cut -f1 | sort --unique
-    )
+    cd_changed_classified="$(printf '%s\n' "${cd_changed[@]}" \
+      | ci_desloppify_classify "$cd_repo_dir" "$cd_classify_ref" paths "$cd_excludes_json")" || return 1
+    if [[ -n "$cd_changed_classified" ]]; then
+      mapfile -t cd_changed_langs < <(printf '%s\n' "$cd_changed_classified" | cut -f1 | sort --unique)
+    fi
     for cd_lang in "${cd_langs[@]}"; do
       cd_matched=0
       for cd_file in "${cd_changed_langs[@]}"; do
