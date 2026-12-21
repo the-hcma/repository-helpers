@@ -1160,39 +1160,49 @@ prec_note_desloppify_not_adopted() {
   return 0
 }
 
-# prec_desloppify_ensure_shellcheck — the bash scan needs the pinned shellcheck. The shellcheck job installs it into the
-# same directory in its own subshell, with no ordering between the two jobs, so this takes the lock that job takes
-# (an exclusive flock on a file next to the install directory) and runs the same idempotent ensure under it: whichever
-# job comes second finds the binary in place. Without flock the ensure runs unguarded, as the org-audit lock does.
+# prec_desloppify_ensure_shellcheck [strict] — the bash scan needs the pinned shellcheck. The shellcheck job installs it
+# into the same directory in its own subshell, with no ordering between the two jobs, so this takes the lock that job
+# takes (an exclusive flock on a file in the user-writable state directory, never next to the binary: a supported
+# CI_SHELLCHECK_BIN_DIR=/usr/local/bin is not writable by a non-root caller) and runs the same idempotent ensure under
+# it: whichever job comes second finds the binary in place. Each step that fails to set the lock up ends the subshell
+# with 75 explicitly (a subshell on the left of || ignores set -e), and the install never runs without the lock when
+# flock exists. Without flock the ensure runs unguarded, as the org-audit lock does. An ensure that fails is a NOTE and
+# success for the desloppify job (the scan reports the missing tool itself), and a failure with "strict".
 prec_desloppify_ensure_shellcheck() {
-  local lib="${_prec_lib_dir}/ci-shellcheck" dir lock_fd='' ens_rc=0
+  local -r strict="${1:-}"
+  local lib="${_prec_lib_dir}/ci-shellcheck" dir lock_file lock_fd='' ens_rc=0
   [[ -f "$lib" ]] || return 0
   dir="${CI_SHELLCHECK_BIN_DIR:-${HOME:-}/.cache/repository-helpers/bin}"
+  lock_file="${PRE_PR_CHECKS_SHELLCHECK_LOCK:-${PRE_PR_CHECKS_CACHE_DIR:-${HOME:-}/scratch/repository-helpers}/shellcheck-install.lock}"
   (
-    set -euo pipefail
+    set -uo pipefail
     # the shellcheck job has sourced it already in its own subshell, and its variables are read-only
     if ! declare -F ci_shellcheck_ensure >/dev/null; then
       # shellcheck disable=SC1090
-      source "$lib"
+      source "$lib" || exit 1
     fi
     export CI_SHELLCHECK_BIN_DIR="$dir"
-    runner_exec "prec mkdir shellcheck install dir" -- mkdir -p "$dir"
+    runner_exec "prec mkdir shellcheck install dir" -- mkdir -p "$dir" || exit 1
     if command -v flock >/dev/null 2>&1; then
-      if ! { exec {lock_fd}>"${dir}/.shellcheck-install.lock"; } 2>/dev/null; then
-        printf 'ERROR: DESLOPPIFY_SHELLCHECK_LOCK_FAILED cannot open %s/.shellcheck-install.lock\n' "$dir" >&2
+      runner_exec "prec mkdir shellcheck lock dir" -- mkdir -p "${lock_file%/*}" || exit 75
+      if ! { exec {lock_fd}>>"$lock_file"; } 2>/dev/null; then
+        printf 'ERROR: DESLOPPIFY_SHELLCHECK_LOCK_FAILED cannot open %s\n' "$lock_file" >&2
         exit 75
       fi
       if ! runner_exec "prec flock shellcheck install" --probe -- flock --exclusive --timeout 600 "$lock_fd"; then
-        printf 'ERROR: DESLOPPIFY_SHELLCHECK_LOCK_FAILED timed out waiting for the install lock in %s\n' "$dir" >&2
+        printf 'ERROR: DESLOPPIFY_SHELLCHECK_LOCK_FAILED timed out waiting for %s\n' "$lock_file" >&2
         exit 75
       fi
     fi
-    PATH="${dir}:${PATH}" ci_shellcheck_ensure
+    PATH="${dir}:${PATH}" ci_shellcheck_ensure || exit 1
   ) >&2 || ens_rc=$?
   if (( ens_rc == 75 )); then
     return 1
   fi
   if (( ens_rc != 0 )); then
+    if [[ "$strict" == 'strict' ]]; then
+      return 1
+    fi
     printf 'NOTE: DESLOPPIFY_SHELLCHECK_ENSURE_FAILED: the bash scan will report a missing shellcheck if none is on PATH\n' >&2
     return 0
   fi
@@ -1204,19 +1214,33 @@ prec_desloppify_ensure_shellcheck() {
   return 0
 }
 
-# prec_desloppify_has_bash <root> — true when the tree holds a shell file (the shell job's globs, or a tracked
-# .sh/.bash file), so a docs-only or Python-only change never waits on a shellcheck download.
+# prec_desloppify_has_bash <root> — true when the scan will have a Bash file to read: the classifier's verdict (a
+# shebang-only script and a shell-declared library count) over the files the ratchet compares (the diff against the
+# inferred base, committed or not, plus untracked files), or over the whole tree without a base. Docs-only and
+# Python-only changes never wait on a shellcheck download. A classifier that cannot run answers yes, so the scan
+# itself reports a missing tool.
 prec_desloppify_has_bash() {
   local -r root="$1"
-  local -a shell_files=()
-  local listed
-  prec_collect_shell_files "$root" shell_files
-  if (( ${#shell_files[@]} > 0 )); then
-    return 0
+  local lib="${_prec_lib_dir}/ci-desloppify" base='' dl_paths='' verdict
+  [[ -f "$lib" ]] || return 0
+  base="${DESLOPPIFY_BASE:-}"
+  if [[ -n "$base" ]]; then
+    dl_paths="$(runner_exec_stdout "prec desloppify changed files" --probe \
+      -- git -C "$root" -c core.quotePath=false diff --name-only --diff-filter=ACMRTD "$base")" || return 0
+    dl_paths+=$'\n'"$(runner_exec_stdout "prec desloppify untracked files" --probe \
+      -- git -C "$root" -c core.quotePath=false ls-files --others --exclude-standard)" || return 0
   fi
-  listed="$(runner_exec_stdout "prec desloppify list shell files" --probe \
-    -- git -C "$root" ls-files -- '*.sh' '*.bash')" || listed=''
-  [[ -n "$listed" ]]
+  verdict="$(
+    # shellcheck disable=SC1090
+    source "$lib" || exit 1
+    excl='[".venv","node_modules","target",".build","build","dist"]'
+    if [[ -n "$base" ]]; then
+      printf '%s\n' "$dl_paths" | sed '/^$/d' | ci_desloppify_classify "$root" '' paths "$excl"
+    else
+      ci_desloppify_classify "$root" '' all "$excl"
+    fi
+  )" || return 0
+  [[ "$verdict" == *$'bash\t'* || "$verdict" == bash$'\t'* ]]
 }
 
 prec_run_desloppify_in_session() {
@@ -1895,7 +1919,8 @@ prec_job_cache_key() {
     desloppify)
       inputs="$(prec_range_inputs "$root")" || return 1
       # an explicit base or head ref moves without HEAD or the tree moving: key the commits it resolves to
-      inputs+=$'\n'"desloppify-base $(runner_exec_stdout "prec desloppify base" --probe -- git -C "$root" rev-parse --verify --quiet "${DESLOPPIFY_BASE:-HEAD}" 2>/dev/null || printf none)"
+      # the base the run will infer (default-branch resolution included), resolved in a subshell so nothing is exported
+      inputs+=$'\n'"desloppify-base $(prec_desloppify_set_range_env "$root"; runner_exec_stdout "prec desloppify base" --probe -- git -C "$root" rev-parse --verify --quiet "${DESLOPPIFY_BASE:-HEAD}" 2>/dev/null || printf none)"
       inputs+=$'\n'"desloppify-head $(runner_exec_stdout "prec desloppify head" --probe -- git -C "$root" rev-parse --verify --quiet "${DESLOPPIFY_HEAD:-HEAD}" 2>/dev/null || printf none)"
       inputs+=$'\n'"$(ppjc_inputs_all)" || return 1
       mapfile -t extra < <(prec_helpers_files lib/ci-desloppify lib/ci-desloppify-policy lib/ci-shellcheck)
