@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+# Hermetic tests for the language support of scripts/lib/ci-desloppify (#1037): every language of the
+# pinned tool is detected (by extension, and by shebang for an extensionless script), the `languages`
+# config accepts the tool's own list, an extensionless script is scanned through a staged copy whose
+# findings map back to the real name, and a scan that read zero files of a language the tree holds fails.
+set -euo pipefail
+
+# Never read the caller's git config (#862): host signing or hook settings must not reach test repos.
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_SYSTEM=/dev/null
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+rh_root="$(cd "${script_dir}/.." && pwd)"
+readonly rh_root
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+assert_eq() {
+  local -r label="$1"
+  local -r actual="$2"
+  local -r expected="$3"
+  if [[ "$actual" == "$expected" ]]; then
+    pass_case "$label"
+  else
+    printf 'expected: [%s]\n  actual: [%s]\n' "$expected" "$actual" >&2
+    fail_case "$label"
+  fi
+}
+
+lib="${rh_root}/scripts/lib/ci-desloppify"
+dev="${rh_root}/scripts/dev/desloppify"
+readonly lib dev
+
+work_tmp="$(mktemp -d)"
+readonly work_tmp
+trap 'rm -rf "$work_tmp"' EXIT
+
+init_test_git_repo() {
+  local -r dir="$1"
+  mkdir -p "$dir"
+  git -C "$dir" init -q -b main
+  git -C "$dir" config user.name 'Test User'
+  git -C "$dir" config user.email 'test@example.com'
+}
+
+commit_all() {
+  git -C "$1" add -A
+  git -C "$1" commit -q -m "${2:-fixture}"
+}
+
+classify() {
+  bash -c 'source "$1"; ci_desloppify_classify "${@:2}"' bash "$lib" "$@"
+}
+
+detect() {
+  bash -c 'source "$1"; ci_desloppify_detect_languages "${@:2}"' bash "$lib" "$@" | tr '\n' ' '
+}
+
+# A fake shellcheck, so a bash scan finds the tool its plugin needs without the host having it.
+tool_bin="${work_tmp}/bin"
+mkdir -p "$tool_bin"
+printf '#!/usr/bin/env bash\nexit 0\n' >"${tool_bin}/shellcheck"
+chmod +x "${tool_bin}/shellcheck"
+
+# A desloppify stand-in. It records the language and the files it was pointed at, and writes a state
+# file whose codebase_metrics and one finding come from STUB_TOTAL_FILES and STUB_FINDING_FILE.
+stub="${work_tmp}/stub-desloppify"
+cat >"$stub" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == '--version' || "${1:-}" == 'version' ]]; then printf 'desloppify 1.0\n'; exit 0; fi
+lang='' scan_path='' state_file=''
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --lang) lang="$2"; shift 2 ;;
+    --path) scan_path="$2"; shift 2 ;;
+    --state) state_file="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+files="$(cd "$scan_path" && find . -type f -not -path './.desloppify/*' -not -path './.git/*' | sort | tr '\n' ' ')"
+printf '%s %s %s\n' "$lang" "$(basename "$scan_path")" "$files" >>"$STUB_LOG"
+finding=''
+if [[ -n "${STUB_FINDING_FILE:-}" && "$(basename "$scan_path")" != base-worktree* ]]; then
+  finding="\"shellcheck_warning::${STUB_FINDING_FILE}::1\": {\"id\": \"shellcheck_warning::${STUB_FINDING_FILE}::1\", \"status\": \"open\", \"tier\": 3, \"detector\": \"shellcheck_warning\", \"file\": \"${STUB_FINDING_FILE}\", \"summary\": \"SC2086 quote it\"}"
+fi
+printf '{"work_items": {%s}, "codebase_metrics": {"%s": {"total_files": %s}}}\n' \
+  "$finding" "$lang" "${STUB_TOTAL_FILES:-1}" >"$state_file"
+STUB
+chmod +x "$stub"
+
+run_gate() {
+  local -r repo="$1"
+  shift
+  STUB_LOG="${work_tmp}/stub.log" PATH="${tool_bin}:${PATH}" DESLOPPIFY_BIN="$stub" "$dev" "$@" "$repo" 2>&1
+}
+
+printf '\n=== every language of the pinned tool is detected from one source file ===\n'
+all_repo="${work_tmp}/all-languages"
+init_test_git_repo "$all_repo"
+table_langs="$(bash -c 'source "$1"; ci_desloppify_lang_table' bash "$lib" | python3 -c 'import json,sys
+t = json.load(sys.stdin)
+for lang, spec in sorted(t.items()):
+    print(lang, spec["ext"][0])')"
+expected_langs=''
+while read -r lang ext; do
+  printf 'x\n' >"${all_repo}/sample-${lang}${ext}"
+  expected_langs+="${lang} "
+done <<<"$table_langs"
+commit_all "$all_repo"
+detected="$(detect "$all_repo" | tr ' ' '\n' | sort | tr '\n' ' ')"
+assert_eq 'a repo with one source file per language detects all thirty' "$detected" "$expected_langs"
+assert_eq 'the table holds thirty languages' "$(printf '%s\n' "$table_langs" | wc -l | tr -d ' ')" '30'
+
+printf '\n=== the table matches `desloppify langs` of the pinned venv when it is cached ===\n'
+venv_root="${CI_DESLOPPIFY_VENV_DIR:-${HOME}/.cache/repository-helpers/venvs}"
+pinned="$(bash -c 'source "$1"; printf "%s" "$ci_desloppify_version"' bash "$lib")"
+if [[ -x "${venv_root}/desloppify-${pinned}/bin/desloppify" ]]; then
+  tool_langs="$("${venv_root}/desloppify-${pinned}/bin/desloppify" langs 2>/dev/null \
+    | awk 'NF >= 2 && $2 ~ /[█░]/ { print $1 }' | sort | tr '\n' ' ')"
+  assert_eq 'the language table lists exactly the languages the pinned tool lists' "$tool_langs" "$expected_langs"
+else
+  printf '[SKIP] the pinned desloppify venv is not cached on this host\n'
+fi
+
+printf '\n=== extensionless scripts are classified by shebang ===\n'
+sh_repo="${work_tmp}/shebang"
+init_test_git_repo "$sh_repo"
+mkdir -p "${sh_repo}/scripts" "${sh_repo}/docs"
+printf '#!/usr/bin/env bash\necho a\n' >"${sh_repo}/scripts/a"
+printf '#!/bin/sh -e\necho b\n' >"${sh_repo}/scripts/b"
+printf '#!/usr/bin/env -S sh -e\necho c\n' >"${sh_repo}/scripts/c"
+printf '#!/usr/bin/env pwsh\nWrite-Host d\n' >"${sh_repo}/scripts/d"
+printf '#!/usr/bin/python3.12\nprint(1)\n' >"${sh_repo}/scripts/e"
+printf 'plain text\n' >"${sh_repo}/docs/NOTES"
+printf '#!/usr/bin/env bash\n' >"${sh_repo}/docs/vendored"
+printf 'declare const a: number;\n' >"${sh_repo}/types.d.ts"
+commit_all "$sh_repo"
+shebangs="$(classify "$sh_repo" '' all '["docs"]' | tr '\t\n' ': ')"
+assert_eq 'bash, sh, env -S sh, pwsh and a versioned python shebang map to their languages; docs and .d.ts are left out' \
+  "$shebangs" 'bash:scripts/a bash:scripts/b bash:scripts/c powershell:scripts/d python:scripts/e '
+assert_contains 'a commit snapshot reads the same shebangs' "$(classify "$sh_repo" HEAD all | tr '\t\n' ': ')" 'bash:scripts/a'
+assert_not_contains 'a file with no shebang and no extension is not source' "$(classify "$sh_repo" '' all)" 'NOTES'
+assert_not_contains 'a TypeScript declaration file is not source' "$(classify "$sh_repo" '' all)" 'types.d.ts'
+assert_contains 'a changed extensionless script is classified from its content' \
+  "$(printf 'scripts/a\ndocs/NOTES\n' | classify "$sh_repo" '' paths | tr '\t\n' ': ')" 'bash:scripts/a'
+assert_eq 'detection reports bash and powershell and python for the shell repo' "$(detect "$sh_repo")" 'bash powershell python '
+
+printf '\n=== the languages config accepts the tool languages and rejects others ===\n'
+cfg_ok="${work_tmp}/cfg-ok.json"
+printf '{"languages": ["go", "bash"]}\n' >"$cfg_ok"
+go_repo="${work_tmp}/go-repo"
+init_test_git_repo "$go_repo"
+printf 'package main\n' >"${go_repo}/main.go"
+commit_all "$go_repo"
+rm -f "${work_tmp}/stub.log"
+cfg_rc=0
+cfg_out="$(DESLOPPIFY_CONFIG="$cfg_ok" run_gate "$go_repo" --mode full)" || cfg_rc=$?
+assert_exit_0 'languages go and bash are accepted' "$cfg_out" "$cfg_rc"
+assert_contains 'the go scan ran' "$(cat "${work_tmp}/stub.log")" 'go '
+cfg_bad="${work_tmp}/cfg-bad.json"
+printf '{"languages": ["cobol"]}\n' >"$cfg_bad"
+bad_rc=0
+bad_out="$(DESLOPPIFY_CONFIG="$cfg_bad" run_gate "$go_repo" --mode full)" || bad_rc=$?
+assert_exit_nonzero 'an unknown language is rejected' "$bad_out" "$bad_rc"
+assert_contains 'the message names the value' "$bad_out" "unknown desloppify language: 'cobol'"
+assert_contains 'the message lists the valid languages' "$bad_out" 'bash, clojure, csharp, cxx'
+
+printf '\n=== an extensionless shell repo is scanned through a staged copy and findings keep the real name ===\n'
+nx_repo="${work_tmp}/no-extension"
+init_test_git_repo "$nx_repo"
+mkdir -p "${nx_repo}/scripts/lib"
+printf '#!/usr/bin/env bash\necho "$1"\n' >"${nx_repo}/scripts/tool"
+printf '#!/usr/bin/env bash\necho lib\n' >"${nx_repo}/scripts/lib/helper"
+printf '#!/usr/bin/env bash\necho ext\n' >"${nx_repo}/scripts/plain.sh"
+printf '# docs\n' >"${nx_repo}/README.md"
+commit_all "$nx_repo"
+rm -f "${work_tmp}/stub.log"
+nx_rc=0
+nx_out="$(STUB_FINDING_FILE='scripts/tool.sh' run_gate "$nx_repo" --mode full)" || nx_rc=$?
+assert_exit_nonzero 'a finding in a staged script fails the full gate' "$nx_out" "$nx_rc"
+assert_contains 'the finding is reported under the real script name' "$nx_out" '] scripts/tool: SC2086 quote it'
+assert_not_contains 'the staged name never reaches the report' "$nx_out" 'scripts/tool.sh:'
+stub_seen="$(cat "${work_tmp}/stub.log")"
+assert_contains 'the scanner was given the extensionless script with an extension' "$stub_seen" './scripts/tool.sh'
+assert_contains 'the scanner was given the nested extensionless script too' "$stub_seen" './scripts/lib/helper.sh'
+assert_contains 'the scanner was given the script that already had an extension' "$stub_seen" './scripts/plain.sh'
+assert_not_contains 'the scanner was not given the docs' "$stub_seen" 'README.md'
+assert_eq 'the repository itself is left as it was' "$(git -C "$nx_repo" status --porcelain)" ''
+nx_clean_rc=0
+nx_clean_out="$(run_gate "$nx_repo" --mode full)" || nx_clean_rc=$?
+assert_exit_0 'the same repo passes when the scan finds nothing' "$nx_clean_out" "$nx_clean_rc"
+
+printf '\n=== a ratchet gate scans a changed extensionless script ===\n'
+rt_repo="${work_tmp}/ratchet-extensionless"
+init_test_git_repo "$rt_repo"
+mkdir -p "${rt_repo}/scripts"
+printf '# docs\n' >"${rt_repo}/README.md"
+commit_all "$rt_repo" base
+base_sha="$(git -C "$rt_repo" rev-parse HEAD)"
+printf '#!/usr/bin/env bash\necho new\n' >"${rt_repo}/scripts/new-tool"
+commit_all "$rt_repo" 'add script'
+rm -f "${work_tmp}/stub.log"
+rt_rc=0
+rt_out="$(DESLOPPIFY_BASE="$base_sha" STUB_FINDING_FILE='scripts/new-tool.sh' run_gate "$rt_repo")" || rt_rc=$?
+assert_exit_nonzero 'a new finding in a changed extensionless script fails the ratchet' "$rt_out" "$rt_rc"
+assert_contains 'the ratchet names the script by its real name' "$rt_out" '] scripts/new-tool: SC2086 quote it'
+docs_repo="${work_tmp}/docs-only"
+init_test_git_repo "$docs_repo"
+printf '# docs\n' >"${docs_repo}/README.md"
+commit_all "$docs_repo" base
+docs_base="$(git -C "$docs_repo" rev-parse HEAD)"
+printf '# more docs\n' >>"${docs_repo}/README.md"
+commit_all "$docs_repo" 'docs'
+docs_rc=0
+docs_out="$(DESLOPPIFY_BASE="$docs_base" run_gate "$docs_repo")" || docs_rc=$?
+assert_exit_0 'a docs-only diff in a docs-only repo is skipped' "$docs_out" "$docs_rc"
+assert_contains 'the skip says no supported languages were found' "$docs_out" 'SKIPPED: desloppify (no supported languages detected'
+
+printf '\n=== a scan that read zero files of a language the tree holds fails (#1037) ===\n'
+rm -f "${work_tmp}/stub.log"
+zero_rc=0
+zero_out="$(STUB_TOTAL_FILES=0 run_gate "$nx_repo" --mode full)" || zero_rc=$?
+assert_exit_nonzero 'zero scanned files with bash scripts present fails' "$zero_out" "$zero_rc"
+assert_contains 'the failure is machine-parseable' "$zero_out" 'ERROR: DESLOPPIFY_NO_FILES_SCANNED lang=bash'
+assert_contains 'the failure names a file' "$zero_out" 'scripts/tool'
+zero_go_rc=0
+zero_go_out="$(STUB_TOTAL_FILES=0 run_gate "$go_repo" --mode full)" || zero_go_rc=$?
+assert_exit_nonzero 'zero scanned files with a go source present fails' "$zero_go_out" "$zero_go_rc"
+assert_contains 'the failure names the go file' "$zero_go_out" 'main.go'
+
+printf '\n=== bash needs shellcheck, and its absence is an error not a silent pass ===\n'
+# The caller's PATH without any directory that holds a shellcheck, so the host's own does not hide the check.
+no_tool_path=''
+IFS=':' read -ra path_dirs <<<"$PATH"
+for path_dir in "${path_dirs[@]}"; do
+  if [[ ! -x "${path_dir}/shellcheck" ]]; then
+    no_tool_path+="${path_dir}:"
+  fi
+done
+nt_rc=0
+nt_out="$(STUB_LOG="${work_tmp}/stub.log" PATH="${no_tool_path%:}" DESLOPPIFY_BIN="$stub" \
+  "$dev" --mode full "$nx_repo" 2>&1)" || nt_rc=$?
+assert_exit_nonzero 'a bash scan without shellcheck fails' "$nt_out" "$nt_rc"
+assert_contains 'the failure names the tool' "$nt_out" 'ERROR: DESLOPPIFY_TOOL_MISSING lang=bash tool=shellcheck'
+
+printf '\n=== static: no hardcoded five-language list is left in the wrapper ===\n'
+if rg --quiet 'known_languages = \("python"' "$lib"; then
+  fail_case 'the wrapper still hardcodes its language list'
+else
+  pass_case 'the language list comes from the table'
+fi
+
+test_summary

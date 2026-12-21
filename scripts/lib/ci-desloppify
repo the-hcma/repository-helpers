@@ -3,7 +3,9 @@
 #
 # Copy this file to .github/ci/desloppify in consumer repositories. The body is
 # the org-wide canonical implementation. github-repo-lint compares each copy with this
-# file (SUGGEST-only) and --apply-fix queues this text in the repository's candidate PR.
+# file (a FAIL once rp_desloppify_enforce_existing is 1, #1037) and --apply-fix queues this text in the
+# repository's candidate PR. The gate is required in every repository and supports every language of
+# the pinned tool (ci_desloppify_lang_table); bash scans need shellcheck on PATH.
 # Bump ci_desloppify_version by hand; github-repo-lint warns when the pin falls behind the newest
 # eligible PyPI release (scripts/lib/ci-desloppify-policy, same 9-day release-age gate as dep-updater).
 #
@@ -276,12 +278,219 @@ ci_desloppify_has_js_sources() {
   [[ "${cd_count:-0}" -gt 0 ]]
 }
 
-# Detects languages from marker files in the working tree, or (with a ref) in that commit, so an
-# explicit --head is judged by its own snapshot and not by the current checkout.
+# The languages of the pinned desloppify (`desloppify langs`), as JSON: the source extensions its
+# plugin discovers (the extension list of the plugin, so a file matched here is a file the scan
+# reads) and the interpreter names whose shebang marks an extensionless script as that language.
+# Re-check against `desloppify langs` when ci_desloppify_version is bumped (tests/desloppify.test
+# compares the two when the pinned venv is cached).
+ci_desloppify_lang_table() {
+  cat <<'JSON'
+{
+  "bash": {"ext": [".sh", ".bash"], "shebang": ["sh", "bash", "dash", "ksh"]},
+  "clojure": {"ext": [".clj", ".cljs", ".cljc"], "shebang": []},
+  "csharp": {"ext": [".cs"], "shebang": []},
+  "cxx": {"ext": [".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".ipp", ".inl", ".tpp", ".txx", ".tcc"],
+          "shebang": []},
+  "dart": {"ext": [".dart"], "shebang": []},
+  "elixir": {"ext": [".ex", ".exs"], "shebang": ["elixir"]},
+  "erlang": {"ext": [".erl", ".hrl"], "shebang": ["escript"]},
+  "fsharp": {"ext": [".fs", ".fsi", ".fsx"], "shebang": []},
+  "gdscript": {"ext": [".gd"], "shebang": []},
+  "go": {"ext": [".go"], "shebang": []},
+  "haskell": {"ext": [".hs"], "shebang": ["runhaskell", "runghc"]},
+  "java": {"ext": [".java"], "shebang": []},
+  "javascript": {"ext": [".js", ".jsx", ".mjs", ".cjs"], "shebang": ["node", "nodejs", "bun", "deno"]},
+  "julia": {"ext": [".jl"], "shebang": ["julia"]},
+  "kotlin": {"ext": [".kt", ".kts"], "shebang": []},
+  "lua": {"ext": [".lua"], "shebang": ["lua", "luajit"]},
+  "nim": {"ext": [".nim"], "shebang": []},
+  "ocaml": {"ext": [".ml", ".mli"], "shebang": ["ocaml"]},
+  "perl": {"ext": [".pl", ".pm"], "shebang": ["perl"]},
+  "php": {"ext": [".php"], "shebang": ["php"]},
+  "powershell": {"ext": [".ps1", ".psm1"], "shebang": ["pwsh", "powershell"]},
+  "python": {"ext": [".py"], "shebang": ["python"]},
+  "r": {"ext": [".R", ".r"], "shebang": ["Rscript"]},
+  "ruby": {"ext": [".rb"], "shebang": ["ruby"]},
+  "rust": {"ext": [".rs"], "shebang": []},
+  "scala": {"ext": [".scala"], "shebang": []},
+  "scss": {"ext": [".scss", ".sass"], "shebang": []},
+  "swift": {"ext": [".swift"], "shebang": []},
+  "typescript": {"ext": [".ts", ".tsx"], "shebang": []},
+  "zig": {"ext": [".zig"], "shebang": []}
+}
+JSON
+}
+
+# The source-file classifier, run by ci_desloppify_classify. Kept apart so the python text is one
+# unit and stdin stays free for the path list.
+ci_desloppify_classify_py() {
+  cat <<'PY'
+import fnmatch, json, os, re, subprocess, sys
+
+repo, ref, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+table = json.loads(os.environ["DESLOPPIFY_LANG_TABLE"])
+excludes = [e.strip().rstrip("/") for e in json.loads(os.environ.get("DESLOPPIFY_CLASSIFY_EXCLUDES", "[]"))]
+excludes = [e for e in excludes if e]
+max_script_bytes = 1_000_000
+
+ext_lang = {}
+shebang_lang = {}
+for lang, spec in table.items():
+    for ext in spec["ext"]:
+        ext_lang[ext] = lang
+    for prog in spec["shebang"]:
+        shebang_lang[prog] = lang
+
+
+def excluded(path):
+    parts = path.split("/")
+    for pattern in excludes:
+        if path == pattern or path.startswith(pattern + "/") or pattern in parts or fnmatch.fnmatchcase(path, pattern):
+            return True
+    return False
+
+
+def by_extension(path):
+    base = os.path.basename(path)
+    if "." not in base.lstrip("."):
+        return None
+    # The longest extension first, so a .d.ts declaration file (which the TypeScript plugin skips) is
+    # not read as .ts and a name such as a.test.py is still .py.
+    if base.endswith(".d.ts"):
+        return ""
+    ext = os.path.splitext(base)[1]
+    return ext_lang.get(ext, "")
+
+
+def by_shebang(head):
+    if not head.startswith(b"#!"):
+        return None
+    tokens = head.split(b"\n", 1)[0][2:].decode("utf-8", "replace").split()
+    if not tokens:
+        return None
+    prog = os.path.basename(tokens[0])
+    if prog == "env":
+        rest = tokens[1:]
+        prog = ""
+        i = 0
+        while i < len(rest):
+            token = rest[i]
+            if token in ("-u", "-C", "--unset", "--chdir"):
+                i += 2
+            elif token.startswith("-S") and len(token) > 2:
+                rest[i] = token[2:]
+            elif token.startswith("-") or "=" in token:
+                i += 1
+            else:
+                prog = os.path.basename(token)
+                break
+    prog = re.sub(r"[0-9.]+$", "", prog)
+    return shebang_lang.get(prog)
+
+
+def git(*args, stdin=None):
+    done = subprocess.run(["git", "-C", repo, "-c", "core.quotePath=false", *args], input=stdin,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if done.returncode != 0:
+        sys.stderr.write(done.stderr.decode("utf-8", "replace"))
+        raise SystemExit(1)
+    return done.stdout
+
+
+wanted = None
+if mode == "paths":
+    wanted = {line.strip() for line in sys.stdin.read().splitlines() if line.strip()}
+
+# (path, blob id or None, is_regular): the tree of the ref, or the working tree (tracked and
+# untracked, not ignored), the same view the changed-file list uses.
+entries = []
+if ref:
+    for record in git("ls-tree", "-r", "-z", ref).split(b"\0"):
+        if not record:
+            continue
+        meta, _, name = record.partition(b"\t")
+        mode_bits, kind, oid = meta.decode().split()
+        entries.append((name.decode("utf-8", "surrogateescape"), oid, kind == "blob" and mode_bits != "120000"))
+else:
+    for name in git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0"):
+        if name:
+            path = name.decode("utf-8", "surrogateescape")
+            full = os.path.join(repo, path)
+            entries.append((path, None, os.path.isfile(full) and not os.path.islink(full)))
+if wanted is not None:
+    known = {path for path, _, _ in entries}
+    entries = [e for e in entries if e[0] in wanted]
+    # A changed file that is gone from the snapshot (a deletion) still counts by its extension.
+    entries += [(path, None, False) for path in sorted(wanted - known)]
+
+result = {}
+pending = []
+for path, oid, regular in entries:
+    if excluded(path):
+        continue
+    lang = by_extension(path)
+    if lang:
+        result[path] = lang
+    elif lang is None and regular:
+        pending.append((path, oid))
+
+if ref and pending:
+    out = git("cat-file", "--batch", stdin="".join(f"{oid}\n" for _, oid in pending).encode())
+    pos = 0
+    for path, _ in pending:
+        end = out.index(b"\n", pos)
+        header = out[pos:end].split()
+        pos = end + 1
+        if len(header) == 3 and header[1] == b"blob":
+            size = int(header[2])
+            lang = by_shebang(out[pos:pos + min(size, 256)]) if size <= max_script_bytes else None
+            pos += size + 1
+            if lang:
+                result[path] = lang
+else:
+    for path, _ in pending:
+        full = os.path.join(repo, path)
+        try:
+            if os.path.getsize(full) > max_script_bytes:
+                continue
+            with open(full, "rb") as fh:
+                lang = by_shebang(fh.read(256))
+        except OSError:
+            continue
+        if lang:
+            result[path] = lang
+
+for path in sorted(result):
+    print(f"{result[path]}\t{path}")
+PY
+}
+
+# ci_desloppify_classify <repo_dir> <ref|''> <all|paths> [excludes_json]
+# Prints "<language><TAB><path>" for each source file of the working tree (no ref) or of the commit,
+# by extension and, for a file with no extension, by shebang (an extensionless shell script is bash).
+# With "paths" the file names are read from stdin and only those are classified. A path under an
+# exclude (a directory name, a path prefix or a glob) is left out, as the scan leaves it out.
+ci_desloppify_classify() {
+  local -r cd_repo_dir="$1"
+  local -r cd_ref="$2"
+  local -r cd_mode="$3"
+  local -r cd_excludes="${4:-[]}"
+  local cd_py
+  cd_py="$(ci_desloppify_classify_py)"
+  DESLOPPIFY_LANG_TABLE="$(ci_desloppify_lang_table)" DESLOPPIFY_CLASSIFY_EXCLUDES="$cd_excludes" \
+    python3 -c "$cd_py" "$cd_repo_dir" "$cd_ref" "$cd_mode"
+}
+
+# Detects languages from marker files and source files in the working tree, or (with a ref) in that
+# commit, so an explicit --head is judged by its own snapshot and not by the current checkout.
+# The markers keep their old meaning (a pyproject.toml is a python project even before its first .py
+# file); every language with source files in the tree is added after them (#1037).
 ci_desloppify_detect_languages() {
   local -r cd_repo_dir="$1"
   local -r cd_ref="${2:-}"
-  local -a cd_langs=()
+  local -r cd_excludes="${3:-[]}"
+  local -a cd_langs=() cd_from_files=()
+  local cd_lang cd_known cd_seen
 
   if ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" pyproject.toml; then
     cd_langs+=('python')
@@ -307,6 +516,21 @@ ci_desloppify_detect_languages() {
   if ci_desloppify_has_marker "$cd_repo_dir" "$cd_ref" Package.swift; then
     cd_langs+=('swift')
   fi
+
+  mapfile -t cd_from_files < <(
+    ci_desloppify_classify "$cd_repo_dir" "$cd_ref" all "$cd_excludes" | cut -f1 | sort --unique
+  )
+  for cd_lang in "${cd_from_files[@]}"; do
+    cd_seen=0
+    for cd_known in "${cd_langs[@]}"; do
+      if [[ "$cd_known" == "$cd_lang" ]]; then
+        cd_seen=1
+      fi
+    done
+    if (( cd_seen == 0 )); then
+      cd_langs+=("$cd_lang")
+    fi
+  done
 
   if (( ${#cd_langs[@]} > 0 )); then
     printf '%s\n' "${cd_langs[@]}"
@@ -402,31 +626,6 @@ ci_desloppify_collect_renames() {
     git -C "$cd_repo_dir" -c core.quotePath=false diff --name-status --find-renames HEAD \
       | awk -F'\t' '$1 ~ /^R/ { print $2 "\t" $3 }'
   fi
-}
-
-ci_desloppify_file_matches_lang() {
-  local -r cd_file="$1"
-  local -r cd_lang="$2"
-  case "$cd_lang" in
-    python)
-      [[ "$cd_file" == *.py ]]
-      ;;
-    typescript)
-      [[ "$cd_file" == *.ts || "$cd_file" == *.tsx || "$cd_file" == *.mts || "$cd_file" == *.cts ]]
-      ;;
-    javascript)
-      [[ "$cd_file" == *.js || "$cd_file" == *.jsx || "$cd_file" == *.mjs || "$cd_file" == *.cjs ]]
-      ;;
-    rust)
-      [[ "$cd_file" == *.rs ]]
-      ;;
-    swift)
-      [[ "$cd_file" == *.swift ]]
-      ;;
-    *)
-      return 1
-      ;;
-  esac
 }
 
 # Puts the scanned tree's .desloppify directory back as it was before the scan: removed when the scan
@@ -567,6 +766,106 @@ ci_desloppify_run_scan() {
   return 0
 }
 
+# Copies the files of one language into a staging directory, giving an extensionless script the
+# language's first extension (the plugins discover files by extension only), and writes the
+# "staged<TAB>original" map. Prints how many files were renamed; with none renamed nothing is staged.
+ci_desloppify_stage_py() {
+  cat <<'PY'
+import json, os, shutil, sys
+
+root, dest, lang, map_out = sys.argv[1:5]
+exts = json.loads(os.environ["DESLOPPIFY_LANG_TABLE"])[lang]["ext"]
+paths = [line.split("\t", 1)[1] for line in sys.stdin.read().splitlines() if line.startswith(lang + "\t")]
+renamed = [path for path in paths if not path.endswith(tuple(exts))]
+if not renamed:
+    print(0)
+    raise SystemExit(0)
+used = set(paths)
+mapping = {}
+for path in paths:
+    target = path
+    if path in renamed:
+        target = path + exts[0]
+        while target in used:
+            target += exts[0]
+        used.add(target)
+        mapping[target] = path
+    source = os.path.join(root, path)
+    if not os.path.isfile(source):
+        continue
+    out = os.path.join(dest, target)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    shutil.copy2(source, out)
+with open(map_out, "w", encoding="utf-8") as fh:
+    for target, original in mapping.items():
+        fh.write(f"{target}\t{original}\n")
+print(len(renamed))
+PY
+}
+
+# ci_desloppify_scan_lang <scan_dir> <lang> <profile> <state_file> <maps_file> <check_files 0|1> <excludes_json> [exclude...]
+# Scans one language of one tree. A language with extensionless scripts is scanned from a staged copy
+# (see ci_desloppify_stage_py) and its findings are mapped back to the real names through <maps_file>.
+# With check_files=1 a scan that read zero files although the tree holds files of the language fails,
+# naming them: a green run must mean the files were looked at (#1037).
+ci_desloppify_scan_lang() {
+  local -r cd_scan_dir="$1"
+  local -r cd_lang="$2"
+  local -r cd_profile="$3"
+  local -r cd_state_file="$4"
+  local -r cd_maps_file="$5"
+  local -r cd_check_files="$6"
+  local -r cd_excludes_json="$7"
+  shift 7
+  local -r cd_classified="${cd_state_file%.json}.classified"
+  local -r cd_stage_dir="${cd_state_file%.json}-staged"
+  local -r cd_map_file="${cd_state_file%.json}.map"
+  local cd_renamed cd_target cd_count cd_rc=0 cd_stage_py
+  local -a cd_files=()
+
+  ci_desloppify_classify "$cd_scan_dir" '' all "$cd_excludes_json" >"$cd_classified"
+  cd_stage_py="$(ci_desloppify_stage_py)"
+  mkdir -p "$cd_stage_dir"
+  cd_renamed="$(DESLOPPIFY_LANG_TABLE="$(ci_desloppify_lang_table)" \
+    python3 -c "$cd_stage_py" "$cd_scan_dir" "$cd_stage_dir" "$cd_lang" "$cd_map_file" <"$cd_classified")"
+  cd_target="$cd_scan_dir"
+  if (( cd_renamed > 0 )); then
+    cd_target="$cd_stage_dir"
+    printf '%s\t%s\n' "$cd_state_file" "$cd_map_file" >>"$cd_maps_file"
+  fi
+  ci_desloppify_run_scan "$cd_target" "$cd_lang" "$cd_profile" "$cd_state_file" "$@"
+
+  if [[ "$cd_check_files" == '1' ]]; then
+    mapfile -t cd_files < <(awk -F'\t' -v lang="$cd_lang" '$1 == lang { print $2 }' "$cd_classified")
+    cd_count="${#cd_files[@]}"
+    if (( cd_count > 0 )); then
+      python3 -c 'import json, sys
+metrics = (json.load(open(sys.argv[1])).get("codebase_metrics") or {}).get(sys.argv[2])
+raise SystemExit(3 if isinstance(metrics, dict) and metrics.get("total_files") == 0 else 0)' \
+        "$cd_state_file" "$cd_lang" || cd_rc=$?
+      if (( cd_rc == 3 )); then
+        printf 'ERROR: DESLOPPIFY_NO_FILES_SCANNED lang=%s: %s %s file(s) in %s, but the scan read 0 (first: %s)\n' \
+          "$cd_lang" "$cd_count" "$cd_lang" "$cd_scan_dir" "$(printf '%s, ' "${cd_files[@]:0:5}" | sed 's/, $//')" >&2
+        return 1
+      fi
+    fi
+  fi
+}
+
+# The external tool a language's scan shells out to and cannot work without: bash runs shellcheck, and
+# the plugin hides a missing one (the scan reads the files and reports nothing), so a green run would
+# not mean the tool ran. Fails naming the tool. Other languages' tools are reported by desloppify itself.
+ci_desloppify_require_tools() {
+  local cd_lang
+  for cd_lang in "$@"; do
+    if [[ "$cd_lang" == 'bash' ]] && ! command -v shellcheck >/dev/null 2>&1; then
+      printf 'ERROR: DESLOPPIFY_TOOL_MISSING lang=bash tool=shellcheck: install it (apt-get install shellcheck, '
+      printf 'brew install shellcheck); without it the bash scan reads the files and reports nothing\n'
+      return 1
+    fi
+  done >&2
+}
+
 # ci_desloppify_run <dir>
 # Runs the gate for the git worktree that contains <dir>. A nested directory (web/) would otherwise leave git paths
 # (web/src/app.ts) and scan paths (src/app.ts) relative to different roots, so the evaluator dropped the changed file's
@@ -587,8 +886,8 @@ ci_desloppify_run() {
 ci_desloppify_run_at_root() {
   local -r cd_repo_dir="$1"
   local cd_config_path cd_cfg_json cd_mode cd_profile cd_min_tier
-  local cd_head cd_base cd_fork cd_lang cd_file cd_matched
-  local -a cd_langs=() cd_excludes=() cd_changed=() cd_active_langs=()
+  local cd_head cd_base cd_fork cd_lang cd_file cd_matched cd_classify_ref cd_excludes_json
+  local -a cd_langs=() cd_excludes=() cd_changed=() cd_active_langs=() cd_changed_langs=()
   local -a cd_head_specs=() cd_base_specs=()
 
   if ! command -v python3 >/dev/null 2>&1; then
@@ -606,7 +905,7 @@ ci_desloppify_run_at_root() {
 
   cd_config_path="${DESLOPPIFY_CONFIG:-${cd_repo_dir}/.github/ci/desloppify.json}"
   cd_cfg_json="$(
-    python3 - "$cd_config_path" <<'PY'
+    DESLOPPIFY_LANG_TABLE="$(ci_desloppify_lang_table)" python3 - "$cd_config_path" <<'PY'
 import json, os, sys
 
 cfg_path = sys.argv[1]
@@ -645,7 +944,8 @@ for item in [*default_excludes, *extra_excludes]:
 languages = cfg.get("languages")
 if languages is not None and not isinstance(languages, list):
     raise SystemExit("ERROR: desloppify config 'languages' must be a JSON array")
-known_languages = ("python", "typescript", "javascript", "rust", "swift")
+# Every language of the pinned tool (the table ci_desloppify_lang_table holds), not a hardcoded few.
+known_languages = tuple(sorted(json.loads(os.environ["DESLOPPIFY_LANG_TABLE"])))
 for lang in languages or []:
     if lang not in known_languages:
         raise SystemExit(
@@ -679,13 +979,14 @@ if langs is not None:
     for x in langs:
         print(x)' "$cd_cfg_json"
   )
+  cd_classify_ref=''
+  if [[ "$cd_head" != 'HEAD' ]]; then
+    cd_classify_ref="$cd_head"
+    ci_desloppify_verify_commit "$cd_repo_dir" 'head' "$cd_head"
+  fi
+  cd_excludes_json="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${cd_excludes[@]}")"
   if (( ${#cd_langs[@]} == 0 )); then
-    if [[ "$cd_head" == 'HEAD' ]]; then
-      mapfile -t cd_langs < <(ci_desloppify_detect_languages "$cd_repo_dir")
-    else
-      ci_desloppify_verify_commit "$cd_repo_dir" 'head' "$cd_head"
-      mapfile -t cd_langs < <(ci_desloppify_detect_languages "$cd_repo_dir" "$cd_head")
-    fi
+    mapfile -t cd_langs < <(ci_desloppify_detect_languages "$cd_repo_dir" "$cd_classify_ref" "$cd_excludes_json")
   fi
 
   if (( ${#cd_langs[@]} == 0 )); then
@@ -722,12 +1023,18 @@ if langs is not None:
       printf 'SKIPPED: desloppify (no changed files relative to %s)\n' "$cd_base"
       return 0
     fi
+    # The changed files are classified as the head snapshot has them (a shebang is read from the file),
+    # so an extensionless script counts as a change in its language.
+    mapfile -t cd_changed_langs < <(
+      printf '%s\n' "${cd_changed[@]}" \
+        | ci_desloppify_classify "$cd_repo_dir" "$cd_classify_ref" paths "$cd_excludes_json" \
+        | cut -f1 | sort --unique
+    )
     for cd_lang in "${cd_langs[@]}"; do
       cd_matched=0
-      for cd_file in "${cd_changed[@]}"; do
-        if ci_desloppify_file_matches_lang "$cd_file" "$cd_lang"; then
+      for cd_file in "${cd_changed_langs[@]}"; do
+        if [[ "$cd_file" == "$cd_lang" ]]; then
           cd_matched=1
-          break
         fi
       done
       if (( cd_matched == 1 )); then
@@ -739,13 +1046,11 @@ if langs is not None:
       return 0
     fi
   else
-    if [[ "$cd_head" != 'HEAD' ]]; then
-      ci_desloppify_verify_commit "$cd_repo_dir" 'head' "$cd_head"
-    fi
     cd_active_langs=("${cd_langs[@]}")
   fi
 
   ci_desloppify_ensure
+  ci_desloppify_require_tools "${cd_active_langs[@]}"
 
   _cd_repo_dir="$cd_repo_dir"
   _cd_base_worktree=''
@@ -767,13 +1072,15 @@ if langs is not None:
     git -C "$cd_repo_dir" worktree add --detach "$_cd_base_worktree" "$cd_base" >/dev/null
   fi
 
+  local -r cd_maps_file="${_cd_tmp_dir}/staged-maps.txt"
+  : >"$cd_maps_file"
   for cd_lang in "${cd_active_langs[@]}"; do
-    ci_desloppify_run_scan "$cd_head_scan_dir" "$cd_lang" "$cd_profile" \
-      "${_cd_tmp_dir}/head-${cd_lang}.json" "${cd_excludes[@]}"
+    ci_desloppify_scan_lang "$cd_head_scan_dir" "$cd_lang" "$cd_profile" \
+      "${_cd_tmp_dir}/head-${cd_lang}.json" "$cd_maps_file" 1 "$cd_excludes_json" "${cd_excludes[@]}"
     cd_head_specs+=("${cd_lang}=${_cd_tmp_dir}/head-${cd_lang}.json")
     if [[ "$cd_mode" == 'ratchet' ]]; then
-      ci_desloppify_run_scan "$_cd_base_worktree" "$cd_lang" "$cd_profile" \
-        "${_cd_tmp_dir}/base-${cd_lang}.json" "${cd_excludes[@]}"
+      ci_desloppify_scan_lang "$_cd_base_worktree" "$cd_lang" "$cd_profile" \
+        "${_cd_tmp_dir}/base-${cd_lang}.json" "$cd_maps_file" 0 "$cd_excludes_json" "${cd_excludes[@]}"
       cd_base_specs+=("${cd_lang}=${_cd_tmp_dir}/base-${cd_lang}.json")
     fi
   done
@@ -794,6 +1101,7 @@ if langs is not None:
     DESLOPPIFY_EVAL_MIN_TIER="$cd_min_tier" \
     DESLOPPIFY_EVAL_CONFIG="$cd_config_path" \
     DESLOPPIFY_EVAL_CHANGED="$cd_changed_file" \
+    DESLOPPIFY_EVAL_MAPS="$cd_maps_file" \
     DESLOPPIFY_EVAL_HEAD_SPECS="$(printf '%s\n' "${cd_head_specs[@]}")" \
     DESLOPPIFY_EVAL_BASE_SPECS="$(printf '%s\n' "${cd_base_specs[@]+"${cd_base_specs[@]}"}")" \
     python3 - <<'PY' || cd_eval_rc=$?
@@ -862,6 +1170,22 @@ def resolve_rename(path: str) -> str:
         path = stage.get(path, path)
     return path
 
+# A language scanned from a staged copy (extensionless scripts given an extension) reports the staged
+# names; each state file's map turns them back into the names git and the changed-file list use.
+staged_maps = {}
+maps_path = os.environ.get("DESLOPPIFY_EVAL_MAPS", "")
+if maps_path and os.path.isfile(maps_path):
+    for line in pathlib.Path(maps_path).read_text(encoding="utf-8").splitlines():
+        if "\t" not in line:
+            continue
+        state_name, map_name = line.split("\t", 1)
+        mapping = {}
+        for entry in pathlib.Path(map_name).read_text(encoding="utf-8").splitlines():
+            if "\t" in entry:
+                staged, original = entry.split("\t", 1)
+                mapping[norm_path(staged)] = norm_path(original)
+        staged_maps[state_name] = mapping
+
 def parse_specs(raw: str) -> list[tuple[str, str]]:
     out = []
     for line in raw.splitlines():
@@ -913,14 +1237,15 @@ def load_findings(
         detector = str(item.get("detector", ""))
         if detector in ignored_detectors:
             continue
-        raw_file = norm_path(str(item.get("file", "")))
+        staged_file = norm_path(str(item.get("file", "")))
+        raw_file = staged_maps.get(state_path, {}).get(staged_file, staged_file)
         file_path = resolve_rename(raw_file) if rename_map else raw_file
         if restrict_changed and file_path not in changed:
             continue
         summary = str(item.get("summary", "")).strip()
         if (file_path, detector, summary) in allowlist:
             continue
-        key = (lang, file_path, detector, finding_name(item, dict_key, detector, raw_file, summary))
+        key = (lang, file_path, detector, finding_name(item, dict_key, detector, staged_file, summary))
         out[key].append({"lang": lang, "tier": tier, "detector": detector, "file": file_path, "summary": summary})
     return out
 
