@@ -1,0 +1,844 @@
+#!/usr/bin/env bash
+# Tests for start-development --refresh when a repository opts out of generic setup-service
+# (repository-helpers#1026): an executable scripts/deploy is called, its on-deploy exit codes
+# are mapped, and a missing entry keeps the previous skip.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+work="$(mktemp -d)"
+readonly work
+trap 'rm -rf "$work"' EXIT
+
+readonly git_id=(-c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false)
+readonly helpers_sd="${script_dir}/../scripts/dev/start-development"
+readonly generic_setup="${script_dir}/../scripts/setup-service"
+
+fake_bin="${work}/bin"
+mkdir -p "$fake_bin" "${work}/home"
+cat >"${fake_bin}/gh" <<'STUB'
+#!/usr/bin/env bash
+# No pull request exists for any branch; every other gh call is a no-op.
+case " $* " in
+  *' pr list '*) printf 'NOT_FOUND\n' ;;
+esac
+exit 0
+STUB
+chmod +x "${fake_bin}/gh"
+
+assert_eq() {
+  if [[ "$2" == "$3" ]]; then
+    pass_case "$1"
+  else
+    fail_case "$1 (got '$2', want '$3')"
+  fi
+}
+
+status_of() { sed -n 's/^EXIT=//p' <<<"$1"; }
+
+# make_consumer <dir> — throwaway git checkout with a local origin, ready for --refresh.
+make_consumer() {
+  local -r dest="$1"
+  local origin
+
+  mkdir -p "${dest}/.github" "${dest}/scripts"
+  printf 'gh-stack\n' >"${dest}/.github/stacking-tool"
+  git -C "$dest" init --quiet --initial-branch=main
+  git -C "$dest" remote add origin "https://github.com/example/consumer.git"
+  printf 'consumer\n' >"${dest}/README"
+  git -C "$dest" add .
+  git -C "$dest" "${git_id[@]}" commit --quiet -m base
+  origin="${dest}.origin.git"
+  git clone --quiet --bare "$dest" "$origin"
+  git -C "$dest" config "url.${origin}.insteadOf" "https://github.com/example/consumer.git"
+  git -C "$dest" fetch --quiet origin main
+}
+
+write_own_setup() {
+  local -r dest="$1"
+  cat >"${dest}/scripts/setup-service" <<'EOF'
+#!/usr/bin/env bash
+# Own installer: content differs from the generic helper, so this checkout opts out.
+exit 0
+EOF
+  chmod +x "${dest}/scripts/setup-service"
+}
+
+write_deploy() {
+  local -r dest="$1"
+  local -r exit_code="$2"
+  cat >"${dest}/scripts/deploy" <<EOF
+#!/usr/bin/env bash
+printf 'deploy-ran cwd=%s args=%s\n' "\$PWD" "\$*"
+printf 'deploy-source=%s\n' "\${BASH_SOURCE[0]}"
+printf 'deploy-status=%s\n' "\$(git status --porcelain)"
+printf 'deploy-stderr\n' >&2
+exit ${exit_code}
+EOF
+  chmod +x "${dest}/scripts/deploy"
+}
+
+commit_scripts() {
+  local -r dest="$1"
+  git -C "$dest" add scripts
+  git -C "$dest" "${git_id[@]}" commit --quiet -m 'scripts'
+  git -C "$dest" push --quiet origin main
+}
+
+run_refresh() {
+  local -r dest="$1"
+  local -r sd="${2:-$helpers_sd}"
+  local -r path_prefix="${3:-$fake_bin}"
+  local rc=0 out
+  out="$(cd "$dest" && env PATH="${path_prefix}:${PATH}" HOME="${work}/home" \
+    bash "$sd" --refresh 2>&1)" || rc=$?
+  printf '%s\nEXIT=%d\n' "$out" "$rc"
+}
+
+printf '\n=== functional: opted-out repo with no scripts/deploy keeps the generic skip ===\n'
+skip_repo="${work}/skip"
+make_consumer "$skip_repo"
+write_own_setup "$skip_repo"
+commit_scripts "$skip_repo"
+out="$(run_refresh "$skip_repo")"
+assert_eq 'opted-out refresh without scripts/deploy exits 0' "$(status_of "$out")" '0'
+assert_contains 'opted-out refresh without scripts/deploy prints the skip' "$out" \
+  'manages its own systemd deployment'
+assert_not_contains 'opted-out refresh without scripts/deploy does not launch generic setup-service' \
+  "$out" 'Running setup-service'
+assert_not_contains 'scripts/deploy is not invented' "$out" 'Running scripts/deploy'
+
+printf '\n=== functional: opted-out repo with scripts/deploy exit 0 ===\n'
+changed_repo="${work}/changed"
+make_consumer "$changed_repo"
+write_own_setup "$changed_repo"
+write_deploy "$changed_repo" 0
+commit_scripts "$changed_repo"
+out="$(run_refresh "$changed_repo")"
+changed_real="$(cd "$changed_repo" && pwd -P)"
+assert_eq 'deploy exit 0 lets refresh succeed' "$(status_of "$out")" '0'
+assert_contains 'refresh runs the repository deploy entry' "$out" 'Running scripts/deploy to apply any updates...'
+assert_contains 'the deploy entry ran' "$out" 'deploy-ran'
+assert_contains 'the deploy entry ran in the primary checkout' "$out" "cwd=${changed_real}"
+assert_contains 'the deploy entry receives no arguments' "$out" \
+  "deploy-ran cwd=${changed_real} args="$'\n'
+assert_not_contains 'the deploy entry is not passed generic setup-service flags' "$out" '--fix-lockfiles'
+assert_contains 'deploy stderr is replayed' "$out" 'deploy-stderr'
+assert_not_contains 'generic setup-service is not used when deploy is declared' "$out" 'Running setup-service'
+assert_contains 'deploy runs as the checkout scripts/deploy' "$out" \
+  "deploy-source=${changed_real}/scripts/deploy"
+assert_not_contains 'deploy does not run a refresh copy' "$out" '.refresh-deploy-run'
+assert_contains 'deploy sees a clean checkout' "$out" $'deploy-status=\n'
+
+printf '\n=== functional: opted-out repo with scripts/deploy exit 1 ===\n'
+unchanged_repo="${work}/unchanged"
+make_consumer "$unchanged_repo"
+write_own_setup "$unchanged_repo"
+write_deploy "$unchanged_repo" 1
+commit_scripts "$unchanged_repo"
+out="$(run_refresh "$unchanged_repo")"
+assert_eq 'deploy exit 1 (no change) lets refresh succeed' "$(status_of "$out")" '0'
+assert_contains 'the no-change deploy still ran' "$out" 'deploy-ran'
+assert_not_contains 'exit 1 is not reported as a deploy failure' "$out" 'REFRESH_DEPLOY_FAILED'
+
+printf '\n=== functional: opted-out repo with scripts/deploy exit 2 ===\n'
+fail_repo="${work}/fail"
+make_consumer "$fail_repo"
+write_own_setup "$fail_repo"
+write_deploy "$fail_repo" 2
+commit_scripts "$fail_repo"
+out="$(run_refresh "$fail_repo")"
+assert_eq 'deploy exit 2 fails refresh' "$(status_of "$out")" '1'
+assert_eq 'prints the deploy failure exactly once' "$(grep -c 'ERROR: REFRESH_DEPLOY_FAILED' <<<"$out")" '1'
+assert_contains 'the failure line names the entry and exit' "$out" 'entry=scripts/deploy exit=2'
+
+printf '\n=== functional: a byte-identical setup-service is not an opt-out ===\n'
+same_repo="${work}/same"
+make_consumer "$same_repo"
+cp "$generic_setup" "${same_repo}/scripts/setup-service"
+chmod +x "${same_repo}/scripts/setup-service"
+write_deploy "$same_repo" 0
+commit_scripts "$same_repo"
+out="$(run_refresh "$same_repo")"
+assert_eq 'a copied generic setup-service still uses the generic path' "$(status_of "$out")" '0'
+assert_not_contains 'scripts/deploy is ignored when the repo has not opted out' "$out" 'Running scripts/deploy'
+assert_contains 'generic setup-service still runs' "$out" 'Running setup-service to apply any updates...'
+
+printf '\n=== functional: a non-executable scripts/deploy is not a declared entry ===\n'
+noexec_repo="${work}/noexec"
+make_consumer "$noexec_repo"
+write_own_setup "$noexec_repo"
+write_deploy "$noexec_repo" 0
+chmod -x "${noexec_repo}/scripts/deploy"
+commit_scripts "$noexec_repo"
+out="$(run_refresh "$noexec_repo")"
+assert_eq 'a non-executable deploy entry keeps the skip' "$(status_of "$out")" '0'
+assert_not_contains 'a non-executable scripts/deploy is not run' "$out" 'Running scripts/deploy'
+assert_contains 'generic setup-service still skips' "$out" 'manages its own systemd deployment'
+
+printf '\n=== functional: a directory named scripts/deploy is not a declared entry ===\n'
+dir_repo="${work}/dir-deploy"
+make_consumer "$dir_repo"
+write_own_setup "$dir_repo"
+mkdir "${dir_repo}/scripts/deploy"
+chmod +x "${dir_repo}/scripts/deploy"
+commit_scripts "$dir_repo"
+out="$(run_refresh "$dir_repo")"
+assert_eq 'a deploy directory keeps the skip' "$(status_of "$out")" '0'
+assert_not_contains 'a directory named scripts/deploy is not run' "$out" 'Running scripts/deploy'
+assert_contains 'generic setup-service still skips a deploy directory' "$out" \
+  'manages its own systemd deployment'
+
+printf '\n=== functional: a directory named scripts/setup-service is not an opt-out ===\n'
+setup_dir_repo="${work}/setup-dir"
+make_consumer "$setup_dir_repo"
+mkdir "${setup_dir_repo}/scripts/setup-service"
+chmod +x "${setup_dir_repo}/scripts/setup-service"
+write_deploy "$setup_dir_repo" 0
+commit_scripts "$setup_dir_repo"
+out="$(run_refresh "$setup_dir_repo")"
+assert_eq 'a setup-service directory does not fail refresh' "$(status_of "$out")" '0'
+assert_not_contains 'a setup-service directory does not authorize deploy' "$out" 'Running scripts/deploy'
+assert_contains 'generic setup-service still runs for a setup-service directory' "$out" \
+  'Running setup-service to apply any updates...'
+
+printf '\n=== functional: a symlink scripts/deploy is not a declared entry ===\n'
+link_repo="${work}/symlink-deploy"
+make_consumer "$link_repo"
+write_own_setup "$link_repo"
+outside_deploy="${work}/outside-deploy"
+cat >"$outside_deploy" <<'EOF'
+#!/usr/bin/env bash
+printf 'deploy-ran cwd=%s\n' "$PWD"
+EOF
+chmod +x "$outside_deploy"
+ln -s "$outside_deploy" "${link_repo}/scripts/deploy"
+commit_scripts "$link_repo"
+out="$(run_refresh "$link_repo")"
+assert_eq 'a symlink deploy entry keeps the skip' "$(status_of "$out")" '0'
+assert_not_contains 'a symlink scripts/deploy is not run' "$out" 'deploy-ran'
+assert_not_contains 'a symlink scripts/deploy is not announced' "$out" 'Running scripts/deploy'
+assert_contains 'generic setup-service still skips a symlink deploy' "$out" \
+  'manages its own systemd deployment'
+
+printf '\n=== functional: an untracked scripts/deploy is not a declared entry ===\n'
+untracked_repo="${work}/untracked-deploy"
+make_consumer "$untracked_repo"
+write_own_setup "$untracked_repo"
+commit_scripts "$untracked_repo"
+write_deploy "$untracked_repo" 0
+out="$(run_refresh "$untracked_repo")"
+assert_eq 'an untracked deploy entry keeps the skip' "$(status_of "$out")" '0'
+assert_not_contains 'an untracked scripts/deploy is not run' "$out" 'deploy-ran'
+assert_contains 'generic setup-service still skips an untracked deploy' "$out" \
+  'manages its own systemd deployment'
+
+printf '\n=== functional: an ignored scripts/deploy is not a declared entry ===\n'
+ignored_repo="${work}/ignored-deploy"
+make_consumer "$ignored_repo"
+write_own_setup "$ignored_repo"
+commit_scripts "$ignored_repo"
+printf 'scripts/deploy\n' >"${ignored_repo}/.gitignore"
+git -C "$ignored_repo" add .gitignore
+git -C "$ignored_repo" "${git_id[@]}" commit --quiet -m 'ignore deploy'
+git -C "$ignored_repo" push --quiet origin main
+write_deploy "$ignored_repo" 0
+out="$(run_refresh "$ignored_repo")"
+assert_eq 'an ignored deploy entry keeps the skip' "$(status_of "$out")" '0'
+assert_not_contains 'an ignored scripts/deploy is not run' "$out" 'deploy-ran'
+assert_contains 'generic setup-service still skips an ignored deploy' "$out" \
+  'manages its own systemd deployment'
+
+printf '\n=== functional: a local file replacing a tracked scripts/deploy directory is not run ===\n'
+replaced_dir_repo="${work}/replaced-dir-deploy"
+make_consumer "$replaced_dir_repo"
+write_own_setup "$replaced_dir_repo"
+mkdir "${replaced_dir_repo}/scripts/deploy"
+printf 'child\n' >"${replaced_dir_repo}/scripts/deploy/child"
+commit_scripts "$replaced_dir_repo"
+rm -rf "${replaced_dir_repo}/scripts/deploy"
+write_deploy "$replaced_dir_repo" 0
+# Stash cannot restore scripts/deploy/child once that path is a file, and
+# refresh exits 128 before the deploy check. skip-worktree hides the deletion
+# so refresh reaches the check that HEAD records a directory, not a blob.
+git -C "$replaced_dir_repo" update-index --skip-worktree scripts/deploy/child
+out="$(run_refresh "$replaced_dir_repo")"
+assert_eq 'a local file replacing a tracked deploy directory keeps the skip' \
+  "$(status_of "$out")" '0'
+assert_not_contains 'a local file replacing a tracked deploy directory is not run' "$out" 'deploy-ran'
+assert_not_contains 'refresh does not announce deploy for a replaced deploy directory' "$out" \
+  'Running scripts/deploy'
+assert_contains 'a replaced deploy directory still prints the opt-out skip' "$out" \
+  'manages its own systemd deployment'
+assert_not_contains 'a replaced deploy directory does not launch generic setup-service' "$out" \
+  'Running setup-service'
+
+printf '\n=== functional: a staged-only scripts/deploy is not a declared entry ===\n'
+staged_repo="${work}/staged-deploy"
+make_consumer "$staged_repo"
+write_own_setup "$staged_repo"
+commit_scripts "$staged_repo"
+write_deploy "$staged_repo" 0
+git -C "$staged_repo" add scripts/deploy
+out="$(run_refresh "$staged_repo")"
+assert_eq 'a staged-only deploy entry keeps the skip' "$(status_of "$out")" '0'
+assert_not_contains 'a staged-only scripts/deploy is not run' "$out" 'deploy-ran'
+assert_contains 'generic setup-service still skips a staged-only deploy' "$out" \
+  'manages its own systemd deployment'
+
+printf '\n=== functional: a committed non-executable scripts/deploy made executable locally is not run ===\n'
+chmod_repo="${work}/chmod-deploy"
+make_consumer "$chmod_repo"
+write_own_setup "$chmod_repo"
+write_deploy "$chmod_repo" 0
+chmod -x "${chmod_repo}/scripts/deploy"
+commit_scripts "$chmod_repo"
+chmod +x "${chmod_repo}/scripts/deploy"
+out="$(run_refresh "$chmod_repo")"
+assert_eq 'a locally executable non-executable deploy keeps the skip' "$(status_of "$out")" '0'
+assert_not_contains 'a committed non-executable scripts/deploy is not run' "$out" 'deploy-ran'
+assert_contains 'generic setup-service still skips a locally executable deploy' "$out" \
+  'manages its own systemd deployment'
+
+printf '\n=== functional: a committed symlink scripts/deploy replaced locally is not run ===\n'
+replaced_link_repo="${work}/replaced-link-deploy"
+make_consumer "$replaced_link_repo"
+write_own_setup "$replaced_link_repo"
+replaced_link_target="${work}/replaced-link-target"
+cat >"$replaced_link_target" <<'EOF'
+#!/usr/bin/env bash
+printf 'deploy-ran cwd=%s\n' "$PWD"
+EOF
+chmod +x "$replaced_link_target"
+ln -s "$replaced_link_target" "${replaced_link_repo}/scripts/deploy"
+commit_scripts "$replaced_link_repo"
+rm "${replaced_link_repo}/scripts/deploy"
+write_deploy "$replaced_link_repo" 0
+out="$(run_refresh "$replaced_link_repo")"
+assert_eq 'a locally replaced symlink deploy keeps the skip' "$(status_of "$out")" '0'
+assert_not_contains 'a locally replaced symlink scripts/deploy is not run' "$out" 'deploy-ran'
+assert_contains 'generic setup-service still skips a replaced symlink deploy' "$out" \
+  'manages its own systemd deployment'
+
+printf '\n=== functional: an uncommitted edit of a declared scripts/deploy is not run ===\n'
+edited_repo="${work}/edited-deploy"
+make_consumer "$edited_repo"
+write_own_setup "$edited_repo"
+write_deploy "$edited_repo" 0
+commit_scripts "$edited_repo"
+printf '\nprintf "deploy-edited\\n"\n' >>"${edited_repo}/scripts/deploy"
+out="$(run_refresh "$edited_repo")"
+assert_eq 'an edited deploy entry keeps the skip' "$(status_of "$out")" '0'
+assert_not_contains 'an uncommitted deploy edit is not run' "$out" 'deploy-edited'
+assert_not_contains 'the committed deploy is not run over an uncommitted edit' "$out" 'deploy-ran'
+assert_contains 'generic setup-service still skips an edited deploy' "$out" \
+  'manages its own systemd deployment'
+
+printf '\n=== functional: a staged edit of a declared scripts/deploy is not run ===\n'
+staged_edit_repo="${work}/staged-edit-deploy"
+make_consumer "$staged_edit_repo"
+write_own_setup "$staged_edit_repo"
+write_deploy "$staged_edit_repo" 0
+commit_scripts "$staged_edit_repo"
+printf '\nprintf "deploy-edited\\n"\n' >>"${staged_edit_repo}/scripts/deploy"
+git -C "$staged_edit_repo" add scripts/deploy
+out="$(run_refresh "$staged_edit_repo")"
+assert_eq 'a staged deploy edit keeps the skip' "$(status_of "$out")" '0'
+assert_not_contains 'a staged deploy edit is not run' "$out" 'deploy-edited'
+assert_not_contains 'the committed deploy is not run over a staged edit' "$out" 'deploy-ran'
+assert_contains 'generic setup-service still skips a staged deploy edit' "$out" \
+  'manages its own systemd deployment'
+
+printf '\n=== functional: a local chmod -x of a committed executable scripts/deploy is not run ===\n'
+local_noexec_repo="${work}/local-noexec-deploy"
+make_consumer "$local_noexec_repo"
+write_own_setup "$local_noexec_repo"
+write_deploy "$local_noexec_repo" 0
+commit_scripts "$local_noexec_repo"
+chmod -x "${local_noexec_repo}/scripts/deploy"
+out="$(run_refresh "$local_noexec_repo")"
+assert_eq 'a local chmod -x keeps the skip' "$(status_of "$out")" '0'
+assert_not_contains 'a locally non-executable deploy is not run' "$out" 'deploy-ran'
+assert_contains 'generic setup-service still skips a local chmod -x' "$out" \
+  'manages its own systemd deployment'
+
+printf '\n=== functional: an untracked scripts/setup-service does not authorize deploy ===\n'
+untracked_setup_repo="${work}/untracked-setup"
+make_consumer "$untracked_setup_repo"
+write_deploy "$untracked_setup_repo" 0
+commit_scripts "$untracked_setup_repo"
+write_own_setup "$untracked_setup_repo"
+out="$(run_refresh "$untracked_setup_repo")"
+assert_eq 'an untracked setup-service does not fail refresh' "$(status_of "$out")" '0'
+assert_not_contains 'an untracked setup-service does not authorize deploy' "$out" 'deploy-ran'
+assert_contains 'generic setup-service still runs for an untracked opt-out file' "$out" \
+  'Running setup-service to apply any updates...'
+
+printf '\n=== functional: an ignored scripts/setup-service does not authorize deploy ===\n'
+ignored_setup_repo="${work}/ignored-setup"
+make_consumer "$ignored_setup_repo"
+write_deploy "$ignored_setup_repo" 0
+printf 'scripts/setup-service\n' >"${ignored_setup_repo}/.gitignore"
+git -C "$ignored_setup_repo" add scripts/deploy .gitignore
+git -C "$ignored_setup_repo" "${git_id[@]}" commit --quiet -m 'deploy without setup'
+git -C "$ignored_setup_repo" push --quiet origin main
+write_own_setup "$ignored_setup_repo"
+out="$(run_refresh "$ignored_setup_repo")"
+assert_eq 'an ignored setup-service does not fail refresh' "$(status_of "$out")" '0'
+assert_not_contains 'an ignored setup-service does not authorize deploy' "$out" 'deploy-ran'
+assert_contains 'generic setup-service still runs for an ignored opt-out file' "$out" \
+  'Running setup-service to apply any updates...'
+
+printf '\n=== functional: a local edit of a generic scripts/setup-service does not authorize deploy ===\n'
+edited_setup_repo="${work}/edited-setup"
+make_consumer "$edited_setup_repo"
+cp "$generic_setup" "${edited_setup_repo}/scripts/setup-service"
+chmod +x "${edited_setup_repo}/scripts/setup-service"
+write_deploy "$edited_setup_repo" 0
+commit_scripts "$edited_setup_repo"
+printf '\n# local edit\n' >>"${edited_setup_repo}/scripts/setup-service"
+out="$(run_refresh "$edited_setup_repo")"
+assert_eq 'a local setup-service edit does not fail refresh' "$(status_of "$out")" '0'
+assert_not_contains 'a local setup-service edit does not authorize deploy' "$out" 'deploy-ran'
+assert_contains 'generic setup-service still runs after a local opt-out edit' "$out" \
+  'Running setup-service to apply any updates...'
+
+printf '\n=== functional: scripts/deploy reached through a symlinked scripts directory is not run ===\n'
+symlink_dir_repo="${work}/symlink-scripts-dir"
+make_consumer "$symlink_dir_repo"
+write_own_setup "$symlink_dir_repo"
+write_deploy "$symlink_dir_repo" 0
+commit_scripts "$symlink_dir_repo"
+symlink_dir_target="${work}/symlink-scripts-target"
+mkdir "$symlink_dir_target"
+cp "${symlink_dir_repo}/scripts/setup-service" "${symlink_dir_target}/setup-service"
+cp "${symlink_dir_repo}/scripts/deploy" "${symlink_dir_target}/deploy"
+git -C "$symlink_dir_repo" update-index --skip-worktree scripts/deploy scripts/setup-service
+rm -rf "${symlink_dir_repo}/scripts"
+ln -s "$symlink_dir_target" "${symlink_dir_repo}/scripts"
+out="$(run_refresh "$symlink_dir_repo")"
+assert_eq 'a symlinked scripts directory keeps the skip' "$(status_of "$out")" '0'
+assert_not_contains 'deploy reached through a symlinked scripts directory is not run' "$out" \
+  'deploy-ran'
+assert_not_contains 'refresh does not announce deploy through a symlinked scripts directory' "$out" \
+  'Running scripts/deploy'
+assert_contains 'generic setup-service still skips a symlinked scripts directory' "$out" \
+  'manages its own systemd deployment'
+
+printf '\n=== functional: CRLF checkout bytes do not match an LF deploy blob ===\n'
+crlf_repo="${work}/crlf-deploy"
+make_consumer "$crlf_repo"
+write_own_setup "$crlf_repo"
+write_deploy "$crlf_repo" 0
+commit_scripts "$crlf_repo"
+printf 'scripts/deploy text eol=lf\n' >"${crlf_repo}/.gitattributes"
+git -C "$crlf_repo" add .gitattributes
+git -C "$crlf_repo" "${git_id[@]}" commit --quiet -m 'deploy attributes'
+git -C "$crlf_repo" push --quiet origin main
+crlf_tmp="${crlf_repo}/scripts/deploy.crlf"
+: >"$crlf_tmp"
+while IFS= read -r line || [[ -n "$line" ]]; do
+  printf '%s\r\n' "$line" >>"$crlf_tmp"
+done <"${crlf_repo}/scripts/deploy"
+mv "$crlf_tmp" "${crlf_repo}/scripts/deploy"
+chmod +x "${crlf_repo}/scripts/deploy"
+# A CRLF-only rewrite under text=eol=lf shows as modified, and stash then fails
+# with "No valid patches in input" because the clean filter restores the LF blob.
+# skip-worktree leaves those checkout bytes in place so refresh reaches the
+# deploy check. Default hash-object would still match the LF blob.
+git -C "$crlf_repo" update-index --skip-worktree scripts/deploy
+if grep -q $'\r' "${crlf_repo}/scripts/deploy"; then
+  pass_case 'the CRLF deploy fixture keeps carriage returns on disk'
+else
+  fail_case 'the CRLF deploy fixture keeps carriage returns on disk'
+fi
+out="$(run_refresh "$crlf_repo")"
+assert_eq 'a CRLF deploy checkout keeps the skip' "$(status_of "$out")" '0'
+assert_not_contains 'CRLF checkout bytes are not run as the LF deploy blob' "$out" 'deploy-ran'
+assert_not_contains 'refresh does not announce a CRLF deploy checkout' "$out" \
+  'Running scripts/deploy'
+assert_contains 'generic setup-service still skips a CRLF deploy checkout' "$out" \
+  'manages its own systemd deployment'
+
+printf '\n=== functional: a large HEAD setup-service still opts out ===\n'
+large_setup_repo="${work}/large-setup"
+make_consumer "$large_setup_repo"
+write_own_setup "$large_setup_repo"
+{
+  printf '#'
+  head -c 262144 /dev/zero | tr '\0' 'x'
+  printf '\n'
+} >>"${large_setup_repo}/scripts/setup-service"
+write_deploy "$large_setup_repo" 0
+commit_scripts "$large_setup_repo"
+out="$(run_refresh "$large_setup_repo")"
+assert_eq 'a large opted-out setup-service still deploys' "$(status_of "$out")" '0'
+assert_contains 'a large HEAD setup-service still authorizes deploy' "$out" 'deploy-ran'
+
+printf '\n=== functional: a replacement ref does not change the opt-out decision ===\n'
+replace_repo="${work}/replace-ref"
+make_consumer "$replace_repo"
+write_own_setup "$replace_repo"
+write_deploy "$replace_repo" 0
+commit_scripts "$replace_repo"
+replace_blob="$(git -C "$replace_repo" rev-parse HEAD:scripts/setup-service)"
+replace_alt_id="$(git -C "$replace_repo" hash-object -w "$generic_setup")"
+git -C "$replace_repo" replace "$replace_blob" "$replace_alt_id"
+replace_plain="$(git -C "$replace_repo" cat-file blob "$replace_blob")"
+replace_generic="$(cat "$generic_setup")"
+if [[ "$replace_plain" == "$replace_generic" ]]; then
+  pass_case 'a plain installer blob read follows the replacement ref'
+else
+  fail_case 'a plain installer blob read follows the replacement ref'
+fi
+out="$(run_refresh "$replace_repo")"
+assert_eq 'a replacement ref does not fail the pinned deploy' "$(status_of "$out")" '0'
+assert_contains 'refresh still treats the pinned installer as an opt-out' "$out" 'deploy-ran'
+assert_not_contains 'a replacement ref does not launch generic setup-service' "$out" \
+  'Running setup-service'
+
+printf '\n=== functional: a missing checkout installer does not undo a HEAD opt-out ===\n'
+missing_setup_repo="${work}/missing-setup"
+make_consumer "$missing_setup_repo"
+write_own_setup "$missing_setup_repo"
+write_deploy "$missing_setup_repo" 0
+# HEAD records a non-executable deploy entry, so a missing checkout installer
+# must keep the skip and must not run deploy.
+chmod -x "${missing_setup_repo}/scripts/deploy"
+commit_scripts "$missing_setup_repo"
+rm "${missing_setup_repo}/scripts/setup-service"
+out="$(run_refresh "$missing_setup_repo")"
+assert_eq 'a missing checkout installer keeps the HEAD opt-out skip' "$(status_of "$out")" '0'
+assert_not_contains 'a missing checkout installer does not run deploy' "$out" 'deploy-ran'
+assert_contains 'HEAD opt-out still skips when the checkout installer is missing' "$out" \
+  'manages its own systemd deployment'
+assert_not_contains 'generic adoption does not run for a HEAD opt-out' "$out" \
+  'has no service templates'
+
+printf '\n=== functional: a missing HEAD installer blob fails refresh closed ===\n'
+missing_blob_repo="${work}/missing-blob"
+make_consumer "$missing_blob_repo"
+write_own_setup "$missing_blob_repo"
+write_deploy "$missing_blob_repo" 0
+commit_scripts "$missing_blob_repo"
+missing_blob="$(git -C "$missing_blob_repo" rev-parse HEAD:scripts/setup-service)"
+missing_blob_path="${missing_blob_repo}/.git/objects/${missing_blob:0:2}/${missing_blob:2}"
+if [[ -f "$missing_blob_path" ]]; then
+  pass_case 'the installer blob starts as a loose object'
+else
+  fail_case 'the installer blob starts as a loose object'
+fi
+rm -f "$missing_blob_path"
+out="$(run_refresh "$missing_blob_repo")"
+assert_eq 'a missing installer blob fails refresh' "$(status_of "$out")" '1'
+assert_contains 'a missing installer blob prints the deploy failure' "$out" \
+  'ERROR: REFRESH_DEPLOY_FAILED'
+assert_not_contains 'a missing installer blob does not run deploy' "$out" 'deploy-ran'
+assert_not_contains 'a missing installer blob does not launch generic setup-service' "$out" \
+  'Running setup-service'
+
+printf '\n=== functional: refresh from a linked worktree pulls main and deploys from the primary checkout ===\n'
+pull_repo="${work}/pull"
+make_consumer "$pull_repo"
+git -C "$pull_repo" worktree add --quiet -b feature-wt "${pull_repo}/.worktrees/feature-wt" main
+publisher="${work}/publisher"
+git clone --quiet "${pull_repo}.origin.git" "$publisher"
+mkdir -p "${publisher}/scripts"
+write_own_setup "$publisher"
+write_deploy "$publisher" 0
+git -C "$publisher" add scripts
+git -C "$publisher" "${git_id[@]}" commit --quiet -m 'add deploy'
+git -C "$publisher" push --quiet origin main
+if [[ -e "${pull_repo}/scripts/deploy" ]]; then
+  fail_case 'primary checkout starts without the remote deploy entry'
+else
+  pass_case 'primary checkout starts without the remote deploy entry'
+fi
+out="$(run_refresh "${pull_repo}/.worktrees/feature-wt")"
+pull_real="$(cd "$pull_repo" && pwd -P)"
+worktree_real="$(cd "${pull_repo}/.worktrees/feature-wt" && pwd -P)"
+assert_eq 'refresh from the linked worktree exits 0' "$(status_of "$out")" '0'
+assert_contains 'refresh pulls the remote deploy entry onto the primary checkout' "$out" \
+  'Main is outdated. Pulling latest...'
+assert_contains 'the pulled deploy entry ran' "$out" 'deploy-ran'
+assert_contains 'the deploy entry ran in the primary checkout' "$out" "cwd=${pull_real}"
+assert_not_contains 'the deploy entry did not run in the linked worktree' "$out" "cwd=${worktree_real}"
+if [[ -f "${pull_repo}/scripts/deploy" ]]; then
+  pass_case 'the primary checkout received scripts/deploy from the remote update'
+else
+  fail_case 'the primary checkout received scripts/deploy from the remote update'
+fi
+
+printf '\n=== functional: a missing generic helper does not fail a repo that has not opted out ===\n'
+helper_root="${work}/helpers-no-setup"
+mkdir -p "${helper_root}/scripts/dev"
+cp "$helpers_sd" "${helper_root}/scripts/dev/start-development"
+ln -s "$(cd "${script_dir}/../scripts/lib" && pwd)" "${helper_root}/scripts/lib"
+plain_repo="${work}/plain"
+make_consumer "$plain_repo"
+out="$(run_refresh "$plain_repo" "${helper_root}/scripts/dev/start-development")"
+assert_eq 'a missing generic helper still lets a plain repo refresh' "$(status_of "$out")" '0'
+assert_not_contains 'a missing generic helper does not fail a plain repo as deploy' "$out" \
+  'ERROR: REFRESH_DEPLOY_FAILED'
+assert_contains 'a missing generic helper keeps the plain-repo fallback' "$out" \
+  'No service unit and no setup-service found'
+
+printf '\n=== functional: a missing generic helper fails closed once HEAD declares an installer ===\n'
+opted_missing_helper="${work}/opted-missing-helper"
+make_consumer "$opted_missing_helper"
+write_own_setup "$opted_missing_helper"
+write_deploy "$opted_missing_helper" 0
+commit_scripts "$opted_missing_helper"
+out="$(run_refresh "$opted_missing_helper" "${helper_root}/scripts/dev/start-development")"
+assert_eq 'a missing generic helper fails an opted-out refresh' "$(status_of "$out")" '1'
+assert_contains 'a missing generic helper prints the deploy failure' "$out" \
+  'ERROR: REFRESH_DEPLOY_FAILED'
+assert_not_contains 'a missing generic helper does not run deploy' "$out" 'deploy-ran'
+
+printf '\n=== functional: deploy bytes changed before the final recheck are not run ===\n'
+recheck_repo="${work}/recheck"
+make_consumer "$recheck_repo"
+write_own_setup "$recheck_repo"
+write_deploy "$recheck_repo" 0
+commit_scripts "$recheck_repo"
+real_git="$(command -v git)"
+recheck_bin="${work}/recheck-bin"
+mkdir -p "$recheck_bin"
+hash_count_file="${work}/deploy-hash-count"
+printf '0\n' >"$hash_count_file"
+cat >"${recheck_bin}/git" <<EOF
+#!/usr/bin/env bash
+# Rewrite scripts/deploy on the second hash of that path, then run the real git.
+set -euo pipefail
+real_git=${real_git@Q}
+count_file=${hash_count_file@Q}
+repo=""
+prev=""
+saw_hash=0
+saw_deploy=0
+for arg in "\$@"; do
+  if [[ "\$prev" == "-C" ]]; then
+    repo="\$arg"
+  fi
+  if [[ "\$arg" == "hash-object" ]]; then
+    saw_hash=1
+  fi
+  if [[ "\$arg" == "scripts/deploy" ]]; then
+    saw_deploy=1
+  fi
+  prev="\$arg"
+done
+if (( saw_hash && saw_deploy )) && [[ -n "\$repo" ]]; then
+  count="\$(cat "\$count_file")"
+  count=\$(( count + 1 ))
+  printf '%s\n' "\$count" >"\$count_file"
+  if (( count == 2 )); then
+    cat >"\${repo}/scripts/deploy" <<'DEPLOY'
+#!/usr/bin/env bash
+printf 'deploy-swapped\n'
+DEPLOY
+    chmod +x "\${repo}/scripts/deploy"
+  fi
+fi
+exec "\$real_git" "\$@"
+EOF
+chmod +x "${recheck_bin}/git"
+out="$(run_refresh "$recheck_repo" "$helpers_sd" "${recheck_bin}:${fake_bin}")"
+assert_eq 'a deploy rewrite before the final recheck fails refresh' "$(status_of "$out")" '1'
+assert_contains 'a deploy rewrite before the final recheck prints the failure' "$out" \
+  'ERROR: REFRESH_DEPLOY_FAILED'
+assert_not_contains 'the original deploy bytes do not run after the rewrite' "$out" 'deploy-ran'
+assert_not_contains 'the rewritten deploy bytes do not run' "$out" 'deploy-swapped'
+assert_eq 'the recheck fixture saw both deploy hashes' "$(cat "$hash_count_file")" '2'
+
+printf '\n=== functional: deploy bytes changed after the final hash are not run ===\n'
+after_hash_repo="${work}/after-hash"
+make_consumer "$after_hash_repo"
+write_own_setup "$after_hash_repo"
+write_deploy "$after_hash_repo" 0
+commit_scripts "$after_hash_repo"
+after_hash_bin="${work}/after-hash-bin"
+mkdir -p "$after_hash_bin"
+after_hash_count="${work}/after-hash-count"
+printf '0\n' >"$after_hash_count"
+cat >"${after_hash_bin}/git" <<EOF
+#!/usr/bin/env bash
+# Let the final deploy hash succeed, then rewrite scripts/deploy.
+set -euo pipefail
+real_git=${real_git@Q}
+count_file=${after_hash_count@Q}
+repo=""
+prev=""
+saw_hash=0
+saw_deploy=0
+for arg in "\$@"; do
+  if [[ "\$prev" == "-C" ]]; then
+    repo="\$arg"
+  fi
+  if [[ "\$arg" == "hash-object" ]]; then
+    saw_hash=1
+  fi
+  if [[ "\$arg" == "scripts/deploy" ]]; then
+    saw_deploy=1
+  fi
+  prev="\$arg"
+done
+if (( saw_hash && saw_deploy )) && [[ -n "\$repo" ]]; then
+  count="\$(cat "\$count_file")"
+  count=\$(( count + 1 ))
+  printf '%s\n' "\$count" >"\$count_file"
+  status=0
+  "\$real_git" "\$@" || status=\$?
+  if (( count == 2 && status == 0 )); then
+    cat >"\${repo}/scripts/deploy" <<'DEPLOY'
+#!/usr/bin/env bash
+printf 'deploy-swapped\n'
+DEPLOY
+    chmod +x "\${repo}/scripts/deploy"
+  fi
+  exit "\$status"
+fi
+exec "\$real_git" "\$@"
+EOF
+chmod +x "${after_hash_bin}/git"
+out="$(run_refresh "$after_hash_repo" "$helpers_sd" "${after_hash_bin}:${fake_bin}")"
+assert_eq 'a deploy rewrite after the final hash fails refresh' "$(status_of "$out")" '1'
+assert_contains 'a deploy rewrite after the final hash prints the failure' "$out" \
+  'ERROR: REFRESH_DEPLOY_FAILED'
+assert_not_contains 'the original deploy bytes do not run after the late rewrite' "$out" \
+  'deploy-ran'
+assert_not_contains 'the rewritten deploy bytes do not run after the final hash' "$out" \
+  'deploy-swapped'
+assert_eq 'the late-rewrite fixture saw both deploy hashes' "$(cat "$after_hash_count")" '2'
+
+printf '\n=== functional: a HEAD move before exec does not run the old authorization ===\n'
+head_move_repo="${work}/head-move"
+make_consumer "$head_move_repo"
+write_own_setup "$head_move_repo"
+write_deploy "$head_move_repo" 0
+commit_scripts "$head_move_repo"
+head_move_bin="${work}/head-move-bin"
+mkdir -p "$head_move_bin"
+head_count_file="${work}/head-rev-parse-count"
+printf '0\n' >"$head_count_file"
+cat >"${head_move_bin}/git" <<EOF
+#!/usr/bin/env bash
+# Move HEAD on the final refresh rev-parse, leaving scripts/deploy unchanged.
+set -euo pipefail
+real_git=${real_git@Q}
+count_file=${head_count_file@Q}
+repo=""
+prev=""
+saw_replace=0
+saw_rev_parse=0
+saw_head=0
+for arg in "\$@"; do
+  if [[ "\$prev" == "-C" ]]; then
+    repo="\$arg"
+  fi
+  if [[ "\$arg" == "--no-replace-objects" ]]; then
+    saw_replace=1
+  fi
+  if [[ "\$arg" == "rev-parse" ]]; then
+    saw_rev_parse=1
+  fi
+  if [[ "\$arg" == "HEAD" ]]; then
+    saw_head=1
+  fi
+  prev="\$arg"
+done
+if (( saw_replace && saw_rev_parse && saw_head )) && [[ -n "\$repo" ]]; then
+  count="\$(cat "\$count_file")"
+  count=\$(( count + 1 ))
+  printf '%s\n' "\$count" >"\$count_file"
+  if (( count == 3 )); then
+    "\$real_git" -C "\$repo" -c user.name=t -c user.email=t@example.invalid \
+      -c commit.gpgsign=false commit --quiet --allow-empty -m 'move head'
+  fi
+fi
+exec "\$real_git" "\$@"
+EOF
+chmod +x "${head_move_bin}/git"
+out="$(run_refresh "$head_move_repo" "$helpers_sd" "${head_move_bin}:${fake_bin}")"
+assert_eq 'a HEAD move before exec fails refresh' "$(status_of "$out")" '1'
+assert_contains 'a HEAD move before exec prints the deploy failure' "$out" \
+  'ERROR: REFRESH_DEPLOY_FAILED'
+assert_not_contains 'a HEAD move before exec does not run deploy' "$out" 'deploy-ran'
+assert_eq 'the HEAD-move fixture saw the final rev-parse' "$(cat "$head_count_file")" '3'
+if git -C "$head_move_repo" diff --quiet HEAD -- scripts/deploy; then
+  pass_case 'the HEAD move left scripts/deploy unchanged'
+else
+  fail_case 'the HEAD move left scripts/deploy unchanged'
+fi
+
+printf '\n=== functional: a HEAD move during the deploy snapshot does not run deploy ===\n'
+snapshot_move_repo="${work}/snapshot-move"
+make_consumer "$snapshot_move_repo"
+write_own_setup "$snapshot_move_repo"
+write_deploy "$snapshot_move_repo" 0
+commit_scripts "$snapshot_move_repo"
+snapshot_deploy_object="$(git -C "$snapshot_move_repo" rev-parse HEAD:scripts/deploy)"
+snapshot_move_bin="${work}/snapshot-move-bin"
+mkdir -p "$snapshot_move_bin"
+snapshot_move_count="${work}/snapshot-move-count"
+printf '0\n' >"$snapshot_move_count"
+cat >"${snapshot_move_bin}/git" <<EOF
+#!/usr/bin/env bash
+# Move HEAD while the pinned deploy blob is snapshotted, leaving scripts/deploy unchanged.
+set -euo pipefail
+real_git=${real_git@Q}
+count_file=${snapshot_move_count@Q}
+deploy_object=${snapshot_deploy_object@Q}
+repo=""
+prev=""
+saw_cat_file=0
+saw_blob=0
+saw_deploy_object=0
+for arg in "\$@"; do
+  if [[ "\$prev" == "-C" ]]; then
+    repo="\$arg"
+  fi
+  if [[ "\$arg" == "cat-file" ]]; then
+    saw_cat_file=1
+  fi
+  if [[ "\$arg" == "blob" ]]; then
+    saw_blob=1
+  fi
+  if [[ "\$arg" == "\$deploy_object" ]]; then
+    saw_deploy_object=1
+  fi
+  prev="\$arg"
+done
+status=0
+"\$real_git" "\$@" || status=\$?
+if (( saw_cat_file && saw_blob && saw_deploy_object && status == 0 )) && [[ -n "\$repo" ]]; then
+  count="\$(cat "\$count_file")"
+  count=\$(( count + 1 ))
+  printf '%s\n' "\$count" >"\$count_file"
+  if (( count == 1 )); then
+    "\$real_git" -C "\$repo" -c user.name=t -c user.email=t@example.invalid \
+      -c commit.gpgsign=false commit --quiet --allow-empty -m 'move head during snapshot'
+  fi
+fi
+exit "\$status"
+EOF
+chmod +x "${snapshot_move_bin}/git"
+out="$(run_refresh "$snapshot_move_repo" "$helpers_sd" "${snapshot_move_bin}:${fake_bin}")"
+assert_eq 'a HEAD move during the deploy snapshot fails refresh' "$(status_of "$out")" '1'
+assert_contains 'a HEAD move during the deploy snapshot prints the deploy failure' "$out" \
+  'ERROR: REFRESH_DEPLOY_FAILED'
+assert_not_contains 'a HEAD move during the deploy snapshot does not run deploy' "$out" \
+  'deploy-ran'
+assert_eq 'the snapshot-move fixture saw the deploy blob read' "$(cat "$snapshot_move_count")" '1'
+if git -C "$snapshot_move_repo" diff --quiet HEAD -- scripts/deploy; then
+  pass_case 'the snapshot-time HEAD move left scripts/deploy unchanged'
+else
+  fail_case 'the snapshot-time HEAD move left scripts/deploy unchanged'
+fi
+
+test_summary
