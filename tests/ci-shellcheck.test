@@ -27,14 +27,10 @@ make_stub_bin() {
   chmod +x "${dir}/${name}"
 }
 
-# Path of an installed binary: the pin lives in <dir>/shellcheck, an override in <dir>/<version>/shellcheck.
+# Path of an installed binary: every version lives in <dir>/<version>/shellcheck.
 cached_shellcheck() {
-  local dir="$1" version="${2:-}"
-  if [[ -n "$version" && "$version" != '0.12.0' ]]; then
-    printf '%s/%s/shellcheck\n' "$dir" "$version"
-  else
-    printf '%s/shellcheck\n' "$dir"
-  fi
+  local dir="$1" version="${2:-0.12.0}"
+  printf '%s/%s/shellcheck\n' "$dir" "$version"
 }
 
 printf '\n=== static: canonical library exists ===\n'
@@ -74,7 +70,7 @@ fi
 
 printf '\n=== static: supply-chain hardening (SHA-256 + post-install verify) ===\n'
 # shellcheck disable=SC2016  # assert literal source text
-if grep -qF 'declare -rA ci_shellcheck_sha256=(' "$lib" \
+if grep -qF 'declare -grA ci_shellcheck_sha256=(' "$lib" \
   && grep -qE "^\s*\[linux\.x86_64\]='[0-9a-f]{62,64}'" "$lib" \
   && grep -qE "^\s*\[darwin\.aarch64\]='[0-9a-f]{62,64}'" "$lib" \
   && grep -qF 'ci_shellcheck_verify_checksum' "$lib" \
@@ -304,7 +300,8 @@ mm_out="$(
 )" || mm_rc=$?
 if [[ "$mm_rc" -ne 0 ]] \
   && grep -qF 'checksum mismatch' <<<"$mm_out" \
-  && [[ ! -e "${tmp}/bin/shellcheck" ]]; then
+  && [[ ! -e "${tmp}/bin/shellcheck" ]] \
+  && [[ ! -e "$(cached_shellcheck "${tmp}/bin")" ]]; then
   printf '[PASS] a tampered tarball fails the SHA-256 check and installs nothing\n'
   pass=$(( pass + 1 ))
 else
@@ -707,6 +704,21 @@ else
   printf '[FAIL] ensure must reuse the cached pinned binary (rc=%s)\n%s\n' "$reuse_rc" "$reuse_out"
   fail=$(( fail + 1 ))
 fi
+github_path_file="${tmp}/github.path"
+: >"$github_path_file"
+reuse_path_rc=0
+env -u CI -u CI_SHELLCHECK_BIN_DIR PATH="${stub_bin}:${PATH}" HOME="$home_dir" \
+  SHELLCHECK_VERSION='0.11.0-fake' GITHUB_PATH="$github_path_file" \
+  bash -c 'source "'"$lib"'"; ci_shellcheck_ensure' >/dev/null 2>&1 || reuse_path_rc=$?
+if [[ "$reuse_path_rc" -eq 0 ]] \
+  && grep -qxF "${home_dir}/.cache/repository-helpers/bin/0.11.0-fake" "$github_path_file"; then
+  printf '[PASS] a cache hit writes the version directory to GITHUB_PATH for later Actions steps\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] cache reuse must publish the version directory on GITHUB_PATH (rc=%s)\n%s\n' \
+    "$reuse_path_rc" "$(cat "$github_path_file")"
+  fail=$(( fail + 1 ))
+fi
 
 rm -rf "${home_dir:?}"
 mkdir -p "$home_dir"
@@ -986,6 +998,47 @@ else
 fi
 rm -rf "$tmp"
 
+printf '\n=== functional: Retry-After longer than the wait cap fails instead of retrying early (#1023) ===\n'
+tmp="$(mktemp -d)"
+stub_bin="${tmp}/stub-bin"
+# shellcheck disable=SC2016  # stub body is literal bash
+make_stub_bin "$stub_bin" curl '
+  hdr=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -D) hdr="$2"; shift 2 ;;
+      -o | -w | --connect-timeout | --max-time) shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  printf x >>"'"${tmp}"'/curl.calls"
+  [[ -n "$hdr" ]] && printf "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 300\r\n\r\n" >"$hdr"
+  printf "429"
+  exit 22
+'
+# shellcheck disable=SC2016  # stub body is literal bash
+make_stub_bin "$stub_bin" sleep 'printf "%s\n" "$1" >>"'"${tmp}"'/sleep.log"; exit 0'
+long_out=""
+long_rc=0
+long_out="$(
+  PATH="${stub_bin}:${PATH}" SHELLCHECK_VERSION='9.9.9' CI_SHELLCHECK_BIN_DIR="${tmp}/bin" bash -c '
+    # shellcheck source=/dev/null
+    source "'"$lib"'"
+    ci_shellcheck_install
+  ' 2>&1
+)" || long_rc=$?
+long_calls="$(wc -c <"${tmp}/curl.calls" | tr -d ' ')"
+if [[ "$long_rc" -ne 0 && "$long_calls" -eq 1 && ! -e "${tmp}/sleep.log" ]] \
+  && grep -qF 'ERROR: shellcheck download Retry-After=300 exceeds wait cap 120' <<<"$long_out"; then
+  printf '[PASS] a Retry-After longer than the wait cap fails without retrying early\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] expected Retry-After=300 to fail after one attempt (rc=%s, calls=%s)\n%s\n' \
+    "$long_rc" "$long_calls" "$long_out"
+  fail=$(( fail + 1 ))
+fi
+rm -rf "$tmp"
+
 printf '\n=== functional: download retries stay within three attempts (#1023) ===\n'
 tmp="$(mktemp -d)"
 stub_bin="${tmp}/stub-bin"
@@ -1091,6 +1144,38 @@ if [[ "$swap_rc" -eq 0 && ! -e "${tmp}/swapped.ran" ]] \
 else
   printf '[FAIL] a later PATH install must not change the binary the first run executes (rc=%s)\n%s\n' \
     "$swap_rc" "$swap_out"
+  fail=$(( fail + 1 ))
+fi
+rm -rf "$tmp"
+
+printf '\n=== functional: a second version install does not replace the first (#1024) ===\n'
+tmp="$(mktemp -d)"
+build_fake_tarball "$tmp" '9.9.9' >/dev/null
+stub_bin="${tmp}/stub-bin"
+make_curl_stub_serving "$stub_bin" "${tmp}/shellcheck.tar.xz"
+PATH="${stub_bin}:${PATH}" SHELLCHECK_VERSION='9.9.9' CI_SHELLCHECK_BIN_DIR="${tmp}/bin" bash -c '
+  # shellcheck source=/dev/null
+  source "'"$lib"'"
+  ci_shellcheck_install
+' >/dev/null 2>&1
+first_bin="$(cached_shellcheck "${tmp}/bin" '9.9.9')"
+build_fake_tarball "$tmp" '8.8.8' >/dev/null
+make_curl_stub_serving "$stub_bin" "${tmp}/shellcheck.tar.xz"
+PATH="${stub_bin}:${PATH}" SHELLCHECK_VERSION='8.8.8' CI_SHELLCHECK_BIN_DIR="${tmp}/bin" bash -c '
+  # shellcheck source=/dev/null
+  source "'"$lib"'"
+  ci_shellcheck_install
+' >/dev/null 2>&1
+second_bin="$(cached_shellcheck "${tmp}/bin" '8.8.8')"
+first_ver="$("$first_bin" --version 2>/dev/null | awk '/^version:/ { print $2 }')"
+second_ver="$("$second_bin" --version 2>/dev/null | awk '/^version:/ { print $2 }')"
+if [[ -x "$first_bin" && -x "$second_bin" && "$first_ver" == '9.9.9' && "$second_ver" == '8.8.8' ]] \
+  && [[ ! -e "${tmp}/bin/shellcheck" ]]; then
+  printf '[PASS] installing another version leaves the first version binary in place\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] a second install must not replace the first version (first=%s second=%s)\n' \
+    "$first_ver" "$second_ver"
   fail=$(( fail + 1 ))
 fi
 rm -rf "$tmp"
