@@ -15,7 +15,16 @@
 # github.com release assets, and the extracted tarball is checked against a hardcoded
 # SHA-256 before install — a swapped or tampered asset fails loudly. A
 # SHELLCHECK_VERSION override has no known digest, so checksum verification is
-# skipped for it with a warning (use it only for local experiments).
+# skipped for it with a warning (use it only for local experiments). An override
+# installs into a directory keyed by that version, so a default run never reuses
+# the unverified binary (#1024). Lint runs the accepted binary by absolute path,
+# so a later install cannot swap it mid-run.
+#
+# Download retries (#1023): only transient outcomes are retried (curl exits 6, 7,
+# 18, 28, 35, 52, 56; HTTP 5xx and 429; a 200 whose body is shorter than
+# Content-Length). A permanent 4xx or a complete body that is not a valid xz
+# archive fails at once. A 429 or 503 with Retry-After waits that long, bounded
+# by the remaining retry budget.
 #
 # Environment:
 #   SHELLCHECK_VERSION      Pin override (default: 0.12.0; skips checksum verification)
@@ -24,7 +33,8 @@
 #                           no sudo is ever run there). Only /usr/local/bin is installed with sudo, and
 #                           always `sudo -n`, so a missing credential fails at once with one
 #                           `ERROR: CI_SHELLCHECK_SUDO_UNAVAILABLE` line instead of prompting or tripping the
-#                           host's sudo alert (#948).
+#                           host's sudo alert (#948). An override version installs under
+#                           <bin-dir>/<version>/shellcheck; the pin stays at <bin-dir>/shellcheck.
 
 set -euo pipefail
 
@@ -33,6 +43,14 @@ readonly ci_shellcheck_version
 
 ci_shellcheck_download_retries=3
 readonly ci_shellcheck_download_retries
+
+# Per-wait cap for Retry-After and the default backoff. Matches --max-time so one
+# wait cannot outlast a transfer (#1023).
+ci_shellcheck_retry_wait_cap=120
+readonly ci_shellcheck_retry_wait_cap
+
+# Absolute path of the binary ensure accepted. Empty until ensure or run resolves it.
+ci_shellcheck_resolved_bin=''
 
 # SHA-256 of shellcheck-v${ci_shellcheck_version}.<os>.<arch>.tar.xz, keyed <os>.<arch>.
 # Regenerate on a version bump:
@@ -95,12 +113,37 @@ ci_shellcheck_sha256_of() {
   fi
 }
 
+# Prints the version this run wants: SHELLCHECK_VERSION when set, otherwise the pin.
+ci_shellcheck_wanted_version() {
+  printf '%s\n' "${SHELLCHECK_VERSION:-$ci_shellcheck_version}"
+}
+
+# Prints an absolute path for an existing executable, or fails.
+ci_shellcheck_absolute_bin() {
+  local path="$1" dir base
+  [[ -n "$path" ]] || return 1
+  if [[ "$path" != /* ]]; then
+    path="${PWD}/${path}"
+  fi
+  dir="$(dirname "$path")"
+  base="$(basename "$path")"
+  dir="$(cd "$dir" && pwd)" || return 1
+  printf '%s\n' "${dir}/${base}"
+}
+
 # Prints the installed shellcheck's "version:" line value, or nothing when absent
 # or broken (a non-zero `--version` probe must not abort the caller under set -e).
+# Prefers the binary ensure already accepted, so a later PATH change cannot hide it.
 ci_shellcheck_installed_version() {
-  local output
-  command -v shellcheck >/dev/null 2>&1 || return 0
-  output="$(shellcheck --version 2>/dev/null)" || return 0
+  local output bin=''
+  if [[ -n "${ci_shellcheck_resolved_bin:-}" && -x "$ci_shellcheck_resolved_bin" ]]; then
+    bin="$ci_shellcheck_resolved_bin"
+  elif command -v shellcheck >/dev/null 2>&1; then
+    bin='shellcheck'
+  else
+    return 0
+  fi
+  output="$("$bin" --version 2>/dev/null)" || return 0
   awk '/^version:/ { print $2 }' <<<"$output"
 }
 
@@ -146,27 +189,164 @@ ci_shellcheck_bin_dir() {
   fi
 }
 
+# Directory that holds the binary for the wanted version. The pin stays in the
+# base install dir; an override uses a subdirectory named for that version so a
+# default run never reuses an unverified binary (#1024).
+ci_shellcheck_install_dir() {
+  local base version
+  base="$(ci_shellcheck_bin_dir)" || return 1
+  version="$(ci_shellcheck_wanted_version)"
+  if [[ "$version" == "$ci_shellcheck_version" ]]; then
+    printf '%s\n' "$base"
+    return 0
+  fi
+  if [[ ! "$version" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ ]]; then
+    printf 'ERROR: SHELLCHECK_VERSION=%s is not a safe directory name\n' "$version" >&2
+    return 1
+  fi
+  printf '%s\n' "${base}/${version}"
+}
+
+# Records the absolute path of the binary this run will execute.
+ci_shellcheck_remember_bin() {
+  local path="$1" abs
+  abs="$(ci_shellcheck_absolute_bin "$path")" || return 1
+  [[ -x "$abs" ]] || return 1
+  ci_shellcheck_resolved_bin="$abs"
+}
+
+# Prints the absolute path of the accepted binary, resolving it when needed.
+ci_shellcheck_bin_path() {
+  local dir want cached path
+  if [[ -n "${ci_shellcheck_resolved_bin:-}" && -x "$ci_shellcheck_resolved_bin" ]]; then
+    printf '%s\n' "$ci_shellcheck_resolved_bin"
+    return 0
+  fi
+  want="$(ci_shellcheck_wanted_version)"
+  dir="$(ci_shellcheck_install_dir 2>/dev/null)" || dir=''
+  if [[ -n "$dir" && -x "${dir}/shellcheck" ]]; then
+    cached="$("${dir}/shellcheck" --version 2>/dev/null | awk '/^version:/ { print $2 }')" || cached=''
+    if [[ "$cached" == "$want" ]]; then
+      ci_shellcheck_remember_bin "${dir}/shellcheck" || return 1
+      printf '%s\n' "$ci_shellcheck_resolved_bin"
+      return 0
+    fi
+  fi
+  path="$(command -v shellcheck 2>/dev/null)" || return 1
+  ci_shellcheck_remember_bin "$path" || return 1
+  printf '%s\n' "$ci_shellcheck_resolved_bin"
+}
+
+# Seconds to wait from a Retry-After header, or nothing when the header is absent or unusable.
+# A delay that is not whole seconds is read as an HTTP date: GNU date -d, then the BSD form.
+ci_shellcheck_retry_after_seconds() {
+  local -r hdr="$1"
+  local line value now retry_at digits
+
+  [[ -f "$hdr" ]] || return 0
+  # grep exits 1 when the optional header is absent. With pipefail that status
+  # reaches the caller, and inherit_errexit then stops the installer.
+  line="$(grep -i '^Retry-After:' "$hdr" | tail -n 1 | tr -d '\r' || true)"
+  [[ -n "$line" ]] || return 0
+  value="${line#*:}"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  if [[ "$value" =~ ^[0-9]+$ ]]; then
+    digits="$value"
+    while [[ "$digits" == 0* && ${#digits} -gt 1 ]]; do
+      digits="${digits#0}"
+    done
+    if (( ${#digits} > 9 )); then
+      printf '%s\n' '999999999'
+      return 0
+    fi
+    printf '%s\n' "$((10#$digits))"
+    return 0
+  fi
+  now="$(date +%s)"
+  retry_at="$(date -d "$value" +%s 2>/dev/null || true)"
+  if [[ ! "$retry_at" =~ ^[0-9]+$ ]]; then
+    retry_at="$(LC_ALL=C TZ=UTC date -j -f '%a, %d %b %Y %H:%M:%S GMT' "$value" +%s 2>/dev/null || true)"
+  fi
+  if [[ "$retry_at" =~ ^[0-9]+$ ]] && (( retry_at > now )); then
+    printf '%s\n' "$(( retry_at - now ))"
+  fi
+}
+
+# Content-Length from a curl header dump, or nothing when absent or unusable.
+ci_shellcheck_content_length() {
+  local -r hdr="$1"
+  local line value
+  [[ -f "$hdr" ]] || return 0
+  line="$(grep -i '^Content-Length:' "$hdr" | tail -n 1 | tr -d '\r' || true)"
+  [[ -n "$line" ]] || return 0
+  value="${line#*:}"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  if [[ "$value" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$((10#$value))"
+  fi
+}
+
+# True when this curl exit is a transport failure worth retrying (#1023).
+ci_shellcheck_curl_is_transient() {
+  case "$1" in
+    6 | 7 | 18 | 28 | 35 | 52 | 56) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# True when this HTTP status is worth retrying: 429 or any 5xx.
+ci_shellcheck_http_is_transient() {
+  [[ "$1" == '429' || "$1" =~ ^5[0-9][0-9]$ ]]
+}
+
+# True when this HTTP status is a permanent client error (4xx other than 429).
+ci_shellcheck_http_is_permanent() {
+  [[ "$1" =~ ^4[0-9][0-9]$ && "$1" != '429' ]]
+}
+
 ci_shellcheck_install() {
-  local arch os version url tmpdir tarball member dest_dir attempt http_code curl_rc staged
+  local arch os version url tmpdir tarball member dest_dir base_dir attempt http_code curl_rc staged
+  local last_http_code last_curl_rc retry_after content_length body_size next_sleep
+  local permanent=0 truncated=0
   os="$(ci_shellcheck_release_os)"
   arch="$(ci_shellcheck_release_arch)"
-  version="${SHELLCHECK_VERSION:-$ci_shellcheck_version}"
+  version="$(ci_shellcheck_wanted_version)"
   url="https://github.com/koalaman/shellcheck/releases/download/v${version}/shellcheck-v${version}.${os}.${arch}.tar.xz"
   member="shellcheck-v${version}/shellcheck"
-  dest_dir="$(ci_shellcheck_bin_dir)" || return 1
+  base_dir="$(ci_shellcheck_bin_dir)" || return 1
+  dest_dir="$(ci_shellcheck_install_dir)" || return 1
   tmpdir="$(mktemp -d)"
   tarball="${tmpdir}/shellcheck.tar.xz"
 
+  last_http_code='000'
+  last_curl_rc=0
   for attempt in $(seq 1 "$ci_shellcheck_download_retries"); do
     http_code=''
     curl_rc=0
+    permanent=0
+    truncated=0
+    rm -f "${tmpdir}/curl.hdr" "$tarball"
     # Bounded in time as well as in attempts: a stalled connection must fail the attempt, not hang the job.
     # No curl-level --retry: this loop is the only retry layer, so the worst case is
     # attempts x --max-time (3 x 120s) plus the backoff, not a multiple of it.
     # A timeout after the 200 line leaves a partial file, so curl's own status must be 0 too.
     http_code="$(curl -fSL --connect-timeout 20 --max-time 120 \
-      -o "$tarball" -w '%{http_code}' "$url" 2>/dev/null)" || curl_rc=$?
-    if (( curl_rc == 0 )) && [[ "$http_code" == '200' ]] \
+      -D "${tmpdir}/curl.hdr" -o "$tarball" -w '%{http_code}' "$url" 2>/dev/null)" || curl_rc=$?
+    last_http_code="${http_code:-000}"
+    last_curl_rc="$curl_rc"
+    retry_after="$(ci_shellcheck_retry_after_seconds "${tmpdir}/curl.hdr")"
+    content_length="$(ci_shellcheck_content_length "${tmpdir}/curl.hdr")"
+    body_size=0
+    if [[ -f "$tarball" ]]; then
+      body_size="$(wc -c <"$tarball" | tr -d ' ')"
+    fi
+    if [[ -n "$content_length" ]] && (( body_size < content_length )); then
+      truncated=1
+    fi
+
+    if (( curl_rc == 0 )) && [[ "$http_code" == '200' ]] && (( truncated == 0 )) \
       && [[ -s "$tarball" ]] \
       && grep -qi 'xz' < <(file -b "$tarball"); then
       # A checksum mismatch is not transient — fail immediately, do not retry.
@@ -176,8 +356,9 @@ ci_shellcheck_install() {
       fi
       if tar -tJf "$tarball" "$member" >/dev/null 2>&1; then
         tar -xJf "$tarball" -C "$tmpdir" "$member"
-        if [[ "$dest_dir" == '/usr/local/bin' ]]; then
-          if ! sudo -n install -m 0755 "${tmpdir}/${member}" "${dest_dir}/shellcheck"; then
+        if [[ "$base_dir" == '/usr/local/bin' ]]; then
+          if ! sudo -n mkdir -p "$dest_dir" \
+            || ! sudo -n install -m 0755 "${tmpdir}/${member}" "${dest_dir}/shellcheck"; then
             rm -rf "$tmpdir"
             printf 'ERROR: CI_SHELLCHECK_SUDO_UNAVAILABLE dir=%s reason=%s\n' "$dest_dir" \
               'passwordless sudo failed; set CI_SHELLCHECK_BIN_DIR to a directory you own' >&2
@@ -196,54 +377,103 @@ ci_shellcheck_install() {
             printf 'ERROR: CI_SHELLCHECK_INSTALL_FAILED dir=%s\n' "$dest_dir" >&2
             return 1
           fi
+        fi
+        if [[ "$dest_dir" != '/usr/local/bin' ]]; then
           PATH="${dest_dir}:${PATH}"
           export PATH
         fi
+        hash -r 2>/dev/null || true
+        ci_shellcheck_remember_bin "${dest_dir}/shellcheck" || true
         rm -rf "$tmpdir"
         return 0
       fi
+      # A complete 200 whose tar member is missing is not a valid archive.
+      permanent=1
+    elif ci_shellcheck_http_is_permanent "$last_http_code"; then
+      permanent=1
+    elif (( curl_rc == 0 )) && [[ "$http_code" == '200' ]] && (( truncated == 0 )); then
+      # Complete body that is not xz: retrying cannot repair the asset.
+      permanent=1
     fi
+
     rm -f "$tarball"
+    if (( permanent == 1 )); then
+      rm -rf "$tmpdir"
+      printf 'ERROR: shellcheck download failed (url=%s http_code=%s curl_exit=%s)\n' \
+        "$url" "$last_http_code" "$last_curl_rc" >&2
+      return 1
+    fi
     if (( attempt < ci_shellcheck_download_retries )); then
-      sleep $((attempt * 2))
+      if ! ci_shellcheck_curl_is_transient "$curl_rc" \
+        && ! ci_shellcheck_http_is_transient "$last_http_code" \
+        && (( truncated == 0 )); then
+        rm -rf "$tmpdir"
+        printf 'ERROR: shellcheck download failed (url=%s http_code=%s curl_exit=%s)\n' \
+          "$url" "$last_http_code" "$last_curl_rc" >&2
+        return 1
+      fi
+      next_sleep=$((attempt * 2))
+      if [[ "$last_http_code" == '429' || "$last_http_code" == '503' ]] \
+        && [[ "$retry_after" =~ ^[0-9]+$ ]]; then
+        next_sleep="$((10#$retry_after))"
+      fi
+      if (( next_sleep > ci_shellcheck_retry_wait_cap )); then
+        next_sleep="$ci_shellcheck_retry_wait_cap"
+      fi
+      sleep "$next_sleep"
     fi
   done
 
   rm -rf "$tmpdir"
-  printf 'ERROR: shellcheck download failed after %s attempts (url=%s)\n' \
-    "$ci_shellcheck_download_retries" "$url" >&2
+  printf 'ERROR: shellcheck download failed after %s attempts (url=%s http_code=%s curl_exit=%s)\n' \
+    "$ci_shellcheck_download_retries" "$url" "$last_http_code" "$last_curl_rc" >&2
   return 1
 }
 
 # Puts the install directory first on PATH when it already holds a shellcheck at version $1.
-# Never applies to /usr/local/bin, which is on PATH already. Returns 1 when there is nothing to reuse.
+# Never applies to the pin in /usr/local/bin, which is on PATH already. Returns 1 when there is nothing to reuse.
 ci_shellcheck_activate_cached() {
   local want="$1" dir cached
-  dir="$(ci_shellcheck_bin_dir 2>/dev/null)" || return 1
+  dir="$(ci_shellcheck_install_dir 2>/dev/null)" || return 1
   [[ "$dir" != '/usr/local/bin' && -x "${dir}/shellcheck" ]] || return 1
   cached="$("${dir}/shellcheck" --version 2>/dev/null | awk '/^version:/ { print $2 }')" || return 1
   [[ "$cached" == "$want" ]] || return 1
   PATH="${dir}:${PATH}"
   export PATH
   hash -r 2>/dev/null || true
+  ci_shellcheck_remember_bin "${dir}/shellcheck" || return 1
   [[ "$(ci_shellcheck_installed_version)" == "$want" ]]
 }
 
-# True when the shellcheck that resolves on PATH is already the wanted version (SHELLCHECK_VERSION, else the pin): nothing
-# to install, so a caller can skip taking a lock.
+# True when PATH already resolves the wanted version (SHELLCHECK_VERSION, else the pin).
+# A caller can skip taking a lock when this is true.
 ci_shellcheck_satisfied() {
-  [[ "$(ci_shellcheck_installed_version)" == "${SHELLCHECK_VERSION:-$ci_shellcheck_version}" ]]
+  local saved="${ci_shellcheck_resolved_bin:-}"
+  # A leftover resolved path from an earlier version must not hide PATH.
+  ci_shellcheck_resolved_bin=''
+  if [[ "$(ci_shellcheck_installed_version)" == "$(ci_shellcheck_wanted_version)" ]]; then
+    ci_shellcheck_resolved_bin="$saved"
+    return 0
+  fi
+  ci_shellcheck_resolved_bin="$saved"
+  return 1
 }
 
 # Ensure the pinned shellcheck is the one that WILL run. No-op when it already
 # resolves to the pinned version; installs it otherwise and re-verifies that the
 # freshly installed binary is the one on PATH (an older shellcheck earlier on
 # PATH than the install dir would otherwise silently defeat the pin — #594).
+# Records the accepted binary's absolute path so lint does not look it up by name (#1024).
 ci_shellcheck_ensure() {
-  local want installed
-  want="${SHELLCHECK_VERSION:-$ci_shellcheck_version}"
+  local want installed path
+  ci_shellcheck_resolved_bin=''
+  want="$(ci_shellcheck_wanted_version)"
   installed="$(ci_shellcheck_installed_version)"
   if [[ "$installed" == "$want" ]]; then
+    path="$(command -v shellcheck 2>/dev/null)" || path=''
+    if [[ -n "$path" ]]; then
+      ci_shellcheck_remember_bin "$path" || true
+    fi
     return 0
   fi
   # A fresh process does not inherit the PATH prepend of an earlier install, so reuse a pinned
@@ -253,12 +483,18 @@ ci_shellcheck_ensure() {
   fi
   ci_shellcheck_install
   hash -r 2>/dev/null || true
+  # PATH, not the remembered binary: actionlint still runs `shellcheck` by name (#594).
+  ci_shellcheck_resolved_bin=''
   installed="$(ci_shellcheck_installed_version)"
   if [[ "$installed" != "$want" ]]; then
     printf 'ERROR: installed shellcheck %s but PATH still resolves %s\n' \
       "$want" "${installed:-<none>}" >&2
     printf 'ERROR: put CI_SHELLCHECK_BIN_DIR (or the install dir) ahead of the stale shellcheck on PATH\n' >&2
     return 1
+  fi
+  path="$(command -v shellcheck 2>/dev/null)" || path=''
+  if [[ -n "$path" ]]; then
+    ci_shellcheck_remember_bin "$path" || true
   fi
   return 0
 }
@@ -267,11 +503,11 @@ ci_shellcheck_ensure() {
 # `scripts/lib/*/` is included so nested libs (e.g. agent-review-profiles/) are
 # covered, not just the top level; non-script files there are filtered by suffix.
 ci_shellcheck_run() {
-  local repo_dir f
+  local repo_dir f first_line bin
   local -a files=()
   repo_dir="${1:-$(ci_shellcheck_repo_dir)}"
 
-  local first_line
+
   for f in "$repo_dir"/scripts/* "$repo_dir"/scripts/dev/* \
     "$repo_dir"/scripts/lib/* "$repo_dir"/scripts/lib/*/* \
     "$repo_dir"/tests/* "$repo_dir"/tests/lib/*; do
@@ -293,7 +529,11 @@ ci_shellcheck_run() {
     files+=("$f")
   done
   [[ "${#files[@]}" -gt 0 ]] || return 0
-  shellcheck -S info "${files[@]}"
+  bin="$(ci_shellcheck_bin_path)" || {
+    printf 'ERROR: shellcheck binary path could not be resolved\n' >&2
+    return 1
+  }
+  "$bin" -S info "${files[@]}"
 }
 
 ci_shellcheck_main() {
