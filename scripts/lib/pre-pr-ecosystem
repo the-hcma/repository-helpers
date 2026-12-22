@@ -174,7 +174,7 @@ prec_has_bash_tests() {
   return 1
 }
 
-# Canonical CI desloppify script adopted in the check-root.
+# Canonical CI desloppify script adopted in the check-root (the gate runs without it too, #1037).
 prec_has_desloppify_ci_script() {
   local -r root="$1"
   [[ -f "${root}/.github/ci/desloppify" ]]
@@ -579,7 +579,7 @@ prec_skip_reasons() {
   local -r log_file="$2"
 
   case "$job_name" in
-    model-review | coderabbit-cli) ;;
+    model-review | coderabbit-cli | desloppify) ;;
     *) return 0 ;;
   esac
   [[ -f "$log_file" ]] || return 0
@@ -751,8 +751,9 @@ prec_org_lint_fingerprint() {
   done
   [[ -n "$tree_listing" ]] || return 1
   # the rollout switches the audit reads from its environment change its verdicts without changing a file (#928)
-  printf '%s\n%s\nsigned_commits_enforce=%s tmp_layout_enforce=%s\n' "$org" "$tree_listing" \
-    "${rp_signed_commits_ci_enforce_existing-}" "${rp_tmp_layout_enforce_existing-}" | sha256sum | cut -d' ' -f1
+  printf '%s\n%s\nsigned_commits_enforce=%s tmp_layout_enforce=%s desloppify_enforce=%s\n' "$org" "$tree_listing" \
+    "${rp_signed_commits_ci_enforce_existing-}" "${rp_tmp_layout_enforce_existing-}" \
+    "${rp_desloppify_enforce_existing-}" | sha256sum | cut -d' ' -f1
 }
 
 # prec_org_lint_cache_ttl — seconds a passing audit stays valid; 0 turns the cache off. Prints nothing and
@@ -1095,10 +1096,44 @@ prec_should_plan_secret_scan() {
   return 1
 }
 
-# Plan desloppify only when the check-root has opted in by adopting .github/ci/desloppify.
+# Desloppify is planned for every repository (#1037): adoption is mandatory, so a repo that has not
+# adopted .github/ci/desloppify yet is still gated, by the canonical wrapper of the helpers clone.
+# PRE_PR_CHECKS_SKIP=desloppify is the logged escape hatch.
 prec_should_plan_desloppify() {
   local -r root="$1"
-  prec_has_desloppify_ci_script "$root"
+  [[ -d "$root" ]]
+}
+
+# Resolve scripts/dev/desloppify from the check-root or a helpers checkout.
+prec_resolve_desloppify_wrapper() {
+  local -r root="$1"
+  local helpers_dir candidate
+
+  # Only the helpers checkout is trusted: a consumer's own scripts/dev/desloppify may be anything, and the
+  # root of the check itself is reached through the library's checkout when this is repository-helpers.
+  # The checkout this very library was loaded from: a consumer checked with /opt/helpers/scripts/dev/pre-pr-checks
+  # needs no REPOSITORY_HELPERS_DIR to find its own gate.
+  candidate="${_prec_lib_dir}/../dev/desloppify"
+  if [[ -f "$candidate" ]]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  helpers_dir="${REPOSITORY_HELPERS_DIR:-}"
+  if [[ -n "$helpers_dir" && -f "${helpers_dir}/scripts/dev/desloppify" ]]; then
+    printf '%s\n' "${helpers_dir}/scripts/dev/desloppify"
+    return 0
+  fi
+  candidate="${root}/../repository-helpers/scripts/dev/desloppify"
+  if [[ -f "$candidate" ]]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  candidate="${HOME}/work/ai/repository-helpers/scripts/dev/desloppify"
+  if [[ -f "$candidate" ]]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  return 1
 }
 
 prec_run_desloppify() {
@@ -1111,11 +1146,145 @@ prec_run_desloppify() {
   )
 }
 
+# prec_note_desloppify_not_adopted <root> — one foreground line when the repository has no .github/ci/desloppify and
+# the canonical wrapper of the helpers clone is what will check it. It is printed when the gate plans the job, so it
+# shows whether the job runs or its recorded pass is reused.
+prec_note_desloppify_not_adopted() {
+  local -r root="$1"
+  local wrapper
+  prec_has_desloppify_ci_script "$root" && return 0
+  if wrapper="$(prec_resolve_desloppify_wrapper "$root")"; then
+    printf 'NOTE: DESLOPPIFY_NOT_ADOPTED root=%s: running the canonical wrapper %s; adopt it with github-repo-lint --apply-fix\n' \
+      "$root" "$wrapper" >&2
+  fi
+  return 0
+}
+
+# prec_desloppify_ensure_shellcheck [strict] — the bash scan needs the pinned shellcheck. The shellcheck job installs it
+# into the same directory in its own subshell, with no ordering between the two jobs, so this takes the lock that job
+# takes (an exclusive flock on a file in the user-writable state directory, never next to the binary: a supported
+# CI_SHELLCHECK_BIN_DIR=/usr/local/bin is not writable by a non-root caller) and runs the same idempotent ensure under
+# it: whichever job comes second finds the binary in place. Each step that fails to set the lock up ends the subshell
+# with 75 explicitly (a subshell on the left of || ignores set -e), and the install never runs without the lock when
+# flock exists. Without flock the ensure runs unguarded, as the org-audit lock does. An ensure that fails is a NOTE and
+# success for the desloppify job (the scan reports the missing tool itself), and a failure with "strict".
+prec_desloppify_ensure_shellcheck() {
+  local -r strict="${1:-}"
+  local lib="${_prec_lib_dir}/ci-shellcheck" dir lock_file lock_fd='' ens_rc=0
+  [[ -f "$lib" ]] || return 0
+  dir="${CI_SHELLCHECK_BIN_DIR:-${HOME:-}/.cache/repository-helpers/bin}"
+  # absolute before it goes on PATH: the scan changes directory (a staged tree, a base worktree) and a relative entry
+  # would stop resolving there
+  [[ "$dir" == /* ]] || dir="${PWD}/${dir}"
+  # one lock per install directory, whatever PRE_PR_CHECKS_CACHE_DIR is: two runs that share a binary directory share
+  # the lock (keyed by a hash of the directory, kept in the user's own state directory)
+  local dir_key
+  dir_key="$(printf '%s' "$dir" | runner_exec_stdout "prec shellcheck lock key" --probe -- cksum | awk '{ print $1 }')" || dir_key='0'
+  lock_file="${PRE_PR_CHECKS_SHELLCHECK_LOCK:-${HOME:-}/.cache/repository-helpers/locks/shellcheck-${dir_key}.lock}"
+  (
+    set -uo pipefail
+    # the shellcheck job has sourced it already in its own subshell, and its variables are read-only
+    if ! declare -F ci_shellcheck_ensure >/dev/null; then
+      # shellcheck disable=SC1090
+      source "$lib" || exit 1
+    fi
+    export CI_SHELLCHECK_BIN_DIR="$dir"
+    # the pinned binary already resolving needs neither the install directory nor the lock
+    if PATH="${dir}:${PATH}" ci_shellcheck_satisfied; then
+      exit 0
+    fi
+    runner_exec "prec mkdir shellcheck install dir" -- mkdir -p "$dir" || exit 1
+    if command -v flock >/dev/null 2>&1; then
+      runner_exec "prec mkdir shellcheck lock dir" -- mkdir -p "${lock_file%/*}" || exit 75
+      if ! { exec {lock_fd}>>"$lock_file"; } 2>/dev/null; then
+        printf 'ERROR: DESLOPPIFY_SHELLCHECK_LOCK_FAILED cannot open %s\n' "$lock_file" >&2
+        exit 75
+      fi
+      if ! runner_exec "prec flock shellcheck install" --probe -- flock --exclusive --timeout 600 "$lock_fd"; then
+        printf 'ERROR: DESLOPPIFY_SHELLCHECK_LOCK_FAILED timed out waiting for %s\n' "$lock_file" >&2
+        exit 75
+      fi
+    fi
+    PATH="${dir}:${PATH}" ci_shellcheck_ensure || exit 1
+  ) >&2 || ens_rc=$?
+  if (( ens_rc == 75 )); then
+    return 1
+  fi
+  if (( ens_rc != 0 )); then
+    if [[ "$strict" == 'strict' ]]; then
+      return 1
+    fi
+    printf 'NOTE: DESLOPPIFY_SHELLCHECK_ENSURE_FAILED: the bash scan will report a missing shellcheck if none is on PATH\n' >&2
+    return 0
+  fi
+  # the subshell's PATH change is gone: select the installed binary for the scan that follows in this process
+  if [[ -x "${dir}/shellcheck" ]]; then
+    PATH="${dir}:${PATH}"
+    export PATH
+  fi
+  return 0
+}
+
+# prec_desloppify_config_mode <root> — the mode the scanner will read from its config file (DESLOPPIFY_CONFIG, else
+# .github/ci/desloppify.json): `ratchet` when there is no file, the value otherwise, `unreadable` when it cannot be
+# parsed. It uses python3, the runtime the scanner itself requires, not jq.
+prec_desloppify_config_mode() {
+  local -r root="$1"
+  local cfg="${DESLOPPIFY_CONFIG:-${root}/.github/ci/desloppify.json}" out
+  [[ -f "$cfg" ]] || { printf 'ratchet\n'; return 0; }
+  out="$(runner_exec_stdout "prec desloppify config mode" --probe -- python3 -c \
+    'import json,sys; v=json.load(open(sys.argv[1])).get("mode") or "ratchet"; print(v)' "$cfg")" || out='unreadable'
+  printf '%s\n' "${out:-unreadable}"
+}
+
+# prec_desloppify_has_bash <root> — true when the scan will have a Bash file to read: the classifier's verdict (a
+# shebang-only script and a shell-declared library count) over the files the ratchet compares (the diff against the
+# inferred base, committed or not, plus untracked files), or over the whole tree without a base. Docs-only and
+# Python-only changes never wait on a shellcheck download. A classifier that cannot run answers yes, so the scan
+# itself reports a missing tool.
+prec_desloppify_has_bash() {
+  local -r root="$1"
+  local lib="${_prec_lib_dir}/ci-desloppify" base='' dl_paths='' verdict
+  [[ -f "$lib" ]] || return 0
+  # a full scan reads the whole tree, and a scan of another head snapshot is not the working tree: bootstrap for both
+  if [[ "${DESLOPPIFY_HEAD:-HEAD}" != 'HEAD' ]]; then
+    return 0
+  fi
+  if [[ "${DESLOPPIFY_MODE:-}" == 'full' ]]; then
+    base=''
+  elif [[ -z "${DESLOPPIFY_MODE:-}" ]] && [[ "$(prec_desloppify_config_mode "$root")" != 'ratchet' ]]; then
+    # a full mode, or a config that cannot be read: scan the whole tree rather than guess
+    base=''
+  else
+    base="${DESLOPPIFY_BASE:-}"
+  fi
+  if [[ -n "$base" ]]; then
+    dl_paths="$(runner_exec_stdout "prec desloppify changed files" --probe \
+      -- git -C "$root" -c core.quotePath=false diff --name-only --diff-filter=ACMRTD "$base")" || return 0
+    dl_paths+=$'\n'"$(runner_exec_stdout "prec desloppify untracked files" --probe \
+      -- git -C "$root" -c core.quotePath=false ls-files --others --exclude-standard)" || return 0
+  fi
+  verdict="$(
+    # shellcheck disable=SC1090
+    source "$lib" || exit 1
+    excl='[".venv","node_modules","target",".build","build","dist"]'
+    if [[ -n "$base" ]]; then
+      printf '%s\n' "$dl_paths" | sed '/^$/d' | ci_desloppify_classify "$root" '' paths "$excl"
+    else
+      ci_desloppify_classify "$root" '' all "$excl"
+    fi
+  )" || return 0
+  [[ "$verdict" == *$'bash\t'* || "$verdict" == bash$'\t'* ]]
+}
+
 prec_run_desloppify_in_session() {
   local -r root="$1"
   local scan_rc=0
 
   prec_desloppify_set_range_env "$root"
+  if prec_desloppify_has_bash "$root"; then
+    prec_desloppify_ensure_shellcheck || return 1
+  fi
   export CI_DESLOPPIFY_VENV_DIR="${CI_DESLOPPIFY_VENV_DIR:-${HOME}/.cache/repository-helpers/venvs}"
 
   if prec_has_desloppify_ci_script "$root"; then
@@ -1127,7 +1296,39 @@ prec_run_desloppify_in_session() {
     return "$scan_rc"
   fi
 
-  printf 'ERROR: desloppify planned but no .github/ci/desloppify found\n' >&2
+  # Not adopted yet: run the canonical wrapper of the helpers clone on this repository, so the gate
+  # does not depend on the adoption PR having landed. github-repo-lint reports the missing adoption.
+  local wrapper
+  if wrapper="$(prec_resolve_desloppify_wrapper "$root")"; then
+    (
+      set -euo pipefail
+      cd "$root"
+      run_command "pre-pr desloppify" bash "$wrapper" "$root"
+    ) || scan_rc=$?
+    return "$scan_rc"
+  fi
+
+  printf 'ERROR: desloppify is required but neither .github/ci/desloppify nor a repository-helpers clone ' >&2
+  printf 'with scripts/dev/desloppify was found (set REPOSITORY_HELPERS_DIR)\n' >&2
+  return 1
+}
+
+# prec_default_base_ref <root> — the ref the ratchet compares with when no explicit base is given: origin's HEAD when
+# set, else origin/main, origin/master, main, master. The scan (prec_desloppify_set_range_env) and the cache key
+# (prec_range_inputs) both ask this, so a pass is never reused for a comparison that was not made.
+prec_default_base_ref() {
+  local -r root="$1"
+  local cand default_ref=''
+  default_ref="$(runner_exec_stdout "prec default base origin head" --probe \
+    -- git -C "$root" symbolic-ref --quiet --short refs/remotes/origin/HEAD)" || default_ref=''
+  for cand in "$default_ref" origin/main origin/master main master; do
+    [[ -n "$cand" ]] || continue
+    if runner_exec "prec default base ${cand}" --probe \
+      -- git -C "$root" rev-parse --verify --quiet "${cand}^{commit}"; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
   return 1
 }
 
@@ -1149,13 +1350,7 @@ prec_desloppify_set_range_env() {
     -- git -C "$root" rev-parse "${DESLOPPIFY_HEAD:-HEAD}")" || head=''
   base=''
   ref=''
-  if runner_exec "prec desloppify rev-parse origin/main" --probe \
-    -- git -C "$root" rev-parse --verify --quiet origin/main; then
-    ref='origin/main'
-  elif runner_exec "prec desloppify rev-parse main" --probe \
-    -- git -C "$root" rev-parse --verify --quiet main; then
-    ref='main'
-  fi
+  ref="$(prec_default_base_ref "$root")" || ref=''
   if [[ -n "$ref" && -n "$head" ]]; then
     base="$(runner_exec_stdout "prec desloppify merge-base ${ref}" \
       -- git -C "$root" merge-base "$ref" "$head")" || base=''
@@ -1645,11 +1840,15 @@ prec_verified_commits_inputs() {
 
 # prec_range_inputs <root> — the head and merge-base ids a range job (secret-scan, desloppify) reads.
 prec_range_inputs() {
-  local -r root="$1"
+  local -r root="$1" wide="${2:-}"
   local head base ref=''
 
   head="$(runner_exec_stdout "prec range head" -- git -C "$root" rev-parse HEAD)" || return 1
-  if runner_exec "prec range origin/main" --probe -- git -C "$root" rev-parse --verify --quiet origin/main; then
+  if [[ "$wide" == 'default-branch' ]]; then
+    # the desloppify scan resolves the default branch (prec_default_base_ref)
+    ref="$(prec_default_base_ref "$root")" || ref=''
+  elif runner_exec "prec range origin/main" --probe -- git -C "$root" rev-parse --verify --quiet origin/main; then
+    # secret-scan (prec_secret_scan_set_range_env) compares with origin/main, else main, and so does its key
     ref='origin/main'
   elif runner_exec "prec range main" --probe -- git -C "$root" rev-parse --verify --quiet main; then
     ref='main'
@@ -1670,6 +1869,26 @@ prec_tool_version() {
   printf '%s\n' "${out:-unknown}"
 }
 
+# prec_shellcheck_version — the installed shellcheck's version line. `shellcheck --version` opens with a banner and
+# prints the number on a `version:` line, so prec_tool_version (first line only) would never see an upgrade.
+# With "path-only" it reads only the shellcheck on PATH, which is what actionlint runs; by default it also falls back
+# to the pinned binary in the helpers cache, which is what the desloppify scan runs.
+prec_shellcheck_version() {
+  local out
+  local bin=shellcheck cache_dir="${CI_SHELLCHECK_BIN_DIR:-${HOME:-}/.cache/repository-helpers/bin}"
+  if [[ "${1:-}" != 'path-only' && -x "${cache_dir}/shellcheck" ]]; then
+    # the scan puts the install directory first on PATH (prec_desloppify_ensure_shellcheck), so the cached pinned
+    # binary is the one it runs even when an older shellcheck is also on PATH
+    bin="${cache_dir}/shellcheck"
+  elif ! command -v shellcheck >/dev/null 2>&1; then
+    printf 'absent\n'
+    return 0
+  fi
+  out="$(runner_exec_stdout "prec tool version shellcheck" --probe -- "$bin" --version 2>&1)" || true
+  out="$(awk '/^version:/ { print $2; exit }' <<<"$out")"
+  printf '%s\n' "${out:-unknown}"
+}
+
 # prec_user_shellcheckrc_hash — shellcheck also reads ~/.shellcheckrc and the XDG config, which are outside the tree.
 prec_user_shellcheckrc_hash() {
   local f h
@@ -1686,7 +1905,7 @@ prec_user_shellcheckrc_hash() {
 prec_job_cache_key() {
   local -n _pjck_out=$1
   local -r job="$2" root="$3"
-  local f inputs='' checker='' env_text='' common
+  local f inputs='' checker='' env_text='' common dl_wrapper
   local -a files=() rels=() extra=()
 
   _pjck_out=''
@@ -1728,7 +1947,8 @@ prec_job_cache_key() {
       inputs+=$'\n'"$(ppjc_inputs_matching '(^|/)action\.ya?ml$')" || return 1
       env_text+=$'\n'"actionlint=$(prec_tool_version actionlint -version)"
       # actionlint runs shellcheck and pyflakes over run: blocks, so their versions change its verdict
-      env_text+=$'\n'"shellcheck=$(prec_tool_version shellcheck)"$'\n'"pyflakes=$(prec_tool_version pyflakes)"
+      env_text+=$'\n'"shellcheck=$(prec_shellcheck_version path-only)"$'\n'"pyflakes=$(prec_tool_version pyflakes)"
+      env_text+=$'\n'"$(prec_user_shellcheckrc_hash)"
       ;;
     markdown-wrap)
       prec_collect_changed_markdown_files "$root" rels
@@ -1745,14 +1965,27 @@ prec_job_cache_key() {
       env_text+=$'\n'"$(ppjc_env_lines 'CI_SECRET_SCAN_*' 'GITLEAKS_*')"
       ;;
     desloppify)
-      inputs="$(prec_range_inputs "$root")" || return 1
+      inputs="$(prec_range_inputs "$root" default-branch)" || return 1
       # an explicit base or head ref moves without HEAD or the tree moving: key the commits it resolves to
-      inputs+=$'\n'"desloppify-base $(runner_exec_stdout "prec desloppify base" --probe -- git -C "$root" rev-parse --verify --quiet "${DESLOPPIFY_BASE:-HEAD}" 2>/dev/null || printf none)"
+      # the base the run will infer (default-branch resolution included), resolved in a subshell so nothing is exported
+      inputs+=$'\n'"desloppify-base $(prec_desloppify_set_range_env "$root"; runner_exec_stdout "prec desloppify base" --probe -- git -C "$root" rev-parse --verify --quiet "${DESLOPPIFY_BASE:-HEAD}" 2>/dev/null || printf none)"
       inputs+=$'\n'"desloppify-head $(runner_exec_stdout "prec desloppify head" --probe -- git -C "$root" rev-parse --verify --quiet "${DESLOPPIFY_HEAD:-HEAD}" 2>/dev/null || printf none)"
       inputs+=$'\n'"$(ppjc_inputs_all)" || return 1
-      mapfile -t extra < <(prec_helpers_files lib/ci-desloppify lib/ci-desloppify-policy)
+      mapfile -t extra < <(prec_helpers_files lib/ci-desloppify lib/ci-desloppify-policy lib/ci-shellcheck)
+      # A repo that has not adopted the gate is checked by the wrapper of a helpers checkout (and the library next
+      # to it), so that checker is part of the key too (#1037).
+      if ! prec_has_desloppify_ci_script "$root" && dl_wrapper="$(prec_resolve_desloppify_wrapper "$root")"; then
+        extra+=("$dl_wrapper" "${dl_wrapper%/*}/../lib/ci-desloppify" "${dl_wrapper%/*}/../lib/ci-desloppify-policy")
+      fi
       checker+=$'\n'"$(ppjc_file_hashes "${extra[@]}")"
       env_text+=$'\n'"$(ppjc_env_lines 'DESLOPPIFY_*' 'CI_DESLOPPIFY_*')"
+      # The bash scan shells out to shellcheck, so its version decides what a pass means.
+      env_text+=$'\n'"shellcheck=$(prec_shellcheck_version)"
+      # when the pinned install fails the scan falls back to the shellcheck on PATH: that binary is a possible
+      # checker too, so its version is part of the key
+      env_text+=$'\n'"shellcheck-path=$(prec_shellcheck_version path-only)"
+      env_text+=$'\n'"$(ppjc_env_lines 'SHELLCHECK_VERSION' 'CI_SHELLCHECK_*')"
+      env_text+=$'\n'"$(prec_user_shellcheckrc_hash)"
       ;;
     verified-commits)
       inputs="$(prec_verified_commits_inputs "$root")" || return 1

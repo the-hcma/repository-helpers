@@ -5702,19 +5702,22 @@ rp_ci_workflow_uses_canonical_desloppify_invocation() {
         n_pending++
         pend_base[n_pending] = step_base
         pend_head[n_pending] = step_head
+        pend_off[n_pending] = step_off
       }
-      step_cmd = 0; step_base = 0; step_head = 0
+      step_cmd = 0; step_base = 0; step_head = 0; step_off = 0
     }
     function close_job(   k) {
       close_step()
       for (k = 1; k <= n_pending; k++) {
+        # a job or step that never runs, or whose failure is ignored, does not enforce the scan
+        if (job_off || pend_off[k]) { continue }
         n_cand++
         need_base[n_cand] = !(job_base || pend_base[k])
         need_head[n_cand] = !(job_head || pend_head[k])
       }
-      n_pending = 0; job_base = 0; job_head = 0; in_steps = 0
+      n_pending = 0; job_base = 0; job_head = 0; job_off = 0; in_steps = 0
     }
-    function process(line,   trimmed, rest, indent, before, n_single, n_double) {
+    function process(line,   trimmed, rest, indent, before, n_single, n_double, low, off_now, coe, cond) {
       if (heredoc_end != "") {
         trimmed = line
         gsub(/^[[:space:]]+|[[:space:]]+$/, "", trimmed)
@@ -5726,6 +5729,22 @@ rp_ci_workflow_uses_canonical_desloppify_invocation() {
       # The variables count only as keys of an `env:` map: track the map by its indentation.
       match(line, /^[[:space:]]*/)
       indent = RLENGTH
+      # The first line of a folded or literal `if: >-` scalar is the condition: judge it like an inline one.
+      if (pend_if && line ~ /[^[:space:]]/) {
+        pend_if = 0
+        cond = tolower(line)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", cond)
+        if (cond ~ /^(\$\{\{[[:space:]]*)?false([[:space:]]*\}\})?$/) {
+          if (pend_scope == "step") { step_off = 1 } else { job_off = 1 }
+        }
+        return
+      }
+      # A bare `-` on its own line opens a step whose keys start on the next line: their column is the step key
+      # column, whatever that first key is (an `env:` map returns early below, so this must come first).
+      if (in_steps && step_key_pending && line ~ /[^[:space:]]/) {
+        step_key = indent
+        step_key_pending = 0
+      }
       if (in_env && line ~ /[^[:space:]]/ && indent <= env_indent) { in_env = 0 }
       if (line ~ /^[[:space:]]*env:[[:space:]]*$/) {
         in_env = 1; env_indent = indent
@@ -5744,14 +5763,53 @@ rp_ci_workflow_uses_canonical_desloppify_invocation() {
         return
       }
       if (line ~ /^  ["\047]?[A-Za-z0-9_-]+["\047]?:[[:space:]]*$/) { close_job(); return }
-      if (line ~ /^    steps:[[:space:]]*$/) { in_steps = 1; step_indent = -1; return }
+      if (line ~ /^    ["\047]?steps["\047]?:[[:space:]]*$/) { in_steps = 1; step_indent = -1; return }
       # Any other job-level key (for example an `env:` written after `steps:`) ends the steps.
-      if (line ~ /^    [A-Za-z0-9_-]+:/) { close_step(); in_steps = 0 }
+      if (line ~ /^    ["\047]?[A-Za-z0-9_-]+["\047]?:/) { close_step(); in_steps = 0 }
       # A new step is a list item at the indentation of the first one, not a list nested inside a step.
-      if (in_steps && line ~ /^[[:space:]]+-[[:space:]]/) {
+      if (in_steps && line ~ /^[[:space:]]+-([[:space:]]|$)/) {
         match(line, /^[[:space:]]+/)
         if (step_indent < 0) { step_indent = RLENGTH }
-        if (RLENGTH == step_indent) { close_step() }
+        if (RLENGTH == step_indent) {
+          close_step()
+          if (line ~ /^[[:space:]]+-[[:space:]]*$/) { step_key_pending = 1; return }
+          match(line, /^[[:space:]]+-[[:space:]]+/)
+          step_key = RLENGTH
+        }
+      }
+      # Only a property of the job (4 spaces) or of the step itself counts: strategy.matrix data and with: inputs nest deeper.
+      match(line, /^[[:space:]]*(-[[:space:]]+)?/)
+      key_col = RLENGTH
+      # YAML booleans come in any of true/True/TRUE: match on a lowered copy
+      low = tolower(line)
+      # `if: false` disables the scan; continue-on-error ignores its failure unless it is a literal false (an
+      # expression such as ${{ 1 == 1 }} cannot be proven to fail the job, so it does not enforce the gate either).
+      off_now = 0
+      if (!in_env && low ~ /^[[:space:]]*(-[[:space:]]+)?["\047]?if["\047]?:[[:space:]]*["\047]?(\$\{\{[[:space:]]*)?false([[:space:]]*\}\})?["\047]?[[:space:]]*$/) { off_now = 1 }
+      # A folded or literal block scalar holds the condition on the next line.
+      if (!in_env && low ~ /^[[:space:]]*(-[[:space:]]+)?["\047]?if["\047]?:[[:space:]]*[>|][+-]?[0-9]?[[:space:]]*$/) {
+        if (in_steps && key_col == step_key) { pend_if = 1; pend_scope = "step" }
+        else if (!in_steps && key_col == 4) { pend_if = 1; pend_scope = "job" }
+      }
+      # A standalone comparison of github.event_name with one event other than pull_request skips pull requests, the
+      # runs the gate exists for. Negations and compound conditions can allow them, so only this exact shape is rejected.
+      if (!in_env && low ~ /^[[:space:]]*(-[[:space:]]+)?["\047]?if["\047]?:/) {
+        cond = low
+        sub(/^[[:space:]]*(-[[:space:]]+)?["\047]?if["\047]?:[[:space:]]*/, "", cond)
+        # unwrap only a condition that is wholly quoted by a matching pair of quotes
+        if (cond ~ /^"[^"]*"$/ || cond ~ /^\047[^\047]*\047$/) { cond = substr(cond, 2, length(cond) - 2) }
+        gsub(/^\$\{\{[[:space:]]*|[[:space:]]*\}\}$/, "", cond)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", cond)
+        if (cond ~ /^github\.event_name[[:space:]]*==[[:space:]]*["\047][a-z_]+["\047]$/ && cond !~ /pull_request/) { off_now = 1 }
+      }
+      if (!in_env && low ~ /^[[:space:]]*(-[[:space:]]+)?["\047]?continue-on-error["\047]?:/) {
+        coe = low
+        sub(/^[[:space:]]*(-[[:space:]]+)?["\047]?continue-on-error["\047]?:[[:space:]]*/, "", coe)
+        sub(/[[:space:]]+$/, "", coe)
+        if (coe != "" && coe !~ /^["\047]?(\$\{\{[[:space:]]*)?false([[:space:]]*\}\})?["\047]?$/) { off_now = 1 }
+      }
+      if (off_now) {
+        if (in_steps && key_col == step_key) { step_off = 1 } else if (!in_steps && key_col == 4) { job_off = 1 }
       }
       if (in_env && line ~ /^[[:space:]]+DESLOPPIFY_BASE:/) { if (in_steps) { step_base = 1 } else { job_base = 1 } }
       if (in_env && line ~ /^[[:space:]]+DESLOPPIFY_HEAD:/) { if (in_steps) { step_head = 1 } else { job_head = 1 } }
@@ -10741,8 +10799,8 @@ rp_check_standard_labels() {
 
 # Warn when scripts/lib/ci-desloppify pins a desloppify release behind the newest
 # eligible PyPI version (same ${release_age_dep_updater_days}-day gate as dep-updater).
-# Mirrors rp_check_ci_shellcheck_pin; the gate is opt-in, so this only audits the pin
-# the canonical runner ships (repository-helpers#925).
+# Mirrors rp_check_ci_shellcheck_pin; this audits the pin the canonical runner ships
+# (repository-helpers#925).
 rp_check_ci_desloppify_pin() {
   local script_path pinned eligible
 
@@ -10786,38 +10844,66 @@ rp_check_ci_desloppify_pin() {
   return 0
 }
 
-# Audit a repository's adoption of the desloppify gate (repository-helpers#925). The gate is opt-in: a repository
-# with no .github/ci/desloppify is not judged. When it has one, two things are checked, both SUGGEST-only during the
-# rollout and never a FAIL:
-#   - the wrapper is the canonical scripts/lib/ci-desloppify as text, trailing newlines aside (the file is a
-#     copy, so it drifts when the pin or the runner changes here); --apply-fix queues the canonical text in the candidate PR;
+# Desloppify adoption is mandatory in every repository (repository-helpers#1037). Rollout ratchet, like
+# rp_tmp_layout_enforce_existing: with rp_desloppify_enforce_existing=1 a repository that lacks the gate
+# FAILS; with 0 (the default while the consumers adopt it) an existing repository gets a SUGGEST and only
+# --new-repo FAILS. A caller sets the variable before sourcing this library, and the tests do to cover both.
+# It is part of both reuse keys, so flipping it never serves a verdict recorded under the other value.
+rp_desloppify_enforce_existing="${rp_desloppify_enforce_existing:-0}"
+
+# rp_desloppify_report <slug> <message> <suggestion>
+# FAIL when the mode enforces the rule, otherwise a SUGGEST (shown with --suggest). Returns 1 for a FAIL.
+rp_desloppify_report() {
+  local -r slug="$1" message="$2" suggestion="$3"
+  if [[ "$rp_new_repo" -eq 1 || "$rp_desloppify_enforce_existing" -eq 1 ]]; then
+    rp_log_fail "${slug}: ${message}"
+    if [[ "$rp_suggest" -eq 1 ]]; then
+      rp_log_suggest "${slug}: ${suggestion}"
+    fi
+    return 1
+  fi
+  if [[ "$rp_suggest" -eq 1 || "$rp_compact" -eq 1 ]]; then
+    rp_log_suggest "${slug}: ${message}; ${suggestion}"
+  else
+    # the gap is not printed, but it is still a suggestion: counting it keeps a pass with a gap out of the reuse
+    # record, so a later --compact or --suggest audit reports it instead of replaying a clean pass
+    rp_suggest_count=$(( rp_suggest_count + 1 ))
+  fi
+  return 0
+}
+
+# Audit a repository's adoption of the desloppify gate (repository-helpers#925, mandatory since #1037). Every
+# repository needs .github/ci/desloppify. Three things are checked, each a FAIL under rp_desloppify_enforce_existing
+# (or --new-repo) and a SUGGEST otherwise:
+#   - the wrapper exists;
+#   - it is the canonical scripts/lib/ci-desloppify as text, trailing newlines aside (the file is a
+#     copy, so it drifts when the pin or the runner changes here); --apply-fix queues the canonical text in the
+#     candidate PR (adding it when it is missing);
 #   - ci.yml runs it (`bash .github/ci/desloppify` with DESLOPPIFY_BASE and DESLOPPIFY_HEAD), as the job in
 #     scripts/lib/repo-practices-workflows/ci-desloppify-job.snippet does. The job is not inserted for you.
+# This repository is not judged against itself. Returns 1 when a check FAILED.
 rp_check_ci_desloppify_wrapper() {
   local -r slug="$1"
   local -r path='.github/ci/desloppify'
   local -r workflow_path='.github/workflows/ci.yml'
   local -r canonical_path="${rp_lib_dir}/ci-desloppify"
-  local wrapper_text canonical_text ci_text consumer_pin canonical_pin
-  local path_ec=0 fetch_ec=0 ci_path_ec=0 ci_fetch_ec=0 canonical_ec=0
+  local wrapper_text='' canonical_text ci_text='' consumer_pin canonical_pin
+  local path_ec=0 fetch_ec=0 ci_path_ec=0 ci_fetch_ec=0 canonical_ec=0 fail=0
 
   if [[ "$(rp_repo_short_name "$slug")" == "$rp_THIS_REPO_NAME" || ! -f "$canonical_path" ]]; then
     return 0
   fi
   rp_gh_path_check "$slug" "$path" || path_ec=$?
-  if (( path_ec == 1 )); then
-    return 0
-  fi
   if (( path_ec == 0 )); then
     wrapper_text="$(rp_fetch_github_text_file "$slug" "$path")" || fetch_ec=$?
   fi
-  if (( path_ec != 0 || fetch_ec != 0 )); then
+  if (( path_ec > 1 || fetch_ec != 0 )); then
     rp_log_warn "${slug}: could not read ${path}; the desloppify wrapper and its CI wiring were not checked"
     rp_apply_candidate_read_unjudged
     return 0
   fi
 
-  # Both reads come before anything is queued, so a partial view never reaches --apply-fix.
+  # All reads come before anything is queued, so a partial view never reaches --apply-fix.
   rp_gh_path_check "$slug" "$workflow_path" || ci_path_ec=$?
   if (( ci_path_ec == 0 )); then
     ci_text="$(rp_fetch_github_text_file "$slug" "$workflow_path")" || ci_fetch_ec=$?
@@ -10836,16 +10922,25 @@ rp_check_ci_desloppify_wrapper() {
     rp_apply_candidate_read_unjudged
     return 0
   fi
-  if [[ "$wrapper_text" == "$canonical_text" ]]; then
+
+  if (( path_ec == 1 )); then
+    rp_desloppify_report "$slug" "${path} is missing: the desloppify gate is required in every repository" \
+      "scripts/github-repo-lint --repo ${slug} --apply-fix adds it" || fail=1
+    if [[ "$rp_apply_fix" -eq 1 ]]; then
+      rp_queue_candidate_file_fix "$slug" "$path" "$canonical_text" 'add-desloppify-wrapper' \
+        'chore(ci): add .github/ci/desloppify (the canonical desloppify gate)'
+      if rp_apply_group_wanted candidate-files; then
+        rp_compact_record_fix "$slug" "${slug}: queued ${path}, the canonical desloppify runner"
+      fi
+    fi
+  elif [[ "$wrapper_text" == "$canonical_text" ]]; then
     rp_log_check_ok "$slug" "${path} is the canonical desloppify runner"
   else
     consumer_pin="$(sed -n "s/^ci_desloppify_version='\([0-9.]*\)'.*/\1/p" <<<"$wrapper_text" | head -n 1)"
     canonical_pin="$(sed -n "s/^ci_desloppify_version='\([0-9.]*\)'.*/\1/p" <<<"$canonical_text" | head -n 1)"
-    if [[ "$rp_suggest" -eq 1 ]]; then
-      rp_log_suggest "${slug}: ${path} differs from the canonical scripts/lib/ci-desloppify in" \
-        "${rp_THIS_REPO_NAME} (pin ${consumer_pin:-unknown} here, ${canonical_pin:-unknown} there);" \
-        "scripts/github-repo-lint --repo ${slug} --apply-fix syncs it"
-    fi
+    rp_desloppify_report "$slug" \
+      "${path} differs from the canonical scripts/lib/ci-desloppify in ${rp_THIS_REPO_NAME} (pin ${consumer_pin:-unknown} here, ${canonical_pin:-unknown} there)" \
+      "scripts/github-repo-lint --repo ${slug} --apply-fix syncs it" || fail=1
     if [[ "$rp_apply_fix" -eq 1 ]]; then
       rp_queue_candidate_file_fix "$slug" "$path" "$canonical_text" 'sync-desloppify-wrapper' \
         'chore(ci): sync .github/ci/desloppify with the canonical runner'
@@ -10857,13 +10952,13 @@ rp_check_ci_desloppify_wrapper() {
 
   if (( ci_path_ec == 1 )) \
     || ! rp_ci_workflow_uses_canonical_desloppify_invocation "$ci_text"; then
-    if [[ "$rp_suggest" -eq 1 ]]; then
-      rp_log_suggest "${slug}: ${path} exists but ${workflow_path} does not run it with" \
-        "DESLOPPIFY_BASE and DESLOPPIFY_HEAD; add the job from" \
-        "scripts/lib/repo-practices-workflows/ci-desloppify-job.snippet in ${rp_THIS_REPO_NAME}"
-    fi
+    rp_desloppify_report "$slug" "the desloppify gate is not wired: ${workflow_path} does not run it with DESLOPPIFY_BASE and DESLOPPIFY_HEAD" \
+      "add the job from scripts/lib/repo-practices-workflows/ci-desloppify-job.snippet in ${rp_THIS_REPO_NAME}" \
+      || fail=1
+  else
+    rp_log_check_ok "$slug" "${workflow_path} runs the desloppify gate"
   fi
-  return 0
+  return "$fail"
 }
 
 # Warn when scripts/lib/ci-secret-scan pins a gitleaks release behind the newest
@@ -13397,7 +13492,9 @@ rp_check_one_repo() {
     rp_check_protection_mechanism_consistency "$slug"
     rp_apply_candidate_audit_open=1
     rp_check_ci_coderabbit_edit_skip "$slug"
-    rp_check_ci_desloppify_wrapper "$slug"
+    if ! rp_check_ci_desloppify_wrapper "$slug"; then
+      total_fail=$(( total_fail + 1 ))
+    fi
     rp_check_ci_push_trigger "$slug"
     if ! rp_check_signed_commits_ci "$slug"; then
       total_fail=$(( total_fail + 1 ))
@@ -13459,7 +13556,7 @@ rp_repo_reuse_key() {
     local_ignore+="+excl:$(ppjc_link_content_hash "$excl_file"):$(ppjc_link_content_hash "$excl_global")"
   fi
   printf '%s\n' "$inputs" | ppjc_key "repo-lint:${slug}" "$helpers_root" "audit" \
-    "ledger=${ledger_hash} local_gitignore=${local_ignore}"$'\n'"merge_only=${rp_merge_only} suggest=${rp_suggest} new_repo=${rp_new_repo} strict=${rp_strict_onboarding} private=${rp_include_private}"$'\n'"signed_commits_enforce=${rp_signed_commits_ci_enforce_existing} tmp_layout_enforce=${rp_tmp_layout_enforce_existing}"$'\n'"$(ppjc_env_lines 'GITHUB_REPO_LINT_*' 'AGENT_REVIEW_*')"
+    "ledger=${ledger_hash} local_gitignore=${local_ignore}"$'\n'"merge_only=${rp_merge_only} suggest=${rp_suggest} new_repo=${rp_new_repo} strict=${rp_strict_onboarding} private=${rp_include_private}"$'\n'"signed_commits_enforce=${rp_signed_commits_ci_enforce_existing} tmp_layout_enforce=${rp_tmp_layout_enforce_existing} desloppify_enforce=${rp_desloppify_enforce_existing}"$'\n'"$(ppjc_env_lines 'GITHUB_REPO_LINT_*' 'AGENT_REVIEW_*')"
 }
 
 # rp_check_one_repo_reusing <slug> — audit one repository, reusing its passing result when the audit's inputs are unchanged and
