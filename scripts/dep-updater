@@ -11905,24 +11905,28 @@ dep_updater_merge_group_runner_outage() {
   local -r pr_number="$1"
   local -r slug="${repo_owner}/${repo_name}"
   local -r limit=200
-  local runs rows run attempt status conclusion outage_run='' sha other_checks other_statuses
+  local runs rows run attempt status conclusion outage_run='' sha other_checks other_statuses failed_jobs
 
   # Through the shared executor, which caps every attempt: a stalled lookup must not stall the merge wait.
+  # The first listing only finds the newest merge-group commit; the second reads that commit's runs.
   runs="$(github_api_exec_with_rate_limit_retry "gh run list merge group" -- gh run list --repo "$slug" \
-    --limit "$limit" --json databaseId,attempt,status,conclusion,headBranch,headSha \
-    2>/dev/null)" || return 1
+    --event merge_group --limit "$limit" --json databaseId,headBranch,headSha 2>/dev/null)" || return 1
   [[ -n "$runs" ]] || return 1
-  # A full page whose oldest run is still of this commit may have left some of its runs out: judge nothing.
-  # shellcheck disable=SC2016 # $pr, $sha and $limit are jq variables, expanded by jq and not by bash.
-  rows="$(ci_rollup_jq_file "merge group runs for the PR" "$runs" -r --arg pr "$pr_number" --argjson limit "$limit" '
-    . as $all
-    | [.[]? | select((.headBranch // "") | test("^gh-readonly-queue/.+/pr-" + $pr + "-[0-9a-f]+$"))]
-    | (max_by(.databaseId) | .headSha) as $sha
-    | select(($all | length) < $limit or ($all | min_by(.databaseId) | .headSha) != $sha)
-    | .[] | select(.headSha == $sha)
-    | "\(.databaseId)\t\(.attempt // 1)\t\(.status)\t\(.conclusion // "-")\t\(.headSha)"')" || return 1
+  # shellcheck disable=SC2016 # $pr is a jq variable, expanded by jq and not by bash.
+  sha="$(ci_rollup_jq_file "merge group commit for the PR" "$runs" -r --arg pr "$pr_number" '
+    [.[]? | select((.headBranch // "") | test("^gh-readonly-queue/.+/pr-" + $pr + "-[0-9a-f]+$"))]
+    | max_by(.databaseId) | .headSha // empty')" || return 1
+  [[ -n "$sha" ]] || return 1
+  runs="$(github_api_exec_with_rate_limit_retry "gh run list queue commit" -- gh run list --repo "$slug" \
+    --commit "$sha" --limit "$limit" --json databaseId,attempt,status,conclusion 2>/dev/null)" || return 1
+  [[ -n "$runs" ]] || return 1
+  # A full page may have left runs out: judge nothing.
+  # shellcheck disable=SC2016 # $limit is a jq variable, expanded by jq and not by bash.
+  rows="$(ci_rollup_jq_file "queue commit runs" "$runs" -r --argjson limit "$limit" '
+    select(length < $limit)
+    | .[] | "\(.databaseId)\t\(.attempt // 1)\t\(.status)\t\(.conclusion // "-")"')" || return 1
   [[ -n "$rows" ]] || return 1
-  while IFS=$'\t' read -r run attempt status conclusion sha; do
+  while IFS=$'\t' read -r run attempt status conclusion; do
     [[ "$status" == 'completed' ]] || return 1
     case "$conclusion" in
       success|skipped|neutral) continue ;;
@@ -11931,6 +11935,13 @@ dep_updater_merge_group_runner_outage() {
       outage_run="$run"
     elif [[ "$conclusion" != 'cancelled' ]]; then
       return 1
+    else
+      # A cancelled run is harmless only when its jobs can be read and none of them failed.
+      failed_jobs="$(github_api_exec_with_rate_limit_retry "gh cancelled run jobs" -- gh api --paginate \
+        "repos/${slug}/actions/runs/${run}/attempts/${attempt}/jobs?per_page=100" --jq '.jobs[]
+          | select((.conclusion // "") | IN("failure", "timed_out", "startup_failure")) | .name' \
+        2>/dev/null)" || return 1
+      [[ -z "$failed_jobs" ]] || return 1
     fi
   done <<<"$rows"
   [[ -n "$outage_run" ]] || return 1
