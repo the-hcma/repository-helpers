@@ -366,6 +366,12 @@ merge_queue_removed_error() {
   log "ERROR: MERGE_QUEUE_REMOVED $*"
 }
 
+merge_queue_runner_not_acquired_error() {
+  # An outage, not a CI failure: cleanup_on_error keeps the PR open and the batch summary scrapes this line.
+  record_first_failure "CI_RUNNER_NOT_ACQUIRED $*"
+  log "ERROR: CI_RUNNER_NOT_ACQUIRED $* (merge queue: no runner was acquired; not a CI failure)"
+}
+
 # dep_updater_guard_excluded_paths
 # Refuses to commit a staged file that discovery excludes: a path under a test fixture directory
 # (unless --include-tests or an include-paths rule) or one an exclude-paths rule names (#919).
@@ -11890,6 +11896,39 @@ dep_updater_reenqueue_auto_merge() {
   return "$rc"
 }
 
+# Exit 0, printing the run URL, when the merge-group run that just failed for this PR failed only because no
+# runner was ever acquired (an infrastructure outage, #922). Every workflow run of the newest merge-group commit is
+# read: one real failure, a run still going, or an unreadable list means "not an outage".
+dep_updater_merge_group_runner_outage() {
+  local -r pr_number="$1"
+  local -r slug="${repo_owner}/${repo_name}"
+  local runs rows run attempt status conclusion outage_run=''
+
+  runs="$(dep_runner_gh_stdout "gh run list merge group" -- run list --repo "$slug" --event merge_group \
+    --limit 50 --json databaseId,attempt,status,conclusion,headBranch,headSha 2>/dev/null)" || return 1
+  [[ -n "$runs" ]] || return 1
+  # shellcheck disable=SC2016 # $pr and $sha are jq variables, expanded by jq and not by bash.
+  rows="$(ci_rollup_jq_file "merge group runs for the PR" "$runs" -r --arg pr "$pr_number" '
+    [.[]? | select((.headBranch // "") | test("^gh-readonly-queue/.+/pr-" + $pr + "-[0-9a-f]+$"))]
+    | (max_by(.databaseId) | .headSha) as $sha
+    | .[] | select(.headSha == $sha)
+    | "\(.databaseId)\t\(.attempt // 1)\t\(.status)\t\(.conclusion // "-")"')" || return 1
+  [[ -n "$rows" ]] || return 1
+  while IFS=$'\t' read -r run attempt status conclusion; do
+    [[ "$status" == 'completed' ]] || return 1
+    case "$conclusion" in
+      success|skipped|neutral) continue ;;
+    esac
+    if ci_run_attempt_runner_never_acquired "$run" "$attempt" "$slug"; then
+      outage_run="$run"
+    elif [[ "$conclusion" != 'cancelled' ]]; then
+      return 1
+    fi
+  done <<<"$rows"
+  [[ -n "$outage_run" ]] || return 1
+  printf 'https://github.com/%s/actions/runs/%s' "$slug" "$outage_run"
+}
+
 merge_pr_via_gh_single() {
   local -r pr_num="$1"
   local -r timeout_min="${merge_timeout_min}"
@@ -11898,6 +11937,7 @@ merge_pr_via_gh_single() {
   local merged ci_status merge_out merge_exit elapsed elapsed_fmt
   local merge_branch merge_head
   local queue_info removal_id_before removal_id_now removal_reason reenqueued
+  local outage_url outage_reenqueues=0 outage_max outage_backoff requeue_ok
   local start_epoch deadline now_epoch last_queue_check
 
   merged="$(gh_pr_merged_for_number "$pr_num")"
@@ -11939,6 +11979,8 @@ merge_pr_via_gh_single() {
     removal_id_before="${queue_info%%|*}"
   fi
   reenqueued=0
+  outage_max="$(ci_rollup_decimal_or "${CI_RUNNER_RERUN_MAX:-2}" 2)"
+  outage_backoff="$(ci_rollup_decimal_or "${CI_RUNNER_RERUN_BACKOFF_S:-60}" 60)"
 
   log "Enabling auto-merge for PR #${pr_num} via gh (squash)…"
   merge_out=""
@@ -11985,34 +12027,51 @@ merge_pr_via_gh_single() {
       elif [[ -z "$removal_id_before" ]]; then
         removal_id_before="$removal_id_now"
       elif [[ "$removal_id_now" != "$removal_id_before" ]]; then
-        if [[ "$removal_reason" == 'failed_checks' && "$reenqueued" == '0' ]]; then
-          log "NOTE: MERGE_QUEUE_REENQUEUE pr=#${pr_num} repo=${repo_owner}/${repo_name} reason=${removal_reason}"
+        outage_url=''
+        if [[ "$removal_reason" == 'failed_checks' ]]; then
+          outage_url="$(dep_updater_merge_group_runner_outage "$pr_num" || true)"
+        fi
+        # An outage has its own budget and does not spend the single re-enqueue kept for other failed checks.
+        requeue_ok=''
+        if [[ -n "$outage_url" ]] && (( outage_reenqueues < outage_max )); then
+          outage_reenqueues=$(( outage_reenqueues + 1 ))
+          log "NOTE: MERGE_QUEUE_REENQUEUE pr=#${pr_num} repo=${repo_owner}/${repo_name} reason=runner_not_acquired attempt=${outage_reenqueues}/${outage_max} url=${outage_url}"
+          sleep "$(( outage_backoff * outage_reenqueues ))"
+          requeue_ok=0
           if dep_updater_reenqueue_auto_merge "$pr_num"; then
-            reenqueued=1
-            removal_id_before="$removal_id_now"
-            # Give the re-enqueued merge-queue run a full merge budget instead of only the time left from the first attempt.
-            now_epoch="$(dep_updater_now_epoch)"
-            deadline=$(( now_epoch + timeout_min * 60 ))
-            last_queue_check=$now_epoch
-          else
-            # Prefer success if the PR merged while the re-enqueue / timeline lookup ran.
-            merged="$(gh_pr_merged_for_number "$pr_num")"
-            if [[ "$merged" == 'true' ]]; then
-              log "PR #${pr_num} merged."
-              return 0
-            fi
-            merge_queue_removed_error \
-              "pr=#${pr_num} repo=${repo_owner}/${repo_name} reason=${removal_reason} reenqueued=failed"
-            return 1
+            requeue_ok=1
           fi
+        elif [[ -z "$outage_url" && "$removal_reason" == 'failed_checks' && "$reenqueued" == '0' ]]; then
+          log "NOTE: MERGE_QUEUE_REENQUEUE pr=#${pr_num} repo=${repo_owner}/${repo_name} reason=${removal_reason}"
+          requeue_ok=0
+          if dep_updater_reenqueue_auto_merge "$pr_num"; then
+            requeue_ok=1
+            reenqueued=1
+          fi
+        fi
+        if [[ "$requeue_ok" == '1' ]]; then
+          removal_id_before="$removal_id_now"
+          # Give the re-enqueued merge-queue run a full merge budget instead of only the time left from the first attempt.
+          now_epoch="$(dep_updater_now_epoch)"
+          deadline=$(( now_epoch + timeout_min * 60 ))
+          last_queue_check=$now_epoch
         else
+          # Prefer success if the PR merged while the re-enqueue / timeline lookup ran.
           merged="$(gh_pr_merged_for_number "$pr_num")"
           if [[ "$merged" == 'true' ]]; then
             log "PR #${pr_num} merged."
             return 0
           fi
-          merge_queue_removed_error \
-            "pr=#${pr_num} repo=${repo_owner}/${repo_name} reason=${removal_reason:-unknown} reenqueued=${reenqueued}"
+          if [[ -n "$outage_url" ]]; then
+            merge_queue_runner_not_acquired_error \
+              "pr=#${pr_num} repo=${repo_owner}/${repo_name} reenqueued=${outage_reenqueues} url=${outage_url}"
+          elif [[ "$requeue_ok" == '0' ]]; then
+            merge_queue_removed_error \
+              "pr=#${pr_num} repo=${repo_owner}/${repo_name} reason=${removal_reason} reenqueued=failed"
+          else
+            merge_queue_removed_error \
+              "pr=#${pr_num} repo=${repo_owner}/${repo_name} reason=${removal_reason:-unknown} reenqueued=${reenqueued}"
+          fi
           return 1
         fi
       fi
@@ -12603,7 +12662,7 @@ batch_all_scrape_actionable_from_log() {
   local -r log_file="$1"
   local line stripped
 
-  line="$(grep -E 'ERROR: (WAIT_TIMEOUT|MERGE_QUEUE_REMOVED) ' "$log_file" 2>/dev/null | tail -n 1 || true)"
+  line="$(grep -E 'ERROR: (WAIT_TIMEOUT|MERGE_QUEUE_REMOVED|CI_RUNNER_NOT_ACQUIRED) ' "$log_file" 2>/dev/null | tail -n 1 || true)"
   if [[ -n "$line" ]]; then
     stripped="${line#*ERROR: }"
     printf '%s' "$stripped"
