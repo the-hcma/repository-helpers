@@ -1,0 +1,306 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2016  # jq programs use single quotes
+# shellcheck disable=SC2154  # rp_new_repo is set by scripts/lib/repo-practices, which sources this file
+# release-protection — baseline checks for repositories that deploy (repository-helpers#1049, part 1).
+#
+# Sourced by scripts/lib/repo-practices. Do not execute directly.
+#
+# A repository "deploys" when it has an environment named `production`. Such a repository is compared to one
+# baseline, and every difference is a finding:
+#   - the rulesets that target the default branch or `main` (every active one, whatever its name, read with
+#     its ref patterns matched as GitHub does) together have a merge queue, required signatures, pull requests
+#     and CODEOWNER review (the workflow-file protection: a workflow edit cannot land without the owners);
+#   - the `production` environment has a required-reviewers rule and deploys from `main` only (a custom branch
+#     policy naming exactly `main`; "all protected branches" or no restriction is a finding);
+#   - every bypass actor of each of those rulesets is on the allowed list (a Team that can bypass "always" is the case
+#     that started this check, engage#240);
+#   - deploy keys are absent or read-only.
+#
+# Allowed bypass actors: GITHUB_REPO_LINT_ALLOWED_BYPASS_ACTORS, a space or comma separated list of
+# `<actor_type>[:<ref>]:<bypass_mode>` entries, where <ref> is the team slug for a Team (its numeric id is
+# accepted too, which is the only form that works for a Team the repository has no access to, such as one on an
+# org-level ruleset) and the numeric id for an actor that has one (Integration, RepositoryRole); an actor with no
+# id (OrganizationAdmin, DeployKey, EnterpriseOwner) has no <ref>, e.g. `DeployKey:always`. The default
+# is `OrganizationAdmin:pull_request`, the one actor the org baseline grants (see AGENTS.md, `protect-main`).
+#
+# Severity: a SUGGEST until GITHUB_REPO_LINT_RELEASE_PROTECTION_ENFORCE=1 turns the findings into FAILs;
+# --new-repo always FAILs. The daily --enforcer run sets the switch to 1 unless the environment says otherwise,
+# because the compact report lists only failed repositories, so a finding that stays a SUGGEST would never reach
+# the email. Interactive runs, pre-pr-checks and the org-wide CI audit keep the SUGGEST during the rollout.
+# A ruleset that does not show its bypass actors to the token (GitHub returns them only to a caller with write
+# access to the ruleset) is a finding too: it was not judged.
+# --apply-fix never edits a bypass list: who may bypass is the owner's decision.
+
+rp_release_protection_default_allowed_bypass='OrganizationAdmin:pull_request'
+readonly rp_release_protection_default_allowed_bypass
+
+# rp_release_protection_allowed_json — the allowed bypass keys as a JSON array.
+rp_release_protection_allowed_json() {
+  local raw="${GITHUB_REPO_LINT_ALLOWED_BYPASS_ACTORS:-$rp_release_protection_default_allowed_bypass}"
+  raw="${raw//,/ }"
+  rp_runner_jq_n 'repo-practices release-protection allowed bypass actors' -c \
+    --arg raw "$raw" '$raw | split(" ") | map(select(length > 0))'
+}
+
+# rp_release_protection_findings <allowed_json> <rulesets_json> <env_json> <policies_json> <keys_json> <teams_json>
+# Prints one finding per line; nothing when the repository matches the baseline. Pure: no API call.
+#   rulesets_json  array of every ruleset that targets main (an empty array when there is none); the rules
+#                  count as a union and every bypass actor of every ruleset is judged
+#   env_json       the production environment (protection_rules, deployment_branch_policy)
+#   policies_json  array of the environment's custom deployment branch policies ({name, type})
+#   keys_json      array of deploy keys ({title, read_only})
+#   teams_json     array of the teams with access to the repository ({id, slug}), to name a Team bypass actor
+rp_release_protection_findings() {
+  local -r allowed="$1" rulesets="$2" env_json="$3" policies="$4" keys="$5" teams="$6"
+  local jq_program
+  jq_program='
+    # a ruleset with a ref pattern that is not valid cannot be credited with protecting main
+    # (and one that does not apply to refs/heads/main itself earns none either, e.g. one on a default branch
+    # that is not main)
+    def usable: [$rulesets[] | select(((.rp_invalid_patterns // []) | length == 0)
+                                      and (if has("rp_applies_main") then .rp_applies_main else true end))];
+    def has_rule($t): any(usable[]; any(.rules[]?; .type == $t));
+    def slug($a): (($teams | map(select(.id == $a.actor_id)) | first | .slug) // null);
+    def ref($a):
+      if $a.actor_id == null or $a.actor_type == "OrganizationAdmin" then ""
+      elif $a.actor_type == "Team" then (slug($a) // ($a.actor_id | tostring))
+      else ($a.actor_id | tostring) end;
+    def key($a): [$a.actor_type, ref($a), $a.bypass_mode] | map(select(. != "" and . != null)) | join(":");
+    def id_key($a): [$a.actor_type, ($a.actor_id | if . == null then "" else tostring end), $a.bypass_mode]
+                    | map(select(. != "")) | join(":");
+    def allowed_actor($a):
+      (key($a) as $k | id_key($a) as $i
+       | ($allowed | index($k)) != null or ($allowed | index($i)) != null);
+    [ (if ($rulesets | length) == 0 then
+         ["no ruleset targets main (protect-main needs a merge queue, required signatures and pull requests)"]
+       else
+         [ (if has_rule("merge_queue") then empty else "no ruleset on main has a merge queue" end),
+           (if has_rule("required_signatures") then empty else "no ruleset on main requires signed commits" end),
+           (if has_rule("pull_request") then empty else "no ruleset on main requires pull requests" end),
+           (if any(usable[]; any(.rules[]?;
+                  .type == "pull_request" and .parameters.require_code_owner_review == true))
+            then empty
+            else "no ruleset on main requires CODEOWNER review, so a workflow file can change without the owners" end),
+           ($rulesets[] | select((.rp_invalid_patterns // []) | length > 0)
+            | "ruleset \"" + (.name // "unnamed") + "\" has a ref pattern that is not valid ("
+              + (.rp_invalid_patterns | join(", ")) + "), so it was not counted as protecting main"),
+           ($rulesets[] | select(has("bypass_actors") | not)
+            | "ruleset \"" + (.name // "unnamed") + "\" does not show its bypass actors to this token"
+              + " (GitHub returns them only to a caller with write access to the ruleset), so they were not judged"),
+           ($rulesets[] | . as $r | (.bypass_actors // [])[]
+            | select(allowed_actor(.) | not)
+            | "bypass actor " + key(.) + " on ruleset \"" + ($r.name // "unnamed") + "\" is not on the allowed list;"
+              + " remove it, or add it to GITHUB_REPO_LINT_ALLOWED_BYPASS_ACTORS if the owner accepts it") ]
+       end),
+    ([$envj.protection_rules // [] | .[] | select(.type == "required_reviewers")] | length) as $reviewers
+    | (if $reviewers > 0 then [] else ["production environment has no required reviewers rule"] end),
+    ($envj.deployment_branch_policy) as $policy
+    | (if $policy == null then ["production environment deploys from any branch (no deployment branch policy)"]
+       elif $policy.custom_branch_policies == true then
+         ($policies | map(select(.name != "main" or ((.type // "branch") != "branch")))
+          | if length > 0
+            then ["production environment deploys from more than main: " + (map(.name) | join(", "))]
+            else [] end)
+         + (if ($policies | length) == 0
+            then ["production environment has a custom branch policy with no branch"] else [] end)
+       elif $policy.protected_branches == true then
+         ["production environment deploys from every protected branch, not main only"
+          + " (use a custom branch policy for main)"]
+       else ["production environment deploys from any branch (no deployment branch policy)"] end),
+    ($keys | map(select(.read_only != true))
+     | map("deploy key \"" + (.title // "untitled") + "\" can write to the repository"))
+    ] | flatten | .[]'
+  rp_runner_jq_n 'repo-practices release-protection findings' -r \
+    --argjson allowed "$allowed" --argjson rulesets "$rulesets" --argjson envj "$env_json" \
+    --argjson policies "$policies" --argjson keys "$keys" --argjson teams "$teams" \
+    "$jq_program"
+}
+
+# rp_release_protection_list <label> <path> <jq-element-filter>
+# Reads every page of a list endpoint and prints the elements as one JSON array. Returns 2 on a GitHub API error.
+rp_release_protection_list() {
+  local -r label="$1" path="$2" filter="$3"
+  local lines
+
+  lines="$(rp_gh_api_get_json "$label" "$path" --paginate --jq "$filter")" || return 2
+  rp_runner_jq_file "${label} (array)" "$lines" -c -s .
+}
+
+# rp_release_protection_fetch_main_rulesets <slug>
+# Prints a JSON array of the full definition of every active ruleset that targets the default branch or main
+# (any name: a second ruleset, such as "main: pull requests only", can carry its own bypass actors). A ref
+# pattern is matched as an fnmatch glob: an include is read wide (`*` crosses `/`, so a doubtful ruleset is
+# judged rather than missed) and an exclude is read narrow (`*` stays inside one segment, so a doubtful exclude
+# does not hide a ruleset); a bracket class passes through to the regex, and a pattern that is not a valid
+# regex is read as matching in an include and as not matching in an exclude, so it never hides a ruleset.
+# Each ruleset also carries rp_applies_main (an exact match of refs/heads/main), the only thing that credits its
+# rules toward the baseline. Both the default branch (whatever it is
+# called: `~DEFAULT_BRANCH` means that branch) and `main` are judged. Returns 0 (an empty array when none),
+# or 2 on a GitHub API error.
+rp_release_protection_fetch_main_rulesets() {
+  local -r slug="$1"
+  local ids id detail compact default_branch lines=''
+
+  default_branch="$(rp_gh_api_get_json 'repo-practices release-protection default branch' "repos/${slug}" \
+    --jq '.default_branch // "main"')" || return 2
+
+  ids="$(rp_gh_api_get_json 'repo-practices release-protection rulesets' "repos/${slug}/rulesets" \
+    --paginate --jq '.[] | select(.enforcement == "active" and .target == "branch") | .id')" || return 2
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    detail="$(rp_gh_api_get_json "repo-practices release-protection ruleset ${id}" \
+      "repos/${slug}/rulesets/${id}")" || return 2
+    compact="$(rp_runner_jq_file 'repo-practices release-protection compact ruleset' "$detail" -c .)" || return 2
+    lines+="${compact}"$'\n'
+  done <<<"$ids"
+  rp_runner_jq_file 'repo-practices release-protection main rulesets' "$lines" -c -s \
+    --arg dref "refs/heads/${default_branch:-main}" '
+    def re($wide):
+      gsub("(?<c>[.+$()|{}\\\\])"; "\\\(.c)")
+      | gsub("\\[!"; "[^")
+      | gsub("\\?"; if $wide then "." else "\u0003" end)
+      | (if $wide then . else gsub("\\["; "(?!/)[") end)
+      | gsub("\u0003"; "[^/]")
+      | gsub("\\*\\*/"; "\u0002")
+      | gsub("\\*\\*"; "\u0001")
+      | gsub("\\*"; if $wide then ".*" else "[^/]*" end)
+      | gsub("\u0001"; ".*")
+      | gsub("\u0002"; "(.*/)?")
+      | "^" + . + "$";
+    def inc($c): any(.conditions.ref_name.include[]?;
+      . as $p | $p == "~ALL" or ($p == "~DEFAULT_BRANCH" and $c == $dref) or (try ($c | test($p | re(true))) catch true));
+    def exc($c): any(.conditions.ref_name.exclude[]?;
+      . as $p | ($p == "~DEFAULT_BRANCH" and $c == $dref) or (try ($c | test($p | re(false))) catch false));
+    def bad: . as $p | ($p != "~ALL" and $p != "~DEFAULT_BRANCH") and (try ("" | test($p | re(true)) | false) catch true);
+    # exact applicability to refs/heads/main (an fnmatch pathname match, `*` stays inside one segment): only a
+    # ruleset that applies to main is credited with protecting it, the wide match above only chooses what to inspect
+    def applies_main:
+      (any(.conditions.ref_name.include[]?; . as $p | $p == "~ALL"
+             or ($p == "~DEFAULT_BRANCH" and $dref == "refs/heads/main")
+             or (try ("refs/heads/main" | test($p | re(false))) catch false)))
+      and (any(.conditions.ref_name.exclude[]?; . as $p
+             | ($p == "~DEFAULT_BRANCH" and $dref == "refs/heads/main")
+             or (try ("refs/heads/main" | test($p | re(false))) catch false)) | not);
+    (["refs/heads/main", $dref] | unique) as $cands
+    | [.[] | . as $r | select(any($cands[]; . as $c | ($r | inc($c)) and (($r | exc($c)) | not)))
+       | .rp_applies_main = applies_main
+       | .rp_invalid_patterns = [(.conditions.ref_name.include[]?, .conditions.ref_name.exclude[]?) | select(bad)]]' \
+    || return 2
+}
+
+# rp_release_protection_enforced — true when findings (and unreadable answers) are FAILs.
+rp_release_protection_enforced() {
+  [[ "$rp_new_repo" -eq 1 || "${GITHUB_REPO_LINT_RELEASE_PROTECTION_ENFORCE:-0}" == '1' ]]
+}
+
+# rp_release_protection_unreadable <slug> <what>
+# A read that failed (a token without admin cannot list deploy keys, say). A FAIL when the check is enforced,
+# so a repository is never read as clean; during the rollout a WARN, so a token with less access does not turn
+# the whole audit red for a check that is otherwise only a suggestion. A plan limit is a SKIP in both modes.
+# Returns 1 for a FAIL.
+rp_release_protection_unreadable() {
+  local -r slug="$1" what="$2"
+  # GitHub's plan limit (a private repository without GitHub Pro) is "unavailable", never a failure (#889)
+  if rp_last_api_error_is_plan_limit; then
+    rp_log_plan_skip "$slug" 'release protection'
+    return 0
+  fi
+  if rp_release_protection_enforced; then
+    rp_log_gh_api_fail "$slug" "could not read ${what} (release protection)"
+    return 1
+  fi
+  rp_log_warn "${slug}: release protection not judged: could not read ${what}"
+  return 0
+}
+
+# rp_release_protection_report <slug> <message>
+# One finding: a FAIL when the mode enforces the rule, otherwise a SUGGEST. Returns 1 for a FAIL.
+rp_release_protection_report() {
+  local -r slug="$1" message="$2"
+  if rp_release_protection_enforced; then
+    rp_log_fail "${slug}: release protection: ${message}"
+    return 1
+  fi
+  rp_log_suggest "${slug}: release protection: ${message}"
+  return 0
+}
+
+# rp_check_release_protection <slug>
+# 0 = clean, not a deploying repository, or findings reported as suggestions; 1 = a FAIL.
+rp_check_release_protection() {
+  local -r slug="$1"
+  local env_json ruleset_json policies_json keys_json teams_json allowed_json findings finding
+  local env_ec=0 ruleset_ec=0 repo_fail=0 custom_policies env_names
+
+  env_json="$(rp_fetch_environment_protection "$slug" production)" || env_ec=$?
+  if (( env_ec == 1 )); then
+    # A 404 also answers a token that cannot see the environment: only a readable list without it proves absence.
+    env_names="$(rp_release_protection_list 'repo-practices release-protection environments' \
+      "repos/${slug}/environments" '.environments[]?.name')" \
+      || { rp_release_protection_unreadable "$slug" 'the environment list'; return $?; }
+    if rp_runner_jq_file 'repo-practices release-protection env names' "$env_names" -e \
+      'index("production") != null' >/dev/null; then
+      rp_release_protection_unreadable "$slug" 'the production environment'
+      return $?
+    fi
+    return 0
+  fi
+  if (( env_ec != 0 )); then
+    rp_release_protection_unreadable "$slug" 'the production environment'
+    return $?
+  fi
+
+  ruleset_json="$(rp_release_protection_fetch_main_rulesets "$slug")" || ruleset_ec=$?
+  if (( ruleset_ec == 2 )); then
+    rp_release_protection_unreadable "$slug" 'the rulesets'
+    return $?
+  fi
+  if [[ -z "$ruleset_json" ]]; then
+    ruleset_json='[]'
+  fi
+
+  custom_policies="$(rp_runner_jq_file 'repo-practices release-protection custom policies' "$env_json" -r \
+    '.deployment_branch_policy.custom_branch_policies // false')"
+  policies_json='[]'
+  if [[ "$custom_policies" == 'true' ]]; then
+    policies_json="$(rp_release_protection_list 'repo-practices release-protection branch policies' \
+      "repos/${slug}/environments/production/deployment-branch-policies" '.branch_policies[]')" \
+      || { rp_release_protection_unreadable "$slug" 'the production branch policies'; return $?; }
+  fi
+  keys_json="$(rp_release_protection_list 'repo-practices release-protection deploy keys' \
+    "repos/${slug}/keys" '.[] | {title, read_only}')" || {
+    rp_release_protection_unreadable "$slug" 'the deploy keys'
+    return $?
+  }
+  teams_json='[]'
+  if [[ "$ruleset_json" != '[]' ]]; then
+    teams_json="$(rp_release_protection_list 'repo-practices release-protection teams' \
+      "repos/${slug}/teams" '.[] | {id, slug}')" || {
+      if rp_last_api_error_is_plan_limit; then
+        rp_log_plan_skip "$slug" 'release protection'
+        return 0
+      fi
+      rp_log_warn "${slug}: release protection: could not read the repository teams;" \
+        'Team bypass actors are matched by id'
+      teams_json='[]'
+    }
+  fi
+
+  allowed_json="$(rp_release_protection_allowed_json)"
+  findings="$(rp_release_protection_findings "$allowed_json" "$ruleset_json" "$env_json" \
+    "${policies_json:-[]}" "${keys_json:-[]}" "${teams_json:-[]}")" || {
+    rp_log_fail "${slug}: release protection: could not evaluate the baseline (the answers could not be read as JSON)"
+    return 1
+  }
+
+  if [[ -z "$findings" ]]; then
+    rp_log_check_ok "$slug" 'release protection (protect-main, production environment, bypass actors, deploy keys)' \
+      "$(rp_github_url "$slug" '/settings/rules')"
+    return 0
+  fi
+  while IFS= read -r finding; do
+    [[ -n "$finding" ]] || continue
+    rp_release_protection_report "$slug" "$finding" || repo_fail=1
+  done <<<"$findings"
+  return "$repo_fail"
+}
