@@ -30,6 +30,7 @@ run_merge() {
   local -r sequence="$1" merged_at="$2" timeout_min="$3" gh_fail_from="${4:-0}" lookup_burn_sec="${5:-0}"
 
   : >"${work_dir}/gh.log"
+  rm -f "${work_dir}/outage.n" "${work_dir}/outage.since"
   printf 0 >"${work_dir}/merged.n"
   printf 0 >"${work_dir}/removals.n"
   printf 0 >"${work_dir}/gh.n"
@@ -40,10 +41,22 @@ run_merge() {
     repo_name='repository-helpers'
     merge_timeout_min=${timeout_min}
     no_wait_ci=0
+    export CI_RUNNER_RERUN_MAX=2 CI_RUNNER_RERUN_BACKOFF_S=60
     $(awk '/^merge_queue_removed_error\(\) \{/,/^\}/' "${dep_updater}")
     $(awk '/^wait_timeout_error\(\) \{/,/^\}/' "${dep_updater}")
     $(awk '/^dep_updater_now_epoch\(\) \{/,/^\}/' "${dep_updater}")
     $(awk '/^dep_updater_reenqueue_auto_merge\(\) \{/,/^\}/' "${dep_updater}")
+    $(awk '/^merge_queue_runner_not_acquired_error\(\) \{/,/^\}/' "${dep_updater}")
+    $(awk '/^ci_rollup_decimal_or\(\) \{/,/^\}/' "${dep_updater%/*}/lib/ci-check-rollup")
+    # OUTAGE_CALLS limits how many removals are outages (all of them by default); counted in a file (subshells).
+    dep_updater_merge_group_runner_outage() {
+      local n=0
+      [[ -r '${work_dir}/outage.n' ]] && n=\$(<'${work_dir}/outage.n')
+      printf '%s' \"\$(( n + 1 ))\" >'${work_dir}/outage.n'
+      printf '%s\n' \"\$2\" >>'${work_dir}/outage.since'
+      (( n < \${OUTAGE_CALLS:-99} )) || return 1
+      [[ -n \"\${OUTAGE_URL:-}\" ]] && printf '%s' \"\$OUTAGE_URL\"
+    }
     $(awk '/^merge_pr_via_gh_single\(\) \{/,/^\}/' "${dep_updater}")
     log() { printf '%s\n' \"\$*\"; }
     die() { printf 'ERROR: %s\n' \"\$*\"; exit 1; }
@@ -82,6 +95,10 @@ run_merge() {
       n=\$(( \$(cat '${work_dir}/gh.n') + 1 ))
       printf '%s' \"\$n\" >'${work_dir}/gh.n'
       printf 'GH %s\n' \"\$*\" >>'${work_dir}/gh.log'
+      # A re-enqueue request that is slow to answer (every call after the first enqueue).
+      if (( n > 1 )); then
+        printf '%s' \"\$(( \$(cat '${work_dir}/clock') + \${GH_BURN_SEC:-0} ))\" >'${work_dir}/clock'
+      fi
       if (( ${gh_fail_from} > 0 && n >= ${gh_fail_from} )); then
         printf 'gh: boom'
         return 1
@@ -269,6 +286,133 @@ assert_contains "waited= reports total wall-clock time across both attempts" "$o
   "ERROR: WAIT_TIMEOUT merge pr=#7 via=gh waited=1m 30s timeout=1m"
 assert_count_equals "gh enables auto-merge twice" "$(cat "${work_dir}/gh.log")" "GH " 2
 
+printf '\n=== a runner outage in the queue has its own re-enqueue budget ===\n'
+out="$(OUTAGE_URL=https://example.invalid/run/1 run_merge 'none| A|failed_checks B|failed_checks C|failed_checks' 0 3)"
+assert_contains "the first outage removal is re-enqueued" "$out" "reason=runner_not_acquired attempt=1/2"
+assert_contains "the second outage removal is re-enqueued" "$out" "reason=runner_not_acquired attempt=2/2"
+assert_contains "a spent budget is reported as an outage" "$out" \
+  "ERROR: CI_RUNNER_NOT_ACQUIRED pr=#7 repo=the-hcma/repository-helpers reenqueued=2 url=https://example.invalid/run/1"
+assert_contains "the outage is recorded for the batch report" "$out" "RECORDED: CI_RUNNER_NOT_ACQUIRED pr=#7"
+assert_not_contains "an outage is not reported as a queue removal" "$out" "ERROR: MERGE_QUEUE_REMOVED"
+assert_count_equals "gh enables auto-merge three times" "$(cat "${work_dir}/gh.log")" "GH " 3
+
+out="$(OUTAGE_URL=https://example.invalid/run/1 run_merge 'none| A|failed_checks' 0 3 2)"
+assert_contains "a rejected re-enqueue after an outage is reported as failed" "$out" \
+  "ERROR: MERGE_QUEUE_REMOVED pr=#7 repo=the-hcma/repository-helpers reason=failed_checks reenqueued=failed"
+assert_not_contains "a rejected re-enqueue is not reported as a spent budget" "$out" "CI_RUNNER_NOT_ACQUIRED"
+
+out="$(OUTAGE_CALLS=1 OUTAGE_URL=https://example.invalid/run/1 \
+  run_merge 'none| A|failed_checks B|failed_checks C|failed_checks' 0 3)"
+assert_contains "an outage does not spend the re-enqueue kept for other failed checks" "$out" \
+  "NOTE: MERGE_QUEUE_REENQUEUE pr=#7 repo=the-hcma/repository-helpers reason=failed_checks"
+assert_contains "the next real failure ends the wait with that one re-enqueue used" "$out" \
+  "ERROR: MERGE_QUEUE_REMOVED pr=#7 repo=the-hcma/repository-helpers reason=failed_checks reenqueued=1"
+assert_count_equals "gh enables auto-merge for the first enqueue, the outage and the failure" \
+  "$(cat "${work_dir}/gh.log")" "GH " 3
+
+# The synthetic clock starts at 0 and the cutoff allows 120 s of clock difference. The first re-enqueue happens
+# after the removal seen at 30 s and the 60 s backoff, at 90 s.
+assert_equals "each removal is judged from the latest enqueue" \
+  "$(head -n 2 "${work_dir}/outage.since" | tr '\n' ' ')" "-120 -30 "
+
+GH_BURN_SEC=200 OUTAGE_URL=https://example.invalid/run/1 \
+  run_merge 'none| A|failed_checks B|failed_checks' 0 30 >/dev/null
+assert_equals "a slow re-enqueue reply does not move the cutoff past the new queue run" \
+  "$(head -n 2 "${work_dir}/outage.since" | tr '\n' ' ')" "-120 -30 "
+
+printf '\n=== classifying the merge-group run of a removed PR ===\n'
+# The classifier's GitHub reads. The run listing is filtered by --commit, as gh does, and an older gh (OLD_GH)
+# refuses the attempt field. A quoted heredoc keeps the stub readable inside the harness's bash -c string.
+gh_stub="$(cat <<'STUB'
+github_api_exec_with_rate_limit_retry() {
+  local -r all="$*"
+  local sha drop='.'
+  case "$all" in
+    */jobs\?*) [[ -z "${JOBS_UNREADABLE:-}" ]] || return 1; printf '%s' "${FAILED_JOBS:-}" ;;
+    *commits//*) return 1 ;;
+    */check-runs*) printf '%s' "${OTHER_CHECKS:-}" ;;
+    */status\?*) printf '%s' "${OTHER_STATUSES:-}" ;;
+    *.run_attempt*) printf '1' ;;
+    *' --commit '*)
+      if [[ "$all" == *databaseId,attempt* ]]; then
+        [[ -z "${OLD_GH:-}" ]] || return 1
+      else
+        drop='del(.attempt)'
+      fi
+      sha="${all#* --commit }"
+      jq -c --arg sha "${sha%% *}" "[.[] | select(.headSha == \$sha) | ${drop}]" <<<"$RUNS" ;;
+    *) printf '%s' "$RUNS" ;;
+  esac
+}
+STUB
+)"
+readonly gh_stub
+
+# $1 = JSON run list, $2 = run ids that are runner outages.
+classify() {
+  RUNS="$1" OUTAGES=" $2 " timeout 60 bash -c "
+    set -uo pipefail
+    repo_owner='o'
+    repo_name='r'
+    $(awk '/^dep_updater_merge_group_runner_outage\(\) \{/,/^\}/' "${dep_updater}")
+    ${gh_stub}
+    ci_rollup_jq_file() { local json=\"\$2\"; shift 2; jq \"\$@\" <<<\"\$json\"; }
+    ci_run_attempt_runner_never_acquired() { [[ \"\$OUTAGES\" == *\" \$1 \"* ]]; }
+    dep_updater_merge_group_runner_outage 7 \${SINCE:-0} || printf 'no'" 2>&1
+}
+run_row() {
+  printf '{"databaseId":%s,"attempt":1,"status":"%s","conclusion":"%s","headBranch":"gh-readonly-queue/main/pr-%s-ab12","headSha":"%s","createdAt":"2026-12-24T09:00:00Z"}' \
+    "$1" "$2" "$3" "$4" "$5"
+}
+assert_equals "an outage run is named" "$(classify "[$(run_row 2 completed failure 7 s2)]" 2)" \
+  "https://github.com/o/r/actions/runs/2"
+assert_equals "a real failure is not an outage" "$(classify "[$(run_row 2 completed failure 7 s2)]" '')" "no"
+assert_equals "a real failure beside an outage stands" \
+  "$(classify "[$(run_row 2 completed failure 7 s2),$(run_row 3 completed failure 7 s2)]" 2)" "no"
+assert_equals "only the newest merge-group commit counts" \
+  "$(classify "[$(run_row 2 completed failure 7 s1),$(run_row 3 completed failure 7 s2)]" 2)" "no"
+assert_equals "a real failure on an older commit does not hide the newest commit's outage" \
+  "$(classify "[$(run_row 2 completed failure 7 s1),$(run_row 3 completed failure 7 s2)]" 3)" \
+  "https://github.com/o/r/actions/runs/3"
+assert_equals "a run older than this enqueue is not judged" \
+  "$(SINCE=1900000000 classify "[$(run_row 2 completed failure 7 s2)]" 2)" "no"
+assert_equals "a gh without the attempt field still finds the outage" \
+  "$(OLD_GH=1 classify "[$(run_row 2 completed failure 7 s2)]" 2)" "https://github.com/o/r/actions/runs/2"
+assert_equals "another PR's run is ignored" "$(classify "[$(run_row 2 completed failure 71 s2)]" 2)" "no"
+assert_equals "a run still going is not classified" \
+  "$(classify "[$(run_row 2 in_progress '' 7 s2)]" 2)" "no"
+
+for benign in success skipped neutral cancelled; do
+  assert_equals "an outage beside a ${benign} run is still an outage" \
+    "$(classify "[$(run_row 2 completed failure 7 s2),$(run_row 3 completed "$benign" 7 s2)]" 2)" \
+    "https://github.com/o/r/actions/runs/2"
+done
+assert_equals "a cancelled run alone is not an outage" \
+  "$(classify "[$(run_row 2 completed cancelled 7 s2)]" '')" "no"
+outage_rows="[$(run_row 2 completed failure 7 s2)]"
+assert_equals "a failing third-party check beside an outage stands" \
+  "$(OTHER_CHECKS=external-scan classify "$outage_rows" 2)" "no"
+assert_equals "a failing commit status beside an outage stands" \
+  "$(OTHER_STATUSES=ci/external classify "$outage_rows" 2)" "no"
+for concluded in timed_out startup_failure; do
+  assert_equals "a ${concluded} run with no runner is an outage" \
+    "$(classify "[$(run_row 2 completed "$concluded" 7 s2)]" 2)" "https://github.com/o/r/actions/runs/2"
+done
+assert_equals "an action_required run is not an outage" \
+  "$(classify "[$(run_row 2 completed action_required 7 s2)]" '')" "no"
+assert_not_contains "runs of every event on the queue commit are read" \
+  "$(grep -A1 -F '"gh run list queue commit"' "${dep_updater}")" "--event"
+cancelled_rows="[$(run_row 2 completed failure 7 s2),$(run_row 3 completed cancelled 7 s2)]"
+assert_equals "a cancelled run whose jobs cannot be read is not excused" \
+  "$(JOBS_UNREADABLE=1 classify "$cancelled_rows" 2)" "no"
+assert_equals "a cancelled run with a failed job is not excused" \
+  "$(FAILED_JOBS=unit-tests classify "$cancelled_rows" 2)" "no"
+full_page="$(jq -nc '[range(1;201) | {databaseId: ., attempt: 1, status: "completed",
+  conclusion: "failure", headBranch: "gh-readonly-queue/main/pr-7-ab12", headSha: "s2",
+  createdAt: "2026-12-24T09:00:00Z"}]')"
+assert_equals "a full page that may omit runs of the commit is not classified" \
+  "$(classify "$full_page" "$(seq -s ' ' 1 200)")" "no"
+
 printf '\n=== static: default merge timeout clears protect-main 15m check_response_timeout_minutes ===\n'
 assert_contains "default merge_timeout_min is 20 minutes" \
   "$(grep -E '^merge_timeout_min=' "${dep_updater}")" "merge_timeout_min=20"
@@ -286,7 +430,7 @@ assert_contains "cleanup_on_error leaves the PR open for a queue removal" "$clea
   "MERGE_QUEUE_REMOVED*"
 scrape_body="$(awk '/^batch_all_scrape_actionable_from_log\(\) \{/,/^\}/' "${dep_updater}")"
 assert_contains "the batch summary scrapes the removal line" "$scrape_body" \
-  "(WAIT_TIMEOUT|MERGE_QUEUE_REMOVED)"
+  "(WAIT_TIMEOUT|MERGE_QUEUE_REMOVED|CI_RUNNER_NOT_ACQUIRED)"
 lookup_body="$(awk '/^gh_pr_merge_queue_removals\(\) \{/,/^\}/' "${dep_updater}")"
 assert_contains "the lookup goes through the rate-limited gh api executor" "$lookup_body" \
   "dep_runner_gh_stdout \"gh pr merge queue removals\" -- api graphql"

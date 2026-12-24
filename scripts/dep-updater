@@ -366,6 +366,12 @@ merge_queue_removed_error() {
   log "ERROR: MERGE_QUEUE_REMOVED $*"
 }
 
+merge_queue_runner_not_acquired_error() {
+  # An outage, not a CI failure: cleanup_on_error keeps the PR open and the batch summary scrapes this line.
+  record_first_failure "CI_RUNNER_NOT_ACQUIRED $*"
+  log "ERROR: CI_RUNNER_NOT_ACQUIRED $* (merge queue: no runner was acquired; not a CI failure)"
+}
+
 # dep_updater_guard_excluded_paths
 # Refuses to commit a staged file that discovery excludes: a path under a test fixture directory
 # (unless --include-tests or an include-paths rule) or one an exclude-paths rule names (#919).
@@ -11890,6 +11896,80 @@ dep_updater_reenqueue_auto_merge() {
   return "$rc"
 }
 
+# Exit 0, printing the run URL, when the merge-group run that just failed for this PR failed only because no
+# runner was ever acquired (an infrastructure outage, #922). Every workflow run of the newest merge-group commit,
+# whatever its event (a push workflow can run on the queue branch too), is
+# read, and so are the commit's third-party check runs and statuses: one real failure, a run still going, or
+# an unreadable list means "not an outage".
+# <pr> <since-epoch>: only a merge-group run created since this enqueue is judged, so an outage left over from an
+# earlier queue entry is never taken for the reason of the current removal.
+dep_updater_merge_group_runner_outage() {
+  local -r pr_number="$1"
+  local -r since_epoch="${2:-0}"
+  local -r slug="${repo_owner}/${repo_name}"
+  local -r limit=200
+  local runs rows run attempt status conclusion outage_run='' sha other_checks other_statuses failed_jobs
+
+  # Through the shared executor, which caps every attempt: a stalled lookup must not stall the merge wait.
+  # The first listing only finds the newest merge-group commit; the second reads that commit's runs.
+  runs="$(github_api_exec_with_rate_limit_retry "gh run list merge group" -- gh run list --repo "$slug" \
+    --event merge_group --limit "$limit" --json databaseId,headBranch,headSha,createdAt 2>/dev/null)" || return 1
+  [[ -n "$runs" ]] || return 1
+  # shellcheck disable=SC2016 # $pr is a jq variable, expanded by jq and not by bash.
+  sha="$(ci_rollup_jq_file "merge group commit for the PR" "$runs" -r --arg pr "$pr_number" --argjson since "$since_epoch" '
+    [.[]? | select((.headBranch // "") | test("^gh-readonly-queue/.+/pr-" + $pr + "-[0-9a-f]+$"))
+          | select((.createdAt | fromdateiso8601) >= $since)]
+    | max_by(.databaseId) | .headSha // empty')" || return 1
+  [[ -n "$sha" ]] || return 1
+  runs="$(github_api_exec_with_rate_limit_retry "gh run list queue commit" -- gh run list --repo "$slug" \
+    --commit "$sha" --limit "$limit" --json databaseId,attempt,status,conclusion 2>/dev/null)" \
+    || runs="$(github_api_exec_with_rate_limit_retry "gh run list queue commit" -- gh run list --repo "$slug" \
+      --commit "$sha" --limit "$limit" --json databaseId,status,conclusion 2>/dev/null)" || return 1
+  [[ -n "$runs" ]] || return 1
+  # A full page may have left runs out: judge nothing.
+  # shellcheck disable=SC2016 # $limit is a jq variable, expanded by jq and not by bash.
+  rows="$(ci_rollup_jq_file "queue commit runs" "$runs" -r --argjson limit "$limit" '
+    select(length < $limit)
+    | .[] | "\(.databaseId)\t\(.attempt // "-")\t\(.status)\t\(.conclusion // "-")"')" || return 1
+  [[ -n "$rows" ]] || return 1
+  while IFS=$'\t' read -r run attempt status conclusion; do
+    [[ "$status" == 'completed' ]] || return 1
+    case "$conclusion" in
+      success|skipped|neutral) continue ;;
+    esac
+    # gh before 2.46 lists no attempt number: read it from the run.
+    if [[ "$attempt" == '-' ]]; then
+      attempt="$(github_api_exec_with_rate_limit_retry "gh run attempt number" -- gh api \
+        "repos/${slug}/actions/runs/${run}" --jq '.run_attempt // empty' 2>/dev/null)" || return 1
+      [[ "$attempt" =~ ^[0-9]+$ ]] || return 1
+    fi
+    if ci_run_attempt_runner_never_acquired "$run" "$attempt" "$slug"; then
+      outage_run="$run"
+    elif [[ "$conclusion" != 'cancelled' ]]; then
+      return 1
+    else
+      # A cancelled run is harmless only when its jobs can be read and none of them failed.
+      failed_jobs="$(github_api_exec_with_rate_limit_retry "gh cancelled run jobs" -- gh api --paginate \
+        "repos/${slug}/actions/runs/${run}/attempts/${attempt}/jobs?per_page=100" --jq '.jobs[]
+          | select((.conclusion // "") | IN("failure", "timed_out", "startup_failure")) | .name' \
+        2>/dev/null)" || return 1
+      [[ -z "$failed_jobs" ]] || return 1
+    fi
+  done <<<"$rows"
+  [[ -n "$outage_run" ]] || return 1
+  # A failing check outside Actions is a real failure that the workflow runs above do not show.
+  other_checks="$(github_api_exec_with_rate_limit_retry "gh merge group check runs" -- gh api --paginate \
+    "repos/${slug}/commits/${sha}/check-runs?per_page=100" --jq '.check_runs[]
+      | select(.app.slug != "github-actions"
+               and ((.conclusion // "") | IN("failure", "timed_out", "startup_failure", "action_required")))
+      | .name' 2>/dev/null)" || return 1
+  other_statuses="$(github_api_exec_with_rate_limit_retry "gh merge group statuses" -- gh api --paginate \
+    "repos/${slug}/commits/${sha}/status?per_page=100" \
+    --jq '.statuses[] | select(.state == "failure" or .state == "error") | .context' 2>/dev/null)" || return 1
+  [[ -z "$other_checks" && -z "$other_statuses" ]] || return 1
+  printf 'https://github.com/%s/actions/runs/%s' "$slug" "$outage_run"
+}
+
 merge_pr_via_gh_single() {
   local -r pr_num="$1"
   local -r timeout_min="${merge_timeout_min}"
@@ -11898,6 +11978,7 @@ merge_pr_via_gh_single() {
   local merged ci_status merge_out merge_exit elapsed elapsed_fmt
   local merge_branch merge_head
   local queue_info removal_id_before removal_id_now removal_reason reenqueued
+  local enqueued_epoch requeue_epoch outage_url outage_reenqueues=0 outage_max outage_backoff requeue_ok
   local start_epoch deadline now_epoch last_queue_check
 
   merged="$(gh_pr_merged_for_number "$pr_num")"
@@ -11939,7 +12020,10 @@ merge_pr_via_gh_single() {
     removal_id_before="${queue_info%%|*}"
   fi
   reenqueued=0
+  outage_max="$(ci_rollup_decimal_or "${CI_RUNNER_RERUN_MAX:-2}" 2)"
+  outage_backoff="$(ci_rollup_decimal_or "${CI_RUNNER_RERUN_BACKOFF_S:-60}" 60)"
 
+  enqueued_epoch="$(dep_updater_now_epoch)"
   log "Enabling auto-merge for PR #${pr_num} via gh (squash)…"
   merge_out=""
   merge_exit=0
@@ -11985,34 +12069,59 @@ merge_pr_via_gh_single() {
       elif [[ -z "$removal_id_before" ]]; then
         removal_id_before="$removal_id_now"
       elif [[ "$removal_id_now" != "$removal_id_before" ]]; then
-        if [[ "$removal_reason" == 'failed_checks' && "$reenqueued" == '0' ]]; then
-          log "NOTE: MERGE_QUEUE_REENQUEUE pr=#${pr_num} repo=${repo_owner}/${repo_name} reason=${removal_reason}"
+        outage_url=''
+        if [[ "$removal_reason" == 'failed_checks' ]]; then
+          # 120 s of slack for the difference between this host's clock and GitHub's.
+          outage_url="$(dep_updater_merge_group_runner_outage "$pr_num" "$(( enqueued_epoch - 120 ))" || true)"
+        fi
+        # An outage has its own budget and does not spend the single re-enqueue kept for other failed checks.
+        requeue_ok=''
+        if [[ -n "$outage_url" ]] && (( outage_reenqueues < outage_max )); then
+          outage_reenqueues=$(( outage_reenqueues + 1 ))
+          log "NOTE: MERGE_QUEUE_REENQUEUE pr=#${pr_num} repo=${repo_owner}/${repo_name} reason=runner_not_acquired attempt=${outage_reenqueues}/${outage_max} url=${outage_url}"
+          sleep "$(( outage_backoff * outage_reenqueues ))"
+          dep_updater_refresh_app_token 'before the merge-queue re-enqueue'
+          requeue_ok=0
+          # Taken before the request: a slow reply must not put the new queue run before the cutoff.
+          requeue_epoch="$(dep_updater_now_epoch)"
           if dep_updater_reenqueue_auto_merge "$pr_num"; then
-            reenqueued=1
-            removal_id_before="$removal_id_now"
-            # Give the re-enqueued merge-queue run a full merge budget instead of only the time left from the first attempt.
-            now_epoch="$(dep_updater_now_epoch)"
-            deadline=$(( now_epoch + timeout_min * 60 ))
-            last_queue_check=$now_epoch
-          else
-            # Prefer success if the PR merged while the re-enqueue / timeline lookup ran.
-            merged="$(gh_pr_merged_for_number "$pr_num")"
-            if [[ "$merged" == 'true' ]]; then
-              log "PR #${pr_num} merged."
-              return 0
-            fi
-            merge_queue_removed_error \
-              "pr=#${pr_num} repo=${repo_owner}/${repo_name} reason=${removal_reason} reenqueued=failed"
-            return 1
+            requeue_ok=1
           fi
+        elif [[ -z "$outage_url" && "$removal_reason" == 'failed_checks' && "$reenqueued" == '0' ]]; then
+          log "NOTE: MERGE_QUEUE_REENQUEUE pr=#${pr_num} repo=${repo_owner}/${repo_name} reason=${removal_reason}"
+          requeue_ok=0
+          # Taken before the request: a slow reply must not put the new queue run before the cutoff.
+          requeue_epoch="$(dep_updater_now_epoch)"
+          if dep_updater_reenqueue_auto_merge "$pr_num"; then
+            requeue_ok=1
+            reenqueued=1
+          fi
+        fi
+        if [[ "$requeue_ok" == '1' ]]; then
+          removal_id_before="$removal_id_now"
+          # Give the re-enqueued merge-queue run a full merge budget instead of only the time left from the first attempt.
+          now_epoch="$(dep_updater_now_epoch)"
+          deadline=$(( now_epoch + timeout_min * 60 ))
+          last_queue_check=$now_epoch
+          enqueued_epoch=$requeue_epoch
         else
+          # Prefer success if the PR merged while the re-enqueue / timeline lookup ran.
           merged="$(gh_pr_merged_for_number "$pr_num")"
           if [[ "$merged" == 'true' ]]; then
             log "PR #${pr_num} merged."
             return 0
           fi
-          merge_queue_removed_error \
-            "pr=#${pr_num} repo=${repo_owner}/${repo_name} reason=${removal_reason:-unknown} reenqueued=${reenqueued}"
+          # A rejected re-enqueue comes first: the budget was not spent, gh refused.
+          if [[ "$requeue_ok" == '0' ]]; then
+            merge_queue_removed_error \
+              "pr=#${pr_num} repo=${repo_owner}/${repo_name} reason=${removal_reason} reenqueued=failed"
+          elif [[ -n "$outage_url" ]]; then
+            merge_queue_runner_not_acquired_error \
+              "pr=#${pr_num} repo=${repo_owner}/${repo_name} reenqueued=${outage_reenqueues} url=${outage_url}"
+          else
+            merge_queue_removed_error \
+              "pr=#${pr_num} repo=${repo_owner}/${repo_name} reason=${removal_reason:-unknown} reenqueued=${reenqueued}"
+          fi
           return 1
         fi
       fi
@@ -12603,7 +12712,7 @@ batch_all_scrape_actionable_from_log() {
   local -r log_file="$1"
   local line stripped
 
-  line="$(grep -E 'ERROR: (WAIT_TIMEOUT|MERGE_QUEUE_REMOVED) ' "$log_file" 2>/dev/null | tail -n 1 || true)"
+  line="$(grep -E 'ERROR: (WAIT_TIMEOUT|MERGE_QUEUE_REMOVED|CI_RUNNER_NOT_ACQUIRED) ' "$log_file" 2>/dev/null | tail -n 1 || true)"
   if [[ -n "$line" ]]; then
     stripped="${line#*ERROR: }"
     printf '%s' "$stripped"
