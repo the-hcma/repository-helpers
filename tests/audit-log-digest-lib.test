@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Tests for scripts/lib/audit-log-digest (repository-helpers#1049, part 2): sorting audit-log events into the
+# digest groups, the access probe, the fetches and the rendering, against fake API answers.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+lib="${script_dir}/../scripts/lib/audit-log-digest"
+readonly lib
+
+# shellcheck source=tests/lib/test-assert
+source "${script_dir}/lib/test-assert"
+test_init
+
+# Stand-ins for the repo-practices helpers the library calls.
+rp_runner_jq_file() { local f="$2"; shift 2; printf '%s' "$f" | jq "$@"; }
+rp_runner_last_stderr_summary() { printf '%s\n' "$fake_stderr"; }
+fake_stderr=''
+fake_get_ec=0
+fake_get_body=''
+# Calls run inside $(...) subshells, so they are recorded in files, one line per call.
+calls_dir="$(mktemp -d)"
+readonly calls_dir
+trap 'rm -rf "$calls_dir"' EXIT
+rp_gh_api_get_json() {
+  printf '%s\n' "$2" >>"${calls_dir}/paths"
+  printf '%s\n' "${GH_TOKEN:-none}" >>"${calls_dir}/tokens"
+  (( fake_get_ec == 0 )) || return "$fake_get_ec"
+  printf '%s' "$fake_get_body"
+}
+fake_repos='alpha
+beta'
+rp_discover_org_repos() { printf '%s\n' "$fake_repos"; }
+# shellcheck source=scripts/lib/audit-log-digest
+source "$lib"
+
+expect() {
+  local -r label="$1"
+  shift
+  if "$@"; then
+    pass_case "$label"
+  else
+    fail_case "$label"
+  fi
+}
+reset_paths() {
+  : >"${calls_dir}/paths"
+}
+equals() {
+  [[ "$1" == "$2" ]]
+}
+not_contains() {
+  [[ "$1" != *"$2"* ]]
+}
+
+# Window: 2026-12-24 00:00:00 UTC to 2026-12-25 00:00:00 UTC.
+since=1798070400000
+until_ms=1798156800000
+events='[
+ {"@timestamp":1798074000000,"action":"repository_ruleset.update","actor":"alice","repo":"the-hcma/engage","name":"protect-main"},
+ {"@timestamp":1798077600000,"action":"protected_branch.destroy","actor":"bob","repo":"the-hcma/engage","name":"main"},
+ {"@timestamp":1798081200000,"action":"repo.add_deploy_key","actor":"carol","repo":"the-hcma/engage","name":"ci key"},
+ {"@timestamp":1798084800000,"action":"environment.update_protection_rule","actor":"dave","repo":"the-hcma/engage","environment_name":"production"},
+ {"@timestamp":1798088400000,"action":"repo.actions_secret.create","actor":"erin","repo":"the-hcma/engage","name":"TOKEN"},
+ {"@timestamp":1798092000000,"action":"repo.create","actor":"frank","repo":"the-hcma/new"},
+ {"@timestamp":1798000000000,"action":"repository_ruleset.update","actor":"old","repo":"the-hcma/engage","name":"before the window"},
+ {"@timestamp":1798156800000,"action":"repository_ruleset.update","actor":"edge","repo":"the-hcma/engage","name":"at the end"}
+]'
+
+printf '\n=== audit-log-digest: events are sorted into groups, inside the window only ===\n'
+out="$(ald_classify_events "$events" "$since" "$until_ms")"
+assert_contains 'a ruleset change is in the rulesets group' "$out" $'Rulesets and branch protection\t1798074000000\talice\trepository_ruleset.update\tthe-hcma/engage\tprotect-main'
+assert_contains 'a branch protection change is in the rulesets group' "$out" $'Rulesets and branch protection\t1798077600000\tbob\tprotected_branch.destroy'
+assert_contains 'a deploy key change is in the deploy keys group' "$out" $'Deploy keys\t1798081200000\tcarol\trepo.add_deploy_key'
+assert_contains 'an environment protection change names the environment' "$out" $'Environment protection and secrets\t1798084800000\tdave\tenvironment.update_protection_rule\tthe-hcma/engage\tproduction'
+assert_contains 'a repository secret change is in the secrets group' "$out" $'Environment protection and secrets\t1798088400000\terin\trepo.actions_secret.create'
+assert_contains 'an action no group names is counted, not shown' "$out" $'ignored\t1'
+expect 'an event before the window is left out' not_contains "$out" 'before the window'
+expect 'an event at the end of the window is left out (the window is half open)' not_contains "$out" 'at the end'
+first="$(head -1 <<<"$out" | cut -f1)"
+expect 'events are listed oldest first' equals "$first" 'Rulesets and branch protection'
+
+printf '\n=== audit-log-digest: an empty field never shifts the columns ===\n'
+sparse='[{"@timestamp":1798074000000,"action":"repo.add_deploy_key","actor":"carol"}]'
+out="$(ald_classify_events "$sparse" "$since" "$until_ms")"
+assert_contains 'a missing repo and name are shown as a dash' "$out" $'Deploy keys\t1798074000000\tcarol\trepo.add_deploy_key\t-\t-'
+rc=0
+ald_classify_events 'not json' 0 1 >/dev/null 2>&1 || rc=$?
+expect 'bad JSON input is exit 2, never an empty digest' equals "$rc" '2'
+
+printf '\n=== audit-log-digest: times are America/New_York with UTC in parentheses ===\n'
+assert_contains 'a December time is EST' "$(ald_format_time 1798074000000)" 'EST'
+assert_contains 'the UTC time follows in parentheses' "$(ald_format_time 1798074000000)" '(01:00 UTC Dec 24)'
+assert_contains 'the clock is in New York time' "$(ald_format_time 1798074000000)" '8:00 PM EST, Dec 23'
+assert_contains 'a July time is EDT' "$(ald_format_time 1783000000000)" 'EDT'
+
+printf '\n=== audit-log-digest: the access probe says why the audit log cannot be read ===\n'
+unset AUDIT_LOG_DIGEST_TOKEN
+rc=0
+state="$(ald_probe_access the-hcma)" || rc=$?
+expect 'no token is missing-token' equals "$state:$rc" 'missing-token:1'
+expect 'no token makes no API call' test ! -s "${calls_dir}/paths"
+AUDIT_LOG_DIGEST_TOKEN='tok-secret-value'
+fake_get_body='[]'
+rc=0
+state="$(ald_probe_access the-hcma)" || rc=$?
+expect 'a readable audit log is ok' equals "$state:$rc" 'ok:0'
+fake_get_ec=1 fake_stderr='gh: Bad credentials (HTTP 401)'
+rc=0
+state="$(ald_probe_access the-hcma)" || rc=$?
+expect 'a 401 is rejected' equals "$state:$rc" 'rejected:1'
+fake_stderr='gh: Must have admin rights to Repository. (HTTP 403)'
+state="$(ald_probe_access the-hcma)" || true
+expect 'a 403 is forbidden' equals "$state" 'forbidden'
+fake_stderr='gh: Not Found (HTTP 404)'
+state="$(ald_probe_access the-hcma)" || true
+expect 'a 404 is forbidden too, because GitHub hides what a token cannot see' equals "$state" 'forbidden'
+fake_stderr='gh: Bad Gateway (HTTP 502)'
+state="$(ald_probe_access the-hcma)" || true
+expect 'any other failure is error' equals "$state" 'error'
+fake_get_ec=0 fake_get_body='[]'
+: >"${calls_dir}/tokens"
+ald_probe_access the-hcma >/dev/null || true
+expect 'the audit-log call uses the digest token, not the ambient one' equals "$(head -1 "${calls_dir}/tokens")" 'tok-secret-value'
+expect 'the probe never prints the token' not_contains "$(ald_probe_access the-hcma 2>&1)" 'tok-secret-value'
+
+printf '\n=== audit-log-digest: the events are read for the whole window without a server-side action filter ===\n'
+reset_paths
+fake_get_body='{"@timestamp":1798074000000,"action":"repo.create"}
+{"@timestamp":1798077600000,"action":"repository_ruleset.update"}'
+arr="$(ald_fetch_events the-hcma "$since")"
+expect 'two events become one JSON array' equals "$(jq 'length' <<<"$arr")" '2'
+assert_contains 'the events are asked from the day of the window start' "$(head -1 "${calls_dir}/paths")" 'created:%3E%3D2026-12-24'
+expect 'no action: filter is sent (some are rejected by the API)' not_contains "$(head -1 "${calls_dir}/paths")" 'action'
+assert_contains 'every event is asked for, not only web events' "$(head -1 "${calls_dir}/paths")" 'include=all'
+fake_get_ec=1
+rc=0
+ald_fetch_events the-hcma "$since" >/dev/null || rc=$?
+expect 'a failed read is exit 2, never an empty array' equals "$rc" '2'
+fake_get_ec=0
+
+printf '\n=== audit-log-digest: workflow-file commits come from the default branches ===\n'
+reset_paths
+fake_get_body=$'abc1234\talice\tci: pin actions\ndef5678\tbob\tci: add deploy job'
+out="$(ald_fetch_workflow_commits the-hcma "$since" "$until_ms")"
+assert_contains 'a commit row names the repository, sha, author and subject' "$out" $'the-hcma/alpha\tabc1234\talice\tci: pin actions'
+assert_contains 'every repository of the org is read' "$out" $'the-hcma/beta\tdef5678'
+assert_contains 'the commits are limited to the workflows path' "$(head -1 "${calls_dir}/paths")" 'path=.github/workflows'
+assert_contains 'the commits are limited to the window start' "$(head -1 "${calls_dir}/paths")" 'since=2026-12-24T00:00:00Z'
+assert_contains 'the commits are limited to the window end' "$(head -1 "${calls_dir}/paths")" 'until=2026-12-25T00:00:00Z'
+fake_get_ec=1
+out="$(ald_fetch_workflow_commits the-hcma "$since" "$until_ms")"
+assert_contains 'a repository whose commits cannot be read is named, not skipped silently' "$out" $'unreadable\tthe-hcma/alpha'
+fake_get_ec=0
+
+printf '\n=== audit-log-digest: the email section lists every group, even an empty one ===\n'
+classified="$(ald_classify_events "$events" "$since" "$until_ms")"
+workflows=$'the-hcma/alpha\tabc1234\talice\tci: pin actions'
+out="$(ald_render_org the-hcma "$classified" "$workflows")"
+assert_contains 'the org is the section title' "$out" '== the-hcma =='
+assert_contains 'a ruleset change shows who, what and where' "$out" 'alice  repository_ruleset.update  the-hcma/engage  (protect-main)'
+assert_contains 'a time is shown in New York time with UTC' "$out" 'EST, Dec 23 (01:00 UTC Dec 24)'
+assert_contains 'a workflow commit is listed under its group' "$out" 'the-hcma/alpha  abc1234  alice  ci: pin actions'
+assert_contains 'the number of events no group shows is stated' "$out" '1 other audit-log events in the window were not shown'
+assert_contains 'the change count is the five events plus the commit' "$out" 'COUNT=6'
+out="$(ald_render_org the-hcma $'ignored\t0' '')"
+expect 'an empty digest says none in every group' equals "$(grep -c '  none' <<<"$out")" '4'
+assert_contains 'an empty digest counts zero changes' "$out" 'COUNT=0'
+out="$(ald_render_org the-hcma $'ignored\t0' $'unreadable\tthe-hcma/alpha')"
+assert_contains 'an unreadable repository is named in the digest' "$out" 'could not be read for: the-hcma/alpha'
+
+printf '\n=== static: the library has no bare gh call and no server-side action filter ===\n'
+bare_gh="$(grep -nE '(^|[^_[:alnum:]])gh (api|pr|issue)' "$lib" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+expect 'the library makes no bare gh call' test -z "$bare_gh"
+action_filter="$(grep -nE 'audit-log\?[^"]*action[:=]' "$lib" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+expect 'the library sends no action: filter' test -z "$action_filter"
+
+# shellcheck disable=SC2154  # pass and fail are set by test_init
+printf '\n=== summary ===\n%s passed, %s failed\n' "$pass" "$fail"
+(( fail == 0 ))

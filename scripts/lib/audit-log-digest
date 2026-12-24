@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# audit-log-digest — read an org's audit log and default-branch workflow commits, and sort them into the
+# groups an owner wants a daily email about (repository-helpers#1049, part 2).
+#
+# The groups: ruleset and branch-protection changes, deploy key changes, environment protection and secret
+# changes, and workflow-file changes on default branches. The first three come from the org audit log;
+# the last does not: a workflow-file edit is a commit, not an audit-log event, so it is read from the
+# commits of each repository's default branch (`.github/workflows`).
+#
+# The audit log is read with every event of the window and sorted client-side by `action`, never with a server
+# side `action:` filter: some filters (for example `repo.add_deploy_key`, `repo.actions_enabled`) are rejected by
+# the API, and a rejected filter would make a digest that reports "nothing happened". An action the groups do not
+# name is counted and left out, so the email says how many events it did not show.
+#
+# The audit-log API needs a token only an org owner can create (a classic token with `read:audit_log`) on an org
+# of a GitHub Enterprise Cloud plan. The token comes from AUDIT_LOG_DIGEST_TOKEN and is used for the audit-log
+# calls only; it is never printed.
+#
+# Expects `scripts/lib/repo-practices` to be sourced (rp_gh_api_get_json, rp_discover_org_repos, rp_runner_jq_file,
+# rp_runner_last_stderr_summary).
+
+# ald_group_filter: the jq program that turns one audit-log event into its group name, or null when no group
+# names it. One place, so the digest and its tests agree. Names are the section titles of the email.
+# shellcheck disable=SC2016  # a jq program, not a shell string
+ald_group_filter() {
+  cat <<'JQ'
+  def group:
+    (.action // "") as $a
+    | if ($a | test("^(repository_ruleset|protected_branch)\\.")) then "Rulesets and branch protection"
+      elif ($a | test("deploy_key")) then "Deploy keys"
+      elif ($a | test("^environment\\.")) or ($a | test("(actions|dependabot|codespaces)_secret")) then
+        "Environment protection and secrets"
+      else null end;
+JQ
+}
+
+# ald_classify_events <events-json-array> <since-ms> <until-ms>
+# One TSV line per event inside the window that a group names, oldest first:
+# <group> <epoch-ms> <actor> <action> <repo> <detail>   (an empty repo or detail is `-`, so tabs never collapse)
+# Then one `ignored<TAB><count>` line (events of the window no group names). Exit 2 when jq cannot read the input.
+ald_classify_events() {
+  local -r events="$1" since_ms="$2" until_ms="$3"
+  local program
+
+  program="$(ald_group_filter)"
+  program+='
+  [ .[]
+    | select((.["@timestamp"] // .created_at // 0) as $t | $t >= ($since | tonumber) and $t < ($until | tonumber))
+    | . + {g: group} ] as $in
+  | ($in | map(select(.g != null)) | sort_by(.["@timestamp"] // .created_at // 0)
+      | .[]
+      | [ .g, ((.["@timestamp"] // .created_at // 0) | tostring), (.actor // "unknown"), (.action // ""),
+          (.repo // .repository // "-"),
+          (((.name // .ruleset_name // .environment_name // .secret_name // .title // "-") | tostring
+            | gsub("[\\t\\n\\r]"; " ")) | if . == "" then "-" else . end) ]
+      | @tsv),
+    "ignored\t\($in | map(select(.g == null)) | length)"'
+  rp_runner_jq_file 'audit-log-digest classify events' "$events" -r \
+    --arg since "$since_ms" --arg until "$until_ms" "$program" || return 2
+}
+
+# ald_probe_access <org>
+# Prints one word and returns 0 when the audit log is readable: `ok`. Otherwise returns 1 and prints why:
+# `missing-token`, `rejected` (401), `forbidden` (403 or 404: not an org owner's token, no read:audit_log scope,
+# or an org that is not on an Enterprise Cloud plan) or `error`.
+ald_probe_access() {
+  local -r org="$1"
+  local detail ec=0
+
+  if [[ -z "${AUDIT_LOG_DIGEST_TOKEN:-}" ]]; then
+    printf 'missing-token\n'
+    return 1
+  fi
+  GH_TOKEN="$AUDIT_LOG_DIGEST_TOKEN" GITHUB_TOKEN="$AUDIT_LOG_DIGEST_TOKEN" \
+    rp_gh_api_get_json "audit-log-digest probe ${org}" "orgs/${org}/audit-log?per_page=1" >/dev/null || ec=$?
+  if (( ec == 0 )); then
+    printf 'ok\n'
+    return 0
+  fi
+  detail="$(rp_runner_last_stderr_summary || true)"
+  case "$detail" in
+    *401* | *'Bad credentials'*) printf 'rejected\n' ;;
+    *403* | *404* | *'Not Found'*) printf 'forbidden\n' ;;
+    *) printf 'error\n' ;;
+  esac
+  return 1
+}
+
+# ald_fetch_events <org> <since-ms>
+# Prints every audit-log event from the day of <since-ms> on, as one JSON array. The API filters by day, so the
+# window is cut client-side by ald_classify_events. Returns 2 on a GitHub API error.
+ald_fetch_events() {
+  local -r org="$1" since_ms="$2"
+  local day lines
+
+  day="$(date -u -d "@$((since_ms / 1000))" +%Y-%m-%d)" || return 2
+  lines="$(GH_TOKEN="$AUDIT_LOG_DIGEST_TOKEN" GITHUB_TOKEN="$AUDIT_LOG_DIGEST_TOKEN" \
+    rp_gh_api_get_json "audit-log-digest events ${org}" \
+    "orgs/${org}/audit-log?phrase=created:%3E%3D${day}&include=all&per_page=100" \
+    --paginate --jq '.[]')" || return 2
+  rp_runner_jq_file 'audit-log-digest events array' "$lines" -c -s . || return 2
+}
+
+# ald_fetch_workflow_commits <org> <since-ms> <until-ms>
+# One TSV line per commit that touched `.github/workflows` on the default branch of a repository of the org inside
+# the window: <repo> <short sha> <author> <subject>. Repositories whose commits cannot be read are named on
+# `ald_unreadable_repos` lines, `unreadable<TAB><repo>`. Returns 2 when the repository list cannot be read.
+ald_fetch_workflow_commits() {
+  local -r org="$1" since_ms="$2" until_ms="$3"
+  local since until names name rows ec
+
+  since="$(date -u -d "@$((since_ms / 1000))" +%Y-%m-%dT%H:%M:%SZ)" || return 2
+  until="$(date -u -d "@$((until_ms / 1000))" +%Y-%m-%dT%H:%M:%SZ)" || return 2
+  # Private repositories count (a deploy repository usually is one); archived ones take no commits.
+  names="$(rp_include_private=1 rp_exclude_archived=1 rp_discover_org_repos "$org")" || return 2
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    ec=0
+    rows="$(rp_gh_api_get_json "audit-log-digest workflow commits ${org}/${name}" \
+      "repos/${org}/${name}/commits?path=.github/workflows&since=${since}&until=${until}&per_page=100" \
+      --paginate --jq '.[] | [.sha[0:7], (.author.login // .commit.author.name // "unknown"),
+        (.commit.message | split("\n")[0] | gsub("[\\t\\r]"; " "))] | @tsv')" || ec=$?
+    if (( ec != 0 )); then
+      printf 'unreadable\t%s/%s\n' "$org" "$name"
+      continue
+    fi
+    while IFS= read -r row; do
+      [[ -n "$row" ]] || continue
+      printf '%s/%s\t%s\n' "$org" "$name" "$row"
+    done <<<"$rows"
+  done <<<"$names"
+}
+
+# ald_format_time <epoch-ms>
+# `11:42 PM EDT, Oct 17 (03:42 UTC Oct 18)`: America/New_York first, UTC in parentheses.
+ald_format_time() {
+  local -r ms="$1"
+  local -r sec="$((ms / 1000))"
+  local local_text utc_text
+
+  local_text="$(TZ=America/New_York date -d "@${sec}" '+%-I:%M %p %Z, %b %-d')"
+  utc_text="$(date -u -d "@${sec}" '+%H:%M UTC %b %-d')"
+  printf '%s (%s)\n' "$local_text" "$utc_text"
+}
+
+# ald_render_org <org> <classified-lines> <workflow-lines>
+# The email section of one org. Group order is fixed; a group with no entry says so, so an empty section is
+# never mistaken for a missing one. Prints the number of changes on the last line as `COUNT=<n>`.
+ald_render_org() {
+  local -r org="$1" classified="$2" workflows="$3"
+  local group ms actor action repo detail count=0 group_count ignored=0 unreadable=
+  local -a groups=('Rulesets and branch protection' 'Deploy keys' 'Environment protection and secrets')
+  local sha author subject
+
+  printf '== %s ==\n' "$org"
+  for group in "${groups[@]}"; do
+    group_count=0
+    printf '\n%s\n' "$group"
+    while IFS=$'\t' read -r g ms actor action repo detail; do
+      [[ "$g" == "$group" ]] || continue
+      [[ "$repo" == '-' ]] && repo="$org"
+      [[ "$detail" == '-' ]] && detail=''
+      printf '  %s  %s  %s  %s%s\n' "$(ald_format_time "$ms")" "$actor" "$action" "$repo" \
+        "${detail:+  ($detail)}"
+      group_count=$((group_count + 1))
+    done <<<"$classified"
+    (( group_count > 0 )) || printf '  none\n'
+    count=$((count + group_count))
+  done
+  printf '\nWorkflow files on default branches\n'
+  group_count=0
+  while IFS=$'\t' read -r repo sha author subject; do
+    [[ -n "$repo" ]] || continue
+    if [[ "$repo" == unreadable ]]; then
+      unreadable+="${unreadable:+, }${sha}"
+      continue
+    fi
+    printf '  %s  %s  %s  %s\n' "$repo" "$sha" "$author" "$subject"
+    group_count=$((group_count + 1))
+  done <<<"$workflows"
+  (( group_count > 0 )) || printf '  none\n'
+  count=$((count + group_count))
+  while IFS=$'\t' read -r g ms; do
+    [[ "$g" == ignored ]] && ignored="$ms"
+  done <<<"$classified"
+  if [[ -n "$unreadable" ]]; then
+    printf '\nNOTE: workflow commits could not be read for: %s\n' "$unreadable"
+  fi
+  printf '\n%s other audit-log events in the window were not shown\n' "$ignored"
+  printf 'COUNT=%s\n' "$count"
+}

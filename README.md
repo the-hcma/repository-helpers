@@ -18,6 +18,7 @@ Run scripts from a clone of this repo (paths below are relative to the repo root
 | [`github-repo-lint`](#github-repo-lint) | Audit / onboard org repos against practices (merge queue, workflows, …) |
 | [`secret-scan`](#secret-scanning) | Local + CI gitleaks scan for leaked credentials (canonical org helper) |
 | [`secret-audit`](#secret-audit-deep-scan) | TruffleHog deep scan (full git history); intake marker + periodic org sweep |
+| [`audit-log-digest`](#audit-log-digest) | Daily email of org audit-log changes (rulesets, deploy keys, environments, secrets) and workflow-file commits |
 | [`setup-service` / systemd](#systemd--services) | Install and inspect optional daily user services |
 | [`ship-and-review`](#wait-for-agent-review--ship-and-review) | Submit stack → wait for CI → agent review loop |
 | [`start-development` / ship helpers](#development-workflow) | Worktrees, local CI gates, stack submit, CI wait |
@@ -169,6 +170,18 @@ Automation always passes `--no-update` to TruffleHog. Installs must match the pi
 
 Daily timer (optional): `scripts/setup-secret-audit` installs `secret-audit.service` (05:00) running `scripts/secret-audit-batch-run` (org sweep + summary email; finding details stay on the host under `secret-audit-runs/`). The sweep never writes markers, so it leaves local clones clean. Org sweeps skip archived repos; set `SECRET_AUDIT_REPORT_TO` in `~/.config/secret-audit.env` (see `etc/secret-audit.env.example`) or reuse `DEP_UPDATER_REPORT_TO`.
 
+
+### Audit-log digest
+
+`scripts/audit-log-digest` emails one digest a day (repository-helpers#1049, part 2; part 1 is the release-protection check of `github-repo-lint`). It lists, for the last 24 hours (`AUDIT_LOG_DIGEST_WINDOW_H`), the ruleset and branch-protection changes, the deploy key changes and the environment protection and secret changes of the org audit log, and the workflow-file commits on each repository's default branch. A workflow-file edit is a commit, not an audit-log event, so that group is read from the commits of each repository (`.github/workflows`). Every group is listed, with `none` when it is empty, and the number of audit-log events no group shows is stated. Times are America/New_York with UTC in parentheses.
+
+The audit log needs a token only an **org owner** can create: a classic token with the `read:audit_log` scope, on an org of an Enterprise Cloud plan. Put it in `~/.config/audit-log-digest.env` (mode 600) as `AUDIT_LOG_DIGEST_TOKEN` (see `etc/audit-log-digest.env.example`); it is used for the audit-log calls only and is never printed, logged or emailed. The first line of every email says whether the token works: `Audit log access: OK`, or one `ERROR: AUDIT_LOG_TOKEN_MISSING`, `AUDIT_LOG_TOKEN_REJECTED` (401, expired or revoked), `AUDIT_LOG_ACCESS_DENIED` (403 or 404: not an owner's token, a missing scope or a plan without the audit log) or `AUDIT_LOG_READ_FAILED` line naming the fix, so a dead token is never read as a quiet day. In that case the run exits 1, the subject says `FAILED` and the workflow-file commits are still listed. The audit log is read in full for the window and sorted client-side by `action`, never with a server-side `action:` filter, because some filters (for example `repo.add_deploy_key`, `repo.actions_enabled`) are rejected by the API.
+
+```bash
+scripts/audit-log-digest --print                  # sample report, no API call
+scripts/audit-log-digest --org the-hcma --window-hours 48
+scripts/setup-audit-log-digest                    # install the daily 06:00 user timer
+```
 
 ### Development workflow
 
