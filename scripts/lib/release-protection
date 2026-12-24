@@ -1,4 +1,6 @@
 # shellcheck shell=bash
+# shellcheck disable=SC2016  # jq programs use single quotes
+# shellcheck disable=SC2154  # rp_new_repo is set by scripts/lib/repo-practices, which sources this file
 # release-protection — baseline checks for repositories that deploy (repository-helpers#1049, part 1).
 #
 # Sourced by scripts/lib/repo-practices. Do not execute directly.
@@ -33,37 +35,38 @@ rp_release_protection_allowed_json() {
     --arg raw "$raw" '$raw | split(" ") | map(select(length > 0))'
 }
 
-# rp_release_protection_findings <allowed_json> <ruleset_json|null> <env_json> <policies_json> <keys_json> <teams_json>
+# rp_release_protection_findings <allowed_json> <rulesets_json> <env_json> <policies_json> <keys_json> <teams_json>
 # Prints one finding per line; nothing when the repository matches the baseline. Pure: no API call.
-#   ruleset_json   the protect-main ruleset, or the word null when there is none
+#   rulesets_json  array of every ruleset that targets main (an empty array when there is none); the rules
+#                  count as a union and every bypass actor of every ruleset is judged
 #   env_json       the production environment (protection_rules, deployment_branch_policy)
 #   policies_json  array of the environment's custom deployment branch policies ({name, type})
 #   keys_json      array of deploy keys ({title, read_only})
 #   teams_json     array of the teams with access to the repository ({id, slug}), to name a Team bypass actor
 rp_release_protection_findings() {
-  local -r allowed="$1" ruleset="$2" env_json="$3" policies="$4" keys="$5" teams="$6"
+  local -r allowed="$1" rulesets="$2" env_json="$3" policies="$4" keys="$5" teams="$6"
   local jq_program
   jq_program='
-    def has_rule($t): any(.rules[]?; .type == $t);
+    def has_rule($t): any($rulesets[]?; any(.rules[]?; .type == $t));
     def ref($a):
       if $a.actor_type == "Team" then
         (($teams | map(select(.id == $a.actor_id)) | first | .slug) // ($a.actor_id | tostring))
       elif $a.actor_type == "OrganizationAdmin" then ""
       else ($a.actor_id | tostring) end;
     def key($a): [$a.actor_type, ref($a), $a.bypass_mode] | map(select(. != "" and . != null)) | join(":");
-    [ (if $ruleset == null then ["protect-main ruleset is missing (merge queue, required signatures and pull requests)"]
-     else
-       ($ruleset
-        | [ (if has_rule("merge_queue") then empty else "protect-main has no merge queue" end),
-            (if has_rule("required_signatures") then empty else "protect-main does not require signed commits" end),
-            (if has_rule("pull_request") then empty else "protect-main does not require pull requests" end),
-            (if (([.rules[]? | select(.type == "pull_request") | .parameters.require_code_owner_review] | first) == true)
-             then empty
-             else "protect-main does not require CODEOWNER review, so a workflow file can change without the owners" end),
-            (.bypass_actors // [] | .[]
-             | select((key(.)) as $k | ($allowed | index($k)) == null)
-             | "bypass actor " + key(.) + " is not on the allowed list") ])
-     end),
+    [ (if ($rulesets | length) == 0 then ["no ruleset targets main (protect-main needs a merge queue, required signatures and pull requests)"]
+       else
+         [ (if has_rule("merge_queue") then empty else "no ruleset on main has a merge queue" end),
+           (if has_rule("required_signatures") then empty else "no ruleset on main requires signed commits" end),
+           (if has_rule("pull_request") then empty else "no ruleset on main requires pull requests" end),
+           (if any($rulesets[]; any(.rules[]?; .type == "pull_request" and .parameters.require_code_owner_review == true))
+            then empty
+            else "no ruleset on main requires CODEOWNER review, so a workflow file can change without the owners" end),
+           ($rulesets[] | . as $r | (.bypass_actors // [])[]
+            | select((key(.)) as $k | ($allowed | index($k)) == null)
+            | "bypass actor " + key(.) + " on ruleset \"" + ($r.name // "unnamed") + "\" is not on the allowed list;"
+              + " remove it, or add it to GITHUB_REPO_LINT_ALLOWED_BYPASS_ACTORS if the owner accepts it") ]
+       end),
     ([$envj.protection_rules // [] | .[] | select(.type == "required_reviewers")] | length) as $reviewers
     | (if $reviewers > 0 then [] else ["production environment has no required reviewers rule"] end),
     ($envj.deployment_branch_policy) as $policy
@@ -78,9 +81,30 @@ rp_release_protection_findings() {
     ($keys | map(select(.read_only != true)) | map("deploy key \"" + (.title // "untitled") + "\" can write to the repository"))
     ] | flatten | .[]'
   rp_runner_jq_n 'repo-practices release-protection findings' -r \
-    --argjson allowed "$allowed" --argjson ruleset "$ruleset" --argjson envj "$env_json" \
+    --argjson allowed "$allowed" --argjson rulesets "$rulesets" --argjson envj "$env_json" \
     --argjson policies "$policies" --argjson keys "$keys" --argjson teams "$teams" \
     "$jq_program"
+}
+
+# rp_release_protection_fetch_main_rulesets <slug>
+# Prints a JSON array of the full definition of every active ruleset that targets the default branch or main
+# (any name: a second ruleset, such as "main: pull requests only", can carry its own bypass actors).
+# Returns 0 (an empty array when none), or 2 on a GitHub API error.
+rp_release_protection_fetch_main_rulesets() {
+  local -r slug="$1"
+  local ids id detail lines=''
+
+  ids="$(rp_gh_api_get_json 'repo-practices release-protection rulesets' "repos/${slug}/rulesets" \
+    --jq '.[] | select(.enforcement == "active" and .target == "branch") | .id')" || return 2
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    detail="$(rp_gh_api_get_json "repo-practices release-protection ruleset ${id}" \
+      "repos/${slug}/rulesets/${id}")" || return 2
+    lines+="$(rp_runner_jq_file 'repo-practices release-protection compact ruleset' "$detail" -c .)"$'\n'
+  done <<<"$ids"
+  rp_runner_jq_file 'repo-practices release-protection main rulesets' "$lines" -c -s \
+    '[.[] | select(any(.conditions.ref_name.include[]?; . == "~DEFAULT_BRANCH" or . == "~ALL" or . == "refs/heads/main"))
+          | select(any(.conditions.ref_name.exclude[]?; . == "~DEFAULT_BRANCH" or . == "refs/heads/main") | not)]'
 }
 
 # rp_release_protection_report <slug> <message>
@@ -111,17 +135,17 @@ rp_check_release_protection() {
     return 1
   fi
 
-  ruleset_json="$(rp_fetch_protect_main_ruleset "$slug")" || ruleset_ec=$?
+  ruleset_json="$(rp_release_protection_fetch_main_rulesets "$slug")" || ruleset_ec=$?
   if (( ruleset_ec == 2 )); then
     if rp_last_api_error_is_plan_limit; then
       rp_log_plan_skip "$slug" 'release protection'
       return 0
     fi
-    rp_log_gh_api_fail "$slug" 'could not read protect-main (release protection)'
+    rp_log_gh_api_fail "$slug" 'could not read the rulesets (release protection)'
     return 1
   fi
-  if (( ruleset_ec == 1 )) || [[ -z "$ruleset_json" ]]; then
-    ruleset_json='null'
+  if [[ -z "$ruleset_json" ]]; then
+    ruleset_json='[]'
   fi
 
   custom_policies="$(rp_runner_jq_file 'repo-practices release-protection custom policies' "$env_json" -r \
@@ -138,7 +162,7 @@ rp_check_release_protection() {
     return 1
   }
   teams_json='[]'
-  if [[ "$ruleset_json" != 'null' ]]; then
+  if [[ "$ruleset_json" != '[]' ]]; then
     teams_json="$(rp_gh_api_get_json 'repo-practices release-protection teams' \
       "repos/${slug}/teams" --jq '[.[] | {id, slug}]')" || teams_json='[]'
   fi
