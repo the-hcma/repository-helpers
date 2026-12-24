@@ -135,7 +135,7 @@ Prefer the built-in loop (posts a PR comment + emails on timeout give-up):
 - Waiters longer than the harness's background cap must be chunked and re-armed; check the clock when each chunk ends instead of assuming a killed chunk was still waiting.
 - If a wrapper is unavoidable, the exit code of its trailing `echo` is not the loop's exit code; read the result the wrapper recorded for the loop (for example a `loop exit=` line in its log) — no first-party script writes such a line.
 
-**Early complete (nothing outstanding):** after all feedback is addressed (no pending threads, CI green, merge ready), the loop completes as soon as it is **not** waiting on a requested Copilot/Bugbot review and CodeRabbit’s workflow is **not** running. No mandatory idle dwell. `AGENT_REVIEW_CYCLE_TIMEOUT` is retained for compatibility only.
+**Early complete (nothing outstanding):** after all feedback is addressed (no pending threads, CI green, merge ready), the loop completes as soon as any enabled reviewer has delivered a clean review of the head; a requested Copilot/Bugbot review or a running CodeRabbit workflow is **not** waited for. In a repository with agent review disabled, no sign-off is needed. No mandatory idle dwell. `AGENT_REVIEW_CYCLE_TIMEOUT` is retained for compatibility only.
 
 **PR non-convergence cap:** `AGENT_REVIEW_PR_TIMEOUT` (default **12h**) — while review→fix→push cycles keep iterating without reaching early-complete, give up after this wall time (exit **6**).
 
