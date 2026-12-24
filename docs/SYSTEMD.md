@@ -300,7 +300,7 @@ Daily org audit-log digest via `scripts/audit-log-digest` (repository-helpers#10
 ./scripts/setup-audit-log-digest --status
 ```
 
-The service unit has **no `[Install]` section** — only `audit-log-digest.timer` starts it (`OnCalendar=06:00`). A missing or dead token is reported on the first line of the email and fails the run; check it by running `scripts/audit-log-digest` by hand once the token is in place (`--print` makes no API call and does not read the token).
+The service unit has **no `[Install]` section** — only `audit-log-digest.timer` starts it (`OnCalendar=06:00`). A missing or dead token is reported on the first line of the email and fails the run; check it by running `scripts/audit-log-digest` by hand once the token is in place (`--print` makes no API call, so it does not test the token).
 
 ### Status and logs
 
