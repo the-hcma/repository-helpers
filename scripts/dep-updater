@@ -6102,11 +6102,13 @@ npm_pnpm_direct_names() {
 
 # npm_pnpm_lock_update <project_root> [name...]
 # Runs a lockfile-only update in place. Without names pnpm re-resolves everything; with names only those
-# packages. --no-save keeps pnpm from writing a bumped range of a direct dependency into package.json.
+# packages. --no-save keeps pnpm from writing a bumped range of a direct dependency into package.json. pnpm's own
+# minimumReleaseAge check is switched off for this run: it rejects the whole lockfile when any entry is young and
+# would block a CVE fix, so the age gate is applied per row by dep-updater instead.
 npm_pnpm_lock_update() {
   local -r root="$1"
   shift
-  pnpm_in_project "$root" update "$@" --depth Infinity --lockfile-only --no-save
+  pnpm_in_project "$root" update "$@" --depth Infinity --lockfile-only --no-save --config.minimumReleaseAge=0
 }
 
 # npm_pnpm_transitive_diff <project_root> [name...]
@@ -6191,10 +6193,12 @@ npm_audit_transitive() {
   set +e
   raw="$(pnpm_in_project "$scan_root" audit --json 2>/dev/null)"
   set -e
-  [[ -z "$raw" || "$raw" == '{}' || "$raw" == 'null' ]] && return 0
+  # An audit that printed nothing, or not JSON, did not run: that is a failure, not a clean result.
+  [[ -z "$raw" ]] && return 1
+  [[ "$raw" == '{}' || "$raw" == 'null' ]] && return 0
   case "$raw" in
     '{'* | '['*) ;;
-    *) return 0 ;;
+    *) return 1 ;;
   esac
   # shellcheck disable=SC2016  # jq filter uses jq variables, not shell expansion
   dep_runner_jq_with_args --probe "dep-updater npm audit transitive rows" "$raw" -r '
@@ -6206,7 +6210,7 @@ npm_audit_transitive() {
     | . as $a
     | ($a.findings | map(.version) | unique[]) as $v
     | "\($a.module_name) \($v) \($a.patched_versions | ltrimstr(">=") | ltrimstr(">") | split(" ")[0]) \(if (($a.cves // []) | length) > 0 then ($a.cves | join(", ")) else ($a.github_advisory_id // ($a.id | tostring)) end)"
-  ' 2>/dev/null | sort -u || true
+  ' 2>/dev/null | sort -u
 }
 
 # npm_transitive_collect <project_root>
@@ -6227,12 +6231,17 @@ npm_transitive_collect() {
     log "[pnpm] Workspace project: transitive scan skipped (the lockfile covers several manifests)."
     return 0
   fi
+  # The key format of `packages:` (name@version) is the v9 one; an older lockfile writes /name@version.
+  if ! grep -qE "^lockfileVersion: '?9" "${root}/pnpm-lock.yaml"; then
+    log "[pnpm] pnpm-lock.yaml is not lockfile version 9: transitive scan skipped."
+    return 0
+  fi
 
   direct="$(npm_pnpm_direct_names "$root")"
 
   # CVE rows first: they bypass the release-age gate. Every vulnerable copy of a package has to reach its
   # patched version, or the package is held whole (a half-fixed advisory is not reported as fixed).
-  audit_rows="$(npm_audit_transitive "$root")"
+  audit_rows="$(npm_audit_transitive "$root" || true)"
   cve_names=""
   if [[ -n "$audit_rows" ]]; then
     while read -r pkg old fix ids; do
@@ -6298,7 +6307,8 @@ npm_transitive_collect() {
       done <<<"$resolved"
       npm_transitive_audit_lines="${npm_transitive_audit_lines%$'\n'}"
       # One row per package and copy: a copy with several advisories lists every id on its single row.
-      npm_transitive_audit_lines="$(awk '
+      if [[ -n "$npm_transitive_audit_lines" ]]; then
+        npm_transitive_audit_lines="$(awk '
         {
           key = $1 " " $2
           c = $0
@@ -6308,6 +6318,7 @@ npm_transitive_collect() {
         }
         END { for (i = 1; i <= k; i++) { split(order[i], kp, " "); print kp[1], kp[2], new[order[i]], ids[order[i]] } }
       ' <<<"$npm_transitive_audit_lines")"
+      fi
     fi
   fi
 
@@ -6391,6 +6402,13 @@ npm_transitive_apply_lockfile() {
       if grep -qxF -- "${pkg} ${ver}" <<<"$(printf '%s\n' "${lines}"$'\n'"${audit_lines}" | awk '{print $1, $3}')"; then
         continue
       fi
+      # A copy of a selected package that appears without having been scanned (a registry change since the scan)
+      # is a difference from what was reported, whatever its age.
+      if grep -qxF -- "$pkg" <<<"$(printf '%s\n' "${names[@]}")"; then
+        log "[pnpm] ${pkg}@${ver} appeared without being in the scan; skipping transitive updates."
+        rc=1
+        continue
+      fi
       if ! npm_version_meets_minimum_release_age "$pkg" "$ver" "$root"; then
         log "[pnpm] ${pkg}@${ver} would be newly introduced and is too young; skipping transitive updates until it matures."
         rc=2
@@ -6400,7 +6418,11 @@ npm_transitive_apply_lockfile() {
 
   # The audit is the check against the full patched range: no advisory may remain for a package we claim to fix.
   if (( rc == 0 )) && [[ -n "$audit_lines" ]]; then
-    remaining="$(npm_audit_transitive "$root")"
+    remaining=""
+    if ! remaining="$(npm_audit_transitive "$root")"; then
+      log "[pnpm] The audit could not be re-run after the update; skipping transitive updates."
+      rc=1
+    fi
     while read -r pkg _; do
       [[ -z "$pkg" ]] && continue
       if awk -v n="$pkg" '$1 == n { found = 1 } END { exit !found }' <<<"$remaining"; then
@@ -6483,16 +6505,16 @@ npm_transitive_update() {
   fi
 
   npm_root="$(npm_project_root "$worktree_path")"
+  if git -C "$worktree_path" check-ignore -q "$(npm_repo_rel_path pnpm-lock.yaml)" 2>/dev/null; then
+    log "[pnpm] Transitive: pnpm-lock.yaml is not tracked; skipping the PR."
+    return 0
+  fi
   run_command "git worktree" git -C "$worktree_path" checkout -- "$(npm_repo_rel_path pnpm-lock.yaml)" 2>/dev/null || true
   log "[pnpm] Transitive: updating the lockfile only…"
   apply_rc=0
   npm_transitive_apply_lockfile "$npm_root" "$audit_lines" "$lines" || apply_rc=$?
   if (( apply_rc != 0 )); then
     log "[pnpm] Transitive: nothing applied; skipping the PR."
-    return 0
-  fi
-  if git -C "$worktree_path" check-ignore -q "$(npm_repo_rel_path pnpm-lock.yaml)" 2>/dev/null; then
-    log "[pnpm] Transitive: pnpm-lock.yaml is not tracked; skipping the PR."
     return 0
   fi
   run_command "git worktree" git -C "$worktree_path" add "$(npm_repo_rel_path pnpm-lock.yaml)"
