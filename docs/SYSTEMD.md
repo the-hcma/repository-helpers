@@ -300,7 +300,7 @@ Daily org audit-log digest via `scripts/audit-log-digest` (repository-helpers#10
 ./scripts/setup-audit-log-digest --status
 ```
 
-The service unit has **no `[Install]` section** — only `audit-log-digest.timer` starts it (`OnCalendar=*-*-* 11:00:00 UTC`, fixed in UTC so the 24-hour window never gains a gap or overlap when the clocks change). A missing or dead token is reported on the first line of the email and fails the run; check it by running `scripts/audit-log-digest` by hand once the token is in place (`--print` makes no API call, so it does not test the token).
+The service unit has **no `[Install]` section** — only `audit-log-digest.timer` starts it (`OnCalendar=*-*-* 11:00:00 UTC`, fixed in UTC so the 24-hour window never gains a gap or overlap when the clocks change). A missing or dead token is reported on the first line of the email and fails the run; check it by running `scripts/audit-log-digest` by hand once the token is in place (`--print` makes no API call, so it does not test the token). The unit allows 75 minutes (`TimeoutStartSec=75min`), above the shared GitHub executor's longest rate-limit wait of 60 minutes, so a throttled run still ends with its own failure email. The repository listing and commit reads use the host's own `gh` login, not the audit-log token, so that login must see every repository of the org (an org owner's does); a login that sees fewer repositories makes the workflow-file section incomplete without an error.
 
 ### Status and logs
 
