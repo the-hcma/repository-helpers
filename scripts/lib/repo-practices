@@ -1160,11 +1160,150 @@ rp_contents_tree_lookup() {
   return 1
 }
 
+# Pre-PR overlay: GITHUB_REPO_LINT_LOCAL_TREE=<dir> with GITHUB_REPO_LINT_LOCAL_TREE_SLUG=<owner/name> makes the
+# repository-file reads of that one repository (paths, file text, the workflow and systemd listings, the agent-bootstrap
+# symlink probe) come from one committed tree of the checkout instead of the default branch on GitHub, so a branch that
+# adds what the lint requires is judged as it will look once merged (otherwise it can never pass before it merges).
+# GITHUB_REPO_LINT_LOCAL_TREE_REF pins the tree id the caller keyed its pass reuse on (default: the HEAD tree). Git
+# objects are read, never the working tree: an untracked, ignored or uncommitted file does not count. Only reads without
+# an explicit ref are redirected; rulesets, protection and every other API read stay on GitHub.
+rp_local_tree_active() {
+  local -r slug="$1"
+  local -r dir="${GITHUB_REPO_LINT_LOCAL_TREE:-}"
+
+  # Configuration only: once set for this repository the overlay is on, and a tree git cannot read is an error on each
+  # read (exit 2), never a silent fall back to the default branch on GitHub.
+  # GitHub slugs are case-insensitive: the org-wide run takes names in GitHub's case, the clone's origin may differ
+  # --apply-fix reads again after it has changed something and must see the repository as it is then (the same rule as the
+  # contents cache), so the overlay is a read-only audit feature
+  (( ${rp_apply_fix:-0} == 0 )) || return 1
+  [[ -n "$dir" && -n "${GITHUB_REPO_LINT_LOCAL_TREE_SLUG:-}" && "${slug,,}" == "${GITHUB_REPO_LINT_LOCAL_TREE_SLUG,,}" ]]
+}
+
+# rp_local_tree_readable — the pinned tree id resolves to a tree whose objects (trees and blobs) git can all read.
+rp_local_tree_readable() {
+  local objects
+  rp_local_tree_git readable rev-parse --verify --quiet "${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}" >/dev/null || return 1
+  # every object of the tree must exist, not only its root: a missing blob would fail one read deep in the audit, where
+  # handlers made to tolerate GitHub API errors could turn it into a skipped check. --missing=print lists them as "?<id>".
+  objects="$(rp_local_tree_git objects rev-list --objects --missing=print "${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}")" \
+    || return 1
+  [[ "$objects" != '?'* && "$objects" != *$'\n?'* ]]
+}
+
+# rp_local_tree_git <label> <git args…> — one git read of the overlaid checkout, recorded by the runner.
+rp_local_tree_git() {
+  local -r label="$1"
+  shift
+  rp_runner_exec_stdout "repo-practices local tree ${label}" --probe -- git --literal-pathspecs -C "$GITHUB_REPO_LINT_LOCAL_TREE" "$@"
+}
+
+# rp_local_tree_norm <path> — the path as the Contents API resolves it (no leading ./, no empty or . segments, no
+# trailing slash, `..` resolved against the segments before it); exit 1 for an absolute path or one that climbs out of
+# the repository. A name that merely contains two dots (docs/a..b.md) is fine.
+rp_local_tree_norm() {
+  local -a parts=() kept=()
+  local part
+  # a newline would cut the path at `read`, and the overlay would read a different file than the one named
+  [[ -n "$1" && "$1" != /* && "$1" != *$'\n'* ]] || return 1
+  IFS=/ read -r -a parts <<<"$1"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      '' | .) ;;
+      ..)
+        # a parent segment resolves against what came before; climbing out of the repository is refused
+        (( ${#kept[@]} > 0 )) || return 1
+        unset 'kept[${#kept[@]}-1]'
+        ;;
+      *) kept+=("$part") ;;
+    esac
+  done
+  (( ${#kept[@]} > 0 )) || return 1
+  local IFS=/
+  printf '%s' "${kept[*]}"
+}
+
+# rp_local_tree_mode <normalized path> — prints the git mode of the entry (040000 directory, 120000 symlink, 100644 and
+# 100755 files); exit 1 when the path is not in the tree, exit 2 when git itself cannot read the tree.
+rp_local_tree_mode() {
+  local out
+  out="$(rp_local_tree_git mode ls-tree "${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}" -- "$1")" || return 2
+  [[ -n "$out" ]] || return 1
+  printf '%s' "${out%% *}"
+}
+
+# rp_local_tree_has <slug> <path> — 0 when the path exists in the tree (file, symlink or directory), 1 when absent, 2 when
+# git cannot read the tree.
+rp_local_tree_has() {
+  local norm rc=0
+  norm="$(rp_local_tree_norm "$2")" || return 1
+  rp_local_tree_mode "$norm" >/dev/null || rc=$?
+  return "$rc"
+}
+
+# rp_local_tree_text <slug> <path> — the committed text of a file, as the Contents API gives it: an in-repo symlink to a
+# file (or a chain of them, at most 8 hops) reads as that file's text; exit 1 when absent, a directory, a dangling or outside symlink, or empty; exit 2
+# when git itself cannot read the tree (an unreadable pinned id, a corrupt object), like an API error.
+rp_local_tree_text() {
+  local norm mode target dir text size hops=0 rc=0
+  local -r tree="${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}"
+  norm="$(rp_local_tree_norm "$2")" || return 1
+  mode="$(rp_local_tree_mode "$norm")" || return $?
+  # follow a chain of in-repo symlinks (at most 8 hops, like a filesystem's loop guard) to the file they name
+  while [[ "$mode" == 120000 ]]; do
+    (( hops++ < 8 )) || return 1
+    target="$(rp_local_tree_git link show "${tree}:${norm}")" || return 2
+    dir="${norm%/*}"
+    [[ "$dir" == "$norm" ]] && dir=''
+    [[ "$target" == /* ]] && return 1
+    norm="$(rp_local_tree_norm "${dir:+${dir}/}${target}")" || return 1
+    mode="$(rp_local_tree_mode "$norm")" || return $?
+  done
+  [[ "$mode" == 100644 || "$mode" == 100755 ]] || return 1
+  # the exit status separates a failed read (2) from an empty file (1); a file holding only whitespace is not empty (the
+  # Contents API returns it, so the rule validators see and reject it)
+  size="$(rp_local_tree_git size cat-file -s "${tree}:${norm}")" || return 2
+  (( size > 0 )) || return 1
+  text="$(rp_local_tree_git text show "${tree}:${norm}")" || rc=$?
+  (( rc == 0 )) || return 2
+  printf '%s' "$text"
+}
+
+# rp_local_tree_contents_json <slug> <path> — what the callers read of a Contents response: an array of {name,type} for a
+# directory (names as git prints them with core.quotePath=false: a name holding a quote, backslash or tab stays C-quoted), {type:"symlink",target} for a symlink, {type:"file"} for a file. Exit 1
+# when absent.
+rp_local_tree_contents_json() {
+  local norm mode listing target
+  local -r tree="${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}"
+  norm="$(rp_local_tree_norm "$2")" || return 1
+  mode="$(rp_local_tree_mode "$norm")" || return $?
+  case "$mode" in
+    040000)
+      # -z keeps every name literal (no C-quoting of quotes, backslashes, tabs or non-ASCII); the NULs become record
+      # separators (RS, 0x1e) because a command substitution cannot carry them
+      listing="$(runner_sh "repo-practices local tree listing" --probe --stream-stdout -- \
+        "set -o pipefail; command git --literal-pathspecs -C $(printf '%q' "$GITHUB_REPO_LINT_LOCAL_TREE") ls-tree -z $(printf '%q' "$tree") -- $(printf '%q' "${norm}/") | tr '\\0' '\\036'")" || return 2
+      rp_runner_jq_file "repo-practices local tree listing json" "$listing" -c -R -s \
+        'split("\u001e") | map(select(length > 0) | capture("^(?<mode>[0-7]+) (?<kind>[a-z]+) [0-9a-f]+\t(?<name>.*)$"; "s")) | map({name: (.name | split("/") | last), type: (if .kind == "tree" then "dir" elif .mode == "120000" then "symlink" else "file" end)})'
+      ;;
+    120000)
+      target="$(rp_local_tree_git link show "${tree}:${norm}")" || return 2
+      rp_runner_jq_n "repo-practices local tree symlink" -c --arg t "$target" '{type: "symlink", target: $t}'
+      ;;
+    *) printf '{"type":"file"}' ;;
+  esac
+}
+
 # rp_gh_path_check <slug> <path> — see rp_gh_path_check_uncached for the exit codes.
 rp_gh_path_check() {
   local -r slug="$1"
   local -r path="$2"
   local key text_key rc=0 tree_rc=0
+
+  if rp_local_tree_active "$slug"; then
+    rp_local_tree_has "$slug" "$path"
+    return
+  fi
 
   if [[ -z "$rp_contents_cache_dir" ]]; then
     rp_gh_path_check_uncached "$slug" "$path"
@@ -1208,6 +1347,10 @@ rp_fetch_github_text_file() {
   local -r ref="${3:-}"
   local key path_key rc=0 body_file
 
+  if [[ -z "$ref" ]] && rp_local_tree_active "$slug"; then
+    rp_local_tree_text "$slug" "$path"
+    return
+  fi
   if [[ -z "$rp_contents_cache_dir" ]]; then
     rp_fetch_github_text_file_uncached "$slug" "$path" "$ref"
     return
@@ -3376,9 +3519,16 @@ rp_agent_bootstrap_path_is_agents_symlink() {
   while (( attempt <= max_attempts )); do
     exit_code=0
     set +e
-    response="$(rp_runner_gh_api_stream "repo-practices agent-bootstrap symlink probe ${path}" --probe \
-      "repos/${slug}/contents/${path}")"
-    exit_code=$?
+    if rp_local_tree_active "$slug"; then
+      response="$(rp_local_tree_contents_json "$slug" "$path")"
+      exit_code=$?
+      # absent from the committed tree is "not found" (1), like a 404; a git read failure (2) stays an error
+      (( exit_code == 0 )) || { set -e; return "$exit_code"; }
+    else
+      response="$(rp_runner_gh_api_stream "repo-practices agent-bootstrap symlink probe ${path}" --probe \
+        "repos/${slug}/contents/${path}")"
+      exit_code=$?
+    fi
     set -e
     if (( exit_code == 0 )) && [[ -n "$response" ]]; then
       break
@@ -6062,6 +6212,12 @@ rp_resolve_local_repo_dir() {
   local repo_root repo_slug
   local git_exit_code=0
 
+  # Under the overlay the repository's files come from the pinned committed tree, never from a working checkout that an
+  # uncommitted edit can make differ from it: every caller of this resolver then falls through to the overlaid reads.
+  if rp_local_tree_active "$slug"; then
+    return 1
+  fi
+
   repo_root=""
   set +e
   repo_root="$(rp_runner_exec_stdout "repo-practices git rev-parse show-toplevel local" \
@@ -6549,7 +6705,13 @@ rp_gitignore_text_ignores_path() {
     rm -rf "$tmp"
     return 2
   fi
-  rp_git_check_ignore_path "$tmp" "$path"
+  # Under the overlay the verdict depends only on the pinned .gitignore: the host's global excludes (core.excludesFile and
+  # the XDG ignore file) are not part of the pinned tree and not part of the reuse key, so they are switched off here.
+  if rp_local_tree_active "${rp_current_slug:-}"; then
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null XDG_CONFIG_HOME="${tmp}/no-xdg" rp_git_check_ignore_path "$tmp" "$path"
+  else
+    rp_git_check_ignore_path "$tmp" "$path"
+  fi
   rc=$?
   rm -rf "$tmp"
   return "$rc"
@@ -7649,6 +7811,13 @@ rp_fetch_ci_workflow_text() {
   fi
   # The probe just succeeded, so a failing content request is an API error, not an absent file: map it
   # to 2 instead of leaking gh's raw status or an empty text (#800).
+  if rp_local_tree_active "$slug"; then
+    local text_rc=0
+    rp_local_tree_text "$slug" '.github/workflows/ci.yml' || text_rc=$?
+    # an empty committed ci.yml is empty text, as the API gives it; only a git failure is an error
+    (( text_rc == 2 )) && return 2
+    return 0
+  fi
   encoded="$(rp_runner_gh_api_stream "repo-practices ci.yml content" --probe \
     "repos/${slug}/contents/.github/workflows/ci.yml" --jq '.content')" || return 2
   printf '%s' "$encoded" | base64 -d
@@ -8154,10 +8323,18 @@ rp_fetch_workflow_file_names() {
 
   local fetch_exit_code=0
   set +e
-  response="$(rp_runner_gh_api_stream "repo-practices gh list workflows" \
-    "repos/${slug}/contents/.github/workflows")"
-  fetch_exit_code=$?
-  set -e
+  if rp_local_tree_active "$slug"; then
+    response="$(rp_local_tree_contents_json "$slug" '.github/workflows')"
+    fetch_exit_code=$?
+    set -e
+    # absent from the tree (1) is no workflows, like a 404; an unreadable tree (2) is an error, not an empty list
+    (( fetch_exit_code != 2 )) || return 2
+  else
+    response="$(rp_runner_gh_api_stream "repo-practices gh list workflows" \
+      "repos/${slug}/contents/.github/workflows")"
+    fetch_exit_code=$?
+    set -e
+  fi
   if (( fetch_exit_code != 0 )) || [[ -z "$response" ]]; then
     return 0
   fi
@@ -11680,9 +11857,16 @@ rp_fetch_systemd_unit_names() {
   while (( attempt <= max_attempts )); do
     fetch_exit_code=0
     set +e
-    response="$(rp_runner_gh_api_stream "repo-practices gh list systemd units" --probe \
-      "repos/${slug}/contents/etc/systemd")"
-    fetch_exit_code=$?
+    if rp_local_tree_active "$slug"; then
+      response="$(rp_local_tree_contents_json "$slug" 'etc/systemd')"
+      fetch_exit_code=$?
+      # absent from the committed tree is "not found" (1), like a 404; a git read failure (2) stays an error
+      (( fetch_exit_code == 0 )) || { set -e; return "$fetch_exit_code"; }
+    else
+      response="$(rp_runner_gh_api_stream "repo-practices gh list systemd units" --probe \
+        "repos/${slug}/contents/etc/systemd")"
+      fetch_exit_code=$?
+    fi
     set -e
     if (( fetch_exit_code == 0 )) && [[ -n "$response" ]]; then
       break
@@ -13354,6 +13538,14 @@ rp_check_one_repo() {
     return 1
   fi
 
+  # With the pre-PR overlay on for this repository, an unreadable tree fails the repository here, loudly, instead of every
+  # read below judging it as missing files: many callers read the workflow listing through a process substitution, which
+  # cannot carry an error status.
+  if rp_local_tree_active "$slug" && ! rp_local_tree_readable; then
+    rp_log_fail "${slug}: the local tree for the overlay cannot be read (GITHUB_REPO_LINT_LOCAL_TREE_REF=${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD})"
+    return 1
+  fi
+
   # Read-only audits share one cache of contents reads and (lazily) one recursive default-branch tree for
   # existence checks. An --apply-fix run reads again after it has changed something and must see the
   # repository as it is then, so it reads from GitHub every time (#944).
@@ -13543,6 +13735,18 @@ rp_repo_reuse_key() {
     || return 1
   [[ -n "$inputs" ]] || return 1
   local ledger_hash='none' local_ignore='none' local_dir ledger_file
+  # The overlay variables are left out of the env lines: they name a worktree path and a tree id, which differ per run and
+  # would change the key of every other repository in an org-wide sweep. Only the repository the overlay applies to is
+  # keyed on its tree (local_tree below).
+  local reuse_env_lines='' env_line
+  while IFS= read -r env_line; do
+    [[ "$env_line" == GITHUB_REPO_LINT_LOCAL_TREE* ]] || reuse_env_lines+="${env_line}"$'\n'
+  done < <(ppjc_env_lines 'GITHUB_REPO_LINT_*' 'AGENT_REVIEW_*')
+  # the overlay judges the committed tree of its checkout, so a new commit there must not reuse an older pass
+  local local_tree_hash='none'
+  if rp_local_tree_active "$slug"; then
+    local_tree_hash="$(rp_local_tree_git key rev-parse --verify "${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}")" || return 1
+  fi
   ledger_file="$(secret_audit_ledger_path 2>/dev/null)" || ledger_file=''
   # the intake ledger is host state the strict audit judges, and a local clone's .gitignore feeds the ignore probes
   [[ -n "$ledger_file" && -f "$ledger_file" ]] && ledger_hash="$(ppjc_link_content_hash "$ledger_file")"
@@ -13563,7 +13767,7 @@ rp_repo_reuse_key() {
     local_ignore+="+excl:$(ppjc_link_content_hash "$excl_file"):$(ppjc_link_content_hash "$excl_global")"
   fi
   printf '%s\n' "$inputs" | ppjc_key "repo-lint:${slug}" "$helpers_root" "audit" \
-    "ledger=${ledger_hash} local_gitignore=${local_ignore}"$'\n'"merge_only=${rp_merge_only} suggest=${rp_suggest} new_repo=${rp_new_repo} strict=${rp_strict_onboarding} private=${rp_include_private}"$'\n'"signed_commits_enforce=${rp_signed_commits_ci_enforce_existing} tmp_layout_enforce=${rp_tmp_layout_enforce_existing} desloppify_enforce=${rp_desloppify_enforce_existing}"$'\n'"$(ppjc_env_lines 'GITHUB_REPO_LINT_*' 'AGENT_REVIEW_*')"
+    "ledger=${ledger_hash} local_gitignore=${local_ignore} local_tree=${local_tree_hash}"$'\n'"merge_only=${rp_merge_only} suggest=${rp_suggest} new_repo=${rp_new_repo} strict=${rp_strict_onboarding} private=${rp_include_private}"$'\n'"signed_commits_enforce=${rp_signed_commits_ci_enforce_existing} tmp_layout_enforce=${rp_tmp_layout_enforce_existing} desloppify_enforce=${rp_desloppify_enforce_existing}"$'\n'"${reuse_env_lines}"
 }
 
 # rp_check_one_repo_reusing <slug> — audit one repository, reusing its passing result when the audit's inputs are unchanged and
@@ -13571,6 +13775,11 @@ rp_repo_reuse_key() {
 # drops the record. --apply-fix, --dry-run and --print always audit.
 rp_check_one_repo_reusing() {
   local -r slug="$1"
+  # A pass recorded for a tree id says nothing about whether that tree can still be read: check before any cache hit.
+  if rp_local_tree_active "$slug" && ! rp_local_tree_readable; then
+    rp_log_fail "${slug}: the local tree for the overlay cannot be read (GITHUB_REPO_LINT_LOCAL_TREE_REF=${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD})"
+    return 1
+  fi
   # an invalid knob is an error, like GITHUB_REPO_LINT_JOBS (checked here, in the main shell, not in $(...))
   [[ "${GITHUB_REPO_LINT_REUSE_TTL_S:-21600}" =~ ^[0-9]{1,9}$ ]] \
     || rp_die "GITHUB_REPO_LINT_REUSE_TTL_S must be a non-negative integer, got: ${GITHUB_REPO_LINT_REUSE_TTL_S}"

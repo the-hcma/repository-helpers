@@ -719,6 +719,8 @@ prec_org_lint_fingerprint() {
   local -r root="$1"
   local -r org="$2"
   local -r lint_script="$3"
+  # the overlay (repository slug @ pinned tree id) the audit reads this repository's files from; none when absent
+  local -r overlay="${4:-}"
   local tree_listing audit_root audit_roots=("$root") audit_paths untracked_files
 
   audit_paths=(scripts/github-repo-lint scripts/lib/repo-practices scripts/lib/repo-practices-agents
@@ -752,11 +754,11 @@ prec_org_lint_fingerprint() {
   done
   [[ -n "$tree_listing" ]] || return 1
   # the rollout switches the audit reads from its environment change its verdicts without changing a file (#928)
-  printf '%s\n%s\nsigned_commits_enforce=%s tmp_layout_enforce=%s desloppify_enforce=%s\nrelease_protection_enforce=%s allowed_bypass=%s\n' \
+  printf '%s\n%s\nsigned_commits_enforce=%s tmp_layout_enforce=%s desloppify_enforce=%s\nrelease_protection_enforce=%s allowed_bypass=%s\nlocal_tree=%s\n' \
     "$org" "$tree_listing" \
     "${rp_signed_commits_ci_enforce_existing-}" "${rp_tmp_layout_enforce_existing-}" \
     "${rp_desloppify_enforce_existing-}" "${GITHUB_REPO_LINT_RELEASE_PROTECTION_ENFORCE-}" \
-    "${GITHUB_REPO_LINT_ALLOWED_BYPASS_ACTORS-}" | sha256sum | cut -d' ' -f1
+    "${GITHUB_REPO_LINT_ALLOWED_BYPASS_ACTORS-}" "$overlay" | sha256sum | cut -d' ' -f1
 }
 
 # prec_org_lint_cache_ttl — seconds a passing audit stays valid; 0 turns the cache off. Prints nothing and
@@ -845,7 +847,8 @@ prec_org_lint_lock_release() {
 
 prec_run_repo_practices_lint() {
   local -r root="$1"
-  local slug org lint_script trigger lint_exit_code=0 cache_ttl fingerprint=''
+  local slug org lint_script trigger lint_exit_code=0 cache_ttl fingerprint='' local_tree local_objects
+  local -a local_tree_env=()
   local -r org_timeout="${PRE_PR_CHECKS_ORG_LINT_TIMEOUT:-3600}"
   local -r lock_wait="${PRE_PR_CHECKS_ORG_LINT_LOCK_WAIT:-3600}"
 
@@ -871,6 +874,26 @@ prec_run_repo_practices_lint() {
   fi
 
   org="${slug%%/*}"
+  # Both runs judge this repository's files from one committed tree of the checkout (not main on GitHub), so a branch
+  # that adds what the lint requires passes before it merges; the id is pinned here so every read sees the same tree.
+  local_tree_env=()
+  local_tree=''
+  if ! local_tree="$(runner_exec_stdout "prec lint local tree" -- git -C "$root" rev-parse --verify --quiet 'HEAD^{tree}')" \
+    || [[ -z "${local_tree//$'\n'/}" ]]; then
+    # without a pinned tree both runs would silently judge the default branch on GitHub again: that is the gap this closes
+    printf 'ERROR: repo-practices-lint cannot pin the checkout tree (git rev-parse HEAD^{tree} failed in %s)\n' "$root" >&2
+    return 2
+  fi
+  local_tree="${local_tree//$'\n'/}"
+  # every object of the tree must exist before a cached pass (org-wide or per-repo) can stand in for an audit of it
+  local_objects="$(runner_exec_stdout "prec lint local tree objects" -- git -C "$root" rev-list --objects --missing=print "$local_tree")" \
+    || local_objects='?unreadable'
+  if [[ "$local_objects" == '?'* || "$local_objects" == *$'\n?'* ]]; then
+    printf 'ERROR: repo-practices-lint cannot read every object of the checkout tree %s in %s\n' "$local_tree" "$root" >&2
+    return 2
+  fi
+  local_tree_env=(GITHUB_REPO_LINT_LOCAL_TREE="$root" GITHUB_REPO_LINT_LOCAL_TREE_SLUG="$slug"
+    GITHUB_REPO_LINT_LOCAL_TREE_REF="$local_tree")
   if trigger="$(prec_org_wide_lint_trigger "$root")"; then
     if ! cache_ttl="$(prec_org_lint_cache_ttl)"; then
       printf 'ERROR: PRE_PR_CHECKS_ORG_LINT_CACHE_TTL must be a non-negative integer (got: %s)\n' \
@@ -879,7 +902,7 @@ prec_run_repo_practices_lint() {
     fi
     # One audit per host at a time; a waiter re-reads the cache below, so it reuses the pass it waited for.
     prec_org_lint_lock_acquire "$org" "$lock_wait" || return 1
-    if (( cache_ttl > 0 )) && fingerprint="$(prec_org_lint_fingerprint "$root" "$org" "$lint_script")"; then
+    if (( cache_ttl > 0 )) && fingerprint="$(prec_org_lint_fingerprint "$root" "$org" "$lint_script" "${slug}@${local_tree}")"; then
       if prec_org_lint_cache_hit "$fingerprint" "$org"; then
         printf '==> skipped org-wide audit: %s changed, but the audit script, its verdict-deciding\n' "$trigger"
         printf '    libraries and the org-wide templates match a passing run in the last %ss\n' "$cache_ttl"
@@ -890,7 +913,7 @@ prec_run_repo_practices_lint() {
     fi
     printf '==> running org-wide: %s changed (timeout %ss)\n' "$trigger" "$org_timeout"
     run_command "pre-pr org repo-practices lint (${org})" --timeout "$org_timeout" \
-      -- env NO_COLOR=1 GITHUB_REPO_LINT_INTAKE_ADVISORY=1 "$lint_script" \
+      -- env NO_COLOR=1 GITHUB_REPO_LINT_INTAKE_ADVISORY=1 "${local_tree_env[@]}" "$lint_script" \
       --org "$org" --all --strict-onboarding --compact 200>&- || lint_exit_code=$?
     if [[ -n "$fingerprint" ]]; then
       if (( lint_exit_code == 0 )); then
@@ -906,7 +929,7 @@ prec_run_repo_practices_lint() {
 
   printf '==> running per-repo lint only: no org-wide template changed\n'
   run_command "pre-pr repo-practices lint (${slug})" \
-    env NO_COLOR=1 GITHUB_REPO_LINT_INTAKE_ADVISORY=1 "$lint_script" \
+    env NO_COLOR=1 GITHUB_REPO_LINT_INTAKE_ADVISORY=1 "${local_tree_env[@]}" "$lint_script" \
     --repo "$slug" --suggest --strict-onboarding || lint_exit_code=$?
   return "$lint_exit_code"
 }
