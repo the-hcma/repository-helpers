@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # audit-log-digest — daily email digest of the org audit log (repository-helpers#1049, part 2).
 #
-# Reports, for the last AUDIT_LOG_DIGEST_WINDOW_H hours (default 24): ruleset and branch-protection changes,
+# Reports, since the last delivered digest (else for the last AUDIT_LOG_DIGEST_WINDOW_H hours, default 24): ruleset and branch-protection changes,
 # deploy key changes, environment protection and secret changes (from the org audit log) and workflow-file
 # changes on default branches (from the commits of each repository, since the audit log does not record them).
 #
@@ -11,6 +11,11 @@
 # works, so a missing or dead token shows up in the email instead of as a silently empty digest.
 #
 # Reuses ~/.config/dep-updater.env for SMTP unless ~/.config/audit-log-digest.env overrides.
+#
+# The end of each fully read and mailed window is saved, and the next run resumes from it (at most 14 days back).
+# --window-hours is a one-off look-back: it neither reads nor moves that checkpoint.
+#
+# Under a GitHub App secret source (scripts/lib/github-app-auth) the repository reads use the installation token.
 #
 # Usage:
 #   audit-log-digest [--print] [--org ORG] [--window-hours N]
@@ -39,11 +44,17 @@ source "${script_dir}/lib/run-context"
 # shellcheck disable=SC1091  # located at run time from BASH_SOURCE, which shellcheck cannot follow
 source "${script_dir}/lib/runner-bootstrap"
 # shellcheck disable=SC1091  # located at run time from BASH_SOURCE, which shellcheck cannot follow
+source "${script_dir}/lib/github-app-auth"
+# shellcheck disable=SC1091  # located at run time from BASH_SOURCE, which shellcheck cannot follow
 source "${script_dir}/lib/timer-singleton-lock"
 # shellcheck disable=SC1091  # located at run time from BASH_SOURCE, which shellcheck cannot follow
 source "${script_dir}/lib/repo-practices"
 # shellcheck disable=SC1091  # located at run time from BASH_SOURCE, which shellcheck cannot follow
 source "${script_dir}/lib/audit-log-digest"
+# shellcheck disable=SC1091  # located at run time from BASH_SOURCE, which shellcheck cannot follow
+source "${script_dir}/lib/audit-log-digest-window"
+# shellcheck disable=SC1091  # located at run time from BASH_SOURCE, which shellcheck cannot follow
+source "${script_dir}/lib/audit-log-digest-report"
 
 env_file="${AUDIT_LOG_DIGEST_ENV_FILE:-${HOME}/.config/audit-log-digest.env}"
 fallback_env_file="${AUDIT_LOG_DIGEST_FALLBACK_ENV_FILE:-${HOME}/.config/dep-updater.env}"
@@ -52,11 +63,12 @@ lock_file="${AUDIT_LOG_DIGEST_LOCK_FILE:-${HOME}/scratch/repository-helpers/audi
 org="${AUDIT_LOG_DIGEST_ORG:-the-hcma}"
 window_hours="${AUDIT_LOG_DIGEST_WINDOW_H:-24}"
 subject_prefix='[audit-log-digest]'
+explicit_window=0
 print_only=0
 digest_from_header=''
 
 usage() {
-  sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -84,51 +96,9 @@ load_env() {
   subject_prefix="${AUDIT_LOG_DIGEST_SUBJECT_PREFIX:-$subject_prefix}"
 }
 
-apply_mail_defaults() {
-  : "${AUDIT_LOG_DIGEST_REPORT_TO:=${DEP_UPDATER_REPORT_TO:-}}"
-  : "${AUDIT_LOG_DIGEST_REPORT_FROM:=${DEP_UPDATER_REPORT_FROM:-audit-log-digest@example.com}}"
-  : "${AUDIT_LOG_DIGEST_REPORT_REPLY_TO:=${AUDIT_LOG_DIGEST_REPORT_FROM}}"
-  export AUDIT_LOG_DIGEST_REPORT_TO AUDIT_LOG_DIGEST_REPORT_FROM AUDIT_LOG_DIGEST_REPORT_REPLY_TO
-  digest_from_header="$(repo_helpers_email_from_header "$AUDIT_LOG_DIGEST_REPORT_FROM" \
-    "${AUDIT_LOG_DIGEST_REPORT_FROM_NAME:-audit-log-digest}")"
-}
-
-# access_line <state>: the first line of the email, one sentence naming what is wrong and how to fix it.
-access_line() {
-  case "$1" in
-    ok) printf 'Audit log access: OK\n' ;;
-    missing-token)
-      printf 'ERROR: AUDIT_LOG_TOKEN_MISSING the digest has no audit-log section: set AUDIT_LOG_DIGEST_TOKEN in %s (an org owner creates a classic token with read:audit_log)\n' "$env_file"
-      ;;
-    rejected)
-      printf 'ERROR: AUDIT_LOG_TOKEN_REJECTED GitHub answered 401: the token expired or was revoked; an org owner must create a new one\n'
-      ;;
-    forbidden)
-      printf 'ERROR: AUDIT_LOG_ACCESS_DENIED GitHub answered 403/404: the token is not an org owner'\''s with read:audit_log, or the org is not on an Enterprise Cloud plan\n'
-      ;;
-    *)
-      printf 'ERROR: AUDIT_LOG_READ_FAILED the audit log could not be read (a GitHub error, see the log)\n'
-      ;;
-  esac
-}
-
-send_report() {
-  local -r body="$1" status_text="$2"
-
-  if [[ -z "${AUDIT_LOG_DIGEST_REPORT_TO:-}" ]]; then
-    printf 'WARNING: AUDIT_LOG_DIGEST_REPORT_TO unset; skipping email\n' >&2
-    printf '%s\n' "$body"
-    return 0
-  fi
-  repo_helpers_email_write_multipart \
-    "$AUDIT_LOG_DIGEST_REPORT_TO" "$digest_from_header" "$AUDIT_LOG_DIGEST_REPORT_REPLY_TO" \
-    "${subject_prefix} ${status_text}: org=${org}" "$body" 'audit-log-digest' \
-    | repo_helpers_smtp_send "$AUDIT_LOG_DIGEST_REPORT_FROM" "$AUDIT_LOG_DIGEST_REPORT_TO"
-}
-
 main() {
-  local state=0 access='' since_ms until_ms events classified workflows rendered body status_text count
-  local started_at wf_ec=0
+  local state=0 access audit since_ms until_ms classified workflows rendered body status_text count
+  local started_at wf_ec=0 checkpoint_file='' app_auth_ok=1 command_text errors window_text
 
   # The settings file is read first, so an option given on the command line wins over it.
   load_env
@@ -143,6 +113,7 @@ main() {
       --window-hours)
         [[ $# -ge 2 ]] || die '--window-hours needs a value (see --help)'
         window_hours="$2"
+        explicit_window=1
         shift 2
         ;;
       --help | -h) usage; exit 0 ;;
@@ -164,29 +135,25 @@ main() {
 
   started_at="$(runner_exec_stdout 'audit-log-digest started_at' -- date -Is)"
   until_ms="$(( $(date -u +%s) * 1000 ))"
-  since_ms="$(( until_ms - window_hours * 3600 * 1000 ))"
 
-  access="$(ald_probe_access "$org")" || state=1
-  classified=''
-  if (( state == 0 )); then
-    if events="$(ald_fetch_events "$org" "$since_ms")"; then
-      classified="$(ald_classify_events "$events" "$since_ms" "$until_ms")" || { state=1; access=error; }
-    else
-      state=1
-      access=error
-    fi
+  if (( explicit_window == 0 )); then
+    checkpoint_file="${AUDIT_LOG_DIGEST_STATE_FILE:-${HOME}/scratch/repository-helpers/audit-log-digest.${org}.checkpoint}"
   fi
-  workflows="$(ald_fetch_workflow_commits "$org" "$since_ms" "$until_ms")" || wf_ec=$?
-  body="$(access_line "$access")"$'\n'
-  body+="Window: last ${window_hours} hours, $(ald_format_time "$since_ms") to $(ald_format_time "$until_ms")"$'\n'
-  if (( wf_ec != 0 )); then
-    state=1
-    body+="ERROR: WORKFLOW_COMMITS_UNREADABLE the repositories of ${org} could not be listed"$'\n'
-  fi
-  if grep -q '^unreadable'$'\t' <<<"$workflows"; then
-    state=1
-    body+="ERROR: WORKFLOW_COMMITS_UNREADABLE some repositories of ${org} could not be read (named below)"$'\n'
-  fi
+  IFS=$'\t' read -r since_ms window_text < <(ald_window "$checkpoint_file" "$until_ms" "$window_hours")
+
+  # After the lock, so an overlapping run never reaches the credential services. The audit-log calls pass their own
+  # token, so they work either way; a failed activation never falls back to the host's gh login.
+  github_app_auth_activate audit-log-digest || app_auth_ok=0
+
+  audit="$(ald_collect_audit "$org" "$since_ms" "$until_ms")" || state=1
+  access="${audit%%$'\n'*}"
+  classified="${audit#"$access"}"
+  classified="${classified#$'\n'}"
+  workflows="$(ald_workflow_section "$org" "$since_ms" "$until_ms" "$app_auth_ok")" || wf_ec=$?
+  body="$(ald_access_line "$access" "$env_file")"$'\n'
+  body+="Window: ${window_text}, $(ald_format_time "$since_ms") to $(ald_format_time "$until_ms")"$'\n'
+  errors="$(ald_workflow_errors "$org" "$wf_ec" "$workflows")" || state=1
+  body+="${errors:+${errors}$'\n'}"
   body+=$'\n'
 
   # Whatever was read is listed: a failed audit-log read leaves `classified` empty, and a failed repository
@@ -195,16 +162,18 @@ main() {
   count="$(sed -n 's/^COUNT=//p' <<<"$rendered")"
   body+="$(grep -v '^COUNT=' <<<"$rendered")"$'\n\n'
   body+="Started: ${started_at}"$'\n'
-  body+="Command: ${BASH_SOURCE[0]} --org ${org} --window-hours ${window_hours}"$'\n'
-
-  if (( state != 0 )); then
-    status_text='FAILED'
-  elif [[ "${count:-0}" == 0 ]]; then
-    status_text='no changes'
-  else
-    status_text="${count} changes"
+  command_text="${BASH_SOURCE[0]} --org ${org}"
+  if (( explicit_window == 1 )); then
+    command_text+=" --window-hours ${window_hours}"
   fi
-  send_report "$body" "$status_text"
+  body+="Command: ${command_text}"$'\n'
+
+  status_text="$(ald_status_text "$state" "${count:-0}")"
+  send_report "$body" "${subject_prefix} ${status_text}: org=${org}"
+  # Only a fully read window that was mailed moves the checkpoint (a failed send has already exited).
+  if (( state == 0 )) && [[ -n "$checkpoint_file" && -n "${AUDIT_LOG_DIGEST_REPORT_TO:-}" ]]; then
+    ald_write_checkpoint "$checkpoint_file" "$until_ms"
+  fi
   exit "$state"
 }
 

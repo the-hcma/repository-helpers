@@ -134,23 +134,61 @@ ald_commit_filter() {
 JQ
 }
 
+# ald_check_repo_coverage <org> <listed-count>
+# Prints nothing when the listing is known to cover the org, else one `incomplete<TAB><reason>` line. A login that
+# cannot see some private repositories gets a successful but shorter list, so the count is compared to the org's
+# own. An App installation is complete only when it is this org's and is installed on all its repositories.
+ald_check_repo_coverage() {
+  local -r org="$1" listed="$2"
+  local expected scope selection='' total='' owner=''
+
+  if [[ "${GITHUB_APP_AUTH_ACTIVE:-0}" == '1' ]]; then
+    scope="$(rp_gh_api_get_json "audit-log-digest installation scope" 'installation/repositories?per_page=1' \
+      --jq '[.repository_selection // "", (.total_count // "" | tostring), .repositories[0].owner.login // ""] | join("|")')" \
+      || { ald_log_api_error 'installation scope read'; scope=''; }
+    IFS='|' read -r selection total owner <<<"$scope" || true
+    if [[ "$selection" != 'all' || "${owner,,}" != "${org,,}" ]]; then
+      printf 'incomplete\tthe GitHub App installation is not known to cover all repositories of %s\n' "$org"
+    elif [[ ! "$total" =~ ^[0-9]+$ ]] || (( listed < total )); then
+      printf 'incomplete\tthe listing has %s repositories, the installation %s\n' "$listed" "${total:-an unknown number}"
+    fi
+    return 0
+  fi
+  expected="$(rp_gh_api_get_json "audit-log-digest repository count ${org}" "orgs/${org}" \
+    --jq 'if (.public_repos | type) == "number" and (.total_private_repos | type) == "number"
+      then .public_repos + .total_private_repos else "" end')" \
+    || { ald_log_api_error "repository count for ${org}"; expected=''; }
+  if [[ ! "$expected" =~ ^[0-9]+$ ]]; then
+    printf 'incomplete\tthis gh login cannot read how many repositories %s has\n' "$org"
+  elif (( listed < expected )); then
+    printf 'incomplete\tthis gh login sees %s of %s repositories\n' "$listed" "$expected"
+  fi
+}
+
 # ald_fetch_workflow_commits <org> <since-ms> <until-ms>
 # One TSV line per commit that touched `.github/workflows` on the default branch of a repository of the org inside
 # the window: <repo> <short sha> <author> <subject>. Known limit: the commits API filters by commit date, not by
 # when a commit reached the branch, and `path=` simplifies history like `git log -- <path>`, so a merge that brings
 # in workflow commits dated before the window, or a push of an old-dated commit, may be missing from the digest.
 # An empty repository (HTTP 409) has no commits and is skipped. Repositories whose commits cannot be read are
-# named on `unreadable<TAB><org>/<repo>` lines. Returns 2 when the repository list cannot be read.
+# named on `unreadable<TAB><org>/<repo>` lines, and a listing that may not cover the org gives an
+# `incomplete<TAB><reason>` line. Returns 2 when the repository list cannot be read.
 ald_fetch_workflow_commits() {
   local -r org="$1" since_ms="$2" until_ms="$3"
-  local since until names name rows row ec
+  local since until names name rows row ec listed=0
 
   since="$(date -u -d "@$((since_ms / 1000))" +%Y-%m-%dT%H:%M:%SZ)" || return 2
   until="$(date -u -d "@$((until_ms / 1000))" +%Y-%m-%dT%H:%M:%SZ)" || return 2
   # Private repositories count (a deploy repository usually is one), and so do archived ones: a workflow changed and
   # the repository archived before the run still has commits in the window. The listing uses the ambient `gh`
-  # credential, which must see every repository of the org (an org owner's login does).
+  # credential (or the App installation token), and ald_check_repo_coverage says when it may be partial.
   names="$(rp_include_private=1 rp_discover_org_repos "$org")" || { ald_log_api_error "repository listing for ${org}"; return 2; }
+  while IFS= read -r name; do
+    if [[ -n "$name" ]]; then
+      listed=$((listed + 1))
+    fi
+  done <<<"$names"
+  ald_check_repo_coverage "$org" "$listed"
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
     ec=0
@@ -171,6 +209,37 @@ ald_fetch_workflow_commits() {
       printf '%s/%s\t%s\n' "$org" "$name" "$row"
     done <<<"$rows"
   done <<<"$names"
+}
+
+# ald_collect_audit <org> <since-ms> <until-ms>
+# Reads and sorts the audit log. Prints the access word on the first line (the probe's, or `error`), then the
+# classified lines when the read worked. Returns 1 when the audit-log section could not be read.
+ald_collect_audit() {
+  local -r org="$1" since_ms="$2" until_ms="$3"
+  local access events classified
+
+  if ! access="$(ald_probe_access "$org")"; then
+    printf '%s\n' "$access"
+    return 1
+  fi
+  if events="$(ald_fetch_events "$org" "$since_ms")" \
+    && classified="$(ald_classify_events "$events" "$since_ms" "$until_ms")"; then
+    printf '%s\n%s\n' "$access" "$classified"
+    return 0
+  fi
+  printf 'error\n'
+  return 1
+}
+
+# ald_workflow_section <org> <since-ms> <until-ms> <app-auth-ok 0|1>
+# The workflow-commit lines, or one `not-read` line when the App identity is not available. The audit-log reads can
+# outlast a one-hour installation token (rate-limit waits), so it is renewed before the repository reads.
+ald_workflow_section() {
+  if (( $4 == 1 )) && github_app_auth_refresh >&2; then
+    ald_fetch_workflow_commits "$1" "$2" "$3"
+    return
+  fi
+  printf 'not-read\t-\n'
 }
 
 # ald_format_time <epoch-ms>
@@ -194,7 +263,7 @@ ald_render_org() {
   local -r org="$1" classified="$2" workflows="$3" audit_state="${4:-ok}"
   local group g ms actor action repo detail count=0 group_count ignored=0 unreadable=
   local -a groups=('Rulesets and branch protection' 'Deploy keys' 'Environment protection and secrets')
-  local sha author subject
+  local sha author subject incomplete='' workflows_read=1
 
   printf '== %s ==\n' "$org"
   for group in "${groups[@]}"; do
@@ -223,11 +292,26 @@ ald_render_org() {
       unreadable+="${unreadable:+, }${sha}"
       continue
     fi
+    if [[ "$repo" == incomplete ]]; then
+      incomplete="$sha"
+      continue
+    fi
+    if [[ "$repo" == not-read ]]; then
+      workflows_read=0
+      continue
+    fi
     printf '  %s  %s  %s  %s\n' "$repo" "$sha" "$author" "$subject"
     group_count=$((group_count + 1))
   done <<<"$workflows"
-  (( group_count > 0 )) || printf '  none\n'
+  if (( workflows_read == 0 )); then
+    printf '  not read (see the ERROR line at the top)\n'
+  elif (( group_count == 0 )); then
+    printf '  none\n'
+  fi
   count=$((count + group_count))
+  if [[ -n "$incomplete" ]]; then
+    printf '\nNOTE: this section may be incomplete: %s\n' "$incomplete"
+  fi
   while IFS=$'\t' read -r g ms; do
     [[ "$g" == ignored ]] && ignored="$ms"
   done <<<"$classified"
