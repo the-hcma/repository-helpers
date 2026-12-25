@@ -7,8 +7,9 @@ This repository ships systemd user services for daily repository maintenance:
 | `dep-updater.service` | `scripts/dep-updater-batch-run` | 03:00 daily | Dependency update run results |
 | `github-repo-lint.service` | `scripts/github-repo-lint` | 04:00 daily | Repository-practices compliance |
 | `secret-audit.service` | `scripts/secret-audit-batch-run` | 05:00 daily | TruffleHog org deep-scan results |
+| `audit-log-digest.service` | `scripts/audit-log-digest` | 11:00 UTC daily | Org audit-log changes and workflow-file commits |
 
-All three are oneshot services installed under `~/.config/systemd/user/`, with logs under `~/scratch/repository-helpers/`.
+All four are oneshot services installed under `~/.config/systemd/user/`, with logs under `~/scratch/repository-helpers/`.
 
 ### Timer oneshot conventions
 
@@ -24,6 +25,7 @@ Every timer-driven oneshot in this repository follows the same pattern:
 | `dep-updater.service` | `~/scratch/repository-helpers/dep-updater-batch.lock` |
 | `github-repo-lint.service` | `~/scratch/repository-helpers/github-repo-lint.lock` |
 | `secret-audit.service` | `~/scratch/repository-helpers/secret-audit-batch.lock` |
+| `audit-log-digest.service` | `~/scratch/repository-helpers/audit-log-digest.lock` |
 
 New timer oneshots must use both conventions.
 
@@ -285,4 +287,25 @@ The service unit has **no `[Install]` section** — only `secret-audit.timer` st
 systemctl --user status secret-audit.service
 systemctl --user list-timers secret-audit.timer
 tail --follow=name --retry ~/scratch/repository-helpers/secret-audit-batch.log
+```
+
+## Audit-log digest
+
+Daily org audit-log digest via `scripts/audit-log-digest` (repository-helpers#1049, part 2). It needs `AUDIT_LOG_DIGEST_TOKEN` (an org owner's classic token with `read:audit_log`) in `~/.config/audit-log-digest.env`; see the README section for what the email contains.
+
+### Install
+
+```bash
+./scripts/setup-audit-log-digest
+./scripts/setup-audit-log-digest --status
+```
+
+The service unit has **no `[Install]` section** — only `audit-log-digest.timer` starts it (`OnCalendar=*-*-* 11:00:00 UTC`, fixed in UTC so the 24-hour window never gains a gap or overlap when the clocks change). A missing or dead token is reported on the first line of the email and fails the run; check it by running `scripts/audit-log-digest` by hand once the token is in place (`--print` makes no API call, so it does not test the token). The unit allows 75 minutes (`TimeoutStartSec=75min`), above the shared GitHub executor's longest rate-limit wait of 60 minutes, so a throttled run still ends with its own failure email. The repository listing and commit reads use the host's own `gh` login, not the audit-log token, so that login must see every repository of the org (an org owner's does); a login that sees fewer repositories makes the workflow-file section incomplete without an error.
+
+### Status and logs
+
+```bash
+systemctl --user status audit-log-digest.service
+systemctl --user list-timers audit-log-digest.timer
+tail --follow=name --retry ~/scratch/repository-helpers/audit-log-digest.log
 ```

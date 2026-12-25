@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+# Tests for scripts/audit-log-digest (repository-helpers#1049, part 2): the whole job against a mock `gh` and a
+# mail breadcrumb. The library is covered by tests/audit-log-digest-lib.test.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck source=tests/lib/test-assert
+source "${script_dir}/lib/test-assert"
+test_init
+
+script="${script_dir}/../scripts/audit-log-digest"
+setup_wrapper="${script_dir}/../scripts/setup-audit-log-digest"
+unit="${script_dir}/../etc/systemd/audit-log-digest.service"
+timer="${script_dir}/../etc/systemd/audit-log-digest.timer"
+env_example="${script_dir}/../etc/audit-log-digest.env.example"
+readonly script setup_wrapper unit timer env_example
+
+expect() {
+  local -r label="$1"
+  shift
+  if "$@"; then
+    pass_case "$label"
+  else
+    fail_case "$label"
+  fi
+}
+equals() {
+  [[ "$1" == "$2" ]]
+}
+not_contains() {
+  [[ "$1" != *"$2"* ]]
+}
+
+# write_home <dir> [<token>]: a throwaway HOME with SMTP and recipient settings, and optionally the token.
+write_home() {
+  local -r dir="$1" token="${2:-}"
+  mkdir -p "${dir}/.config" "${dir}/scratch/repository-helpers" "${dir}/bin"
+  cat >"${dir}/.config/dep-updater.env" <<'EOF'
+DEP_UPDATER_SMTP_HOST=smtp.test
+DEP_UPDATER_REPORT_TO=owner@example.com
+DEP_UPDATER_REPORT_FROM=audit-log-digest@example.com
+EOF
+  if [[ -n "$token" ]]; then
+    printf 'AUDIT_LOG_DIGEST_TOKEN=%s\n' "$token" >"${dir}/.config/audit-log-digest.env"
+  fi
+}
+
+# write_mock_gh <dir> <audit-log-mode> [repos]: audit-log-mode is ok | readfail | 401 | 403 | 502; repos is ok (default) | fail | commitfail.
+write_mock_gh() {
+  local -r dir="$1" mode="$2" repos="${3:-ok}"
+  cat >"${dir}/bin/gh" <<MOCK
+#!/usr/bin/env bash
+set -euo pipefail
+args="\$*"
+printf '%s | token=%s ald=%s\n' "\$args" "\${GH_TOKEN:-none}" "\${AUDIT_LOG_DIGEST_TOKEN:-none}" >>"${dir}/gh.calls"
+if [[ "\$args" == *'/audit-log'* ]]; then
+  case '${mode}' in
+    ok)
+      if [[ "\$args" == *'per_page=1'* && "\$args" != *'phrase='* ]]; then
+        printf '[]\n'
+      else
+        now_ms=\$(( \$(date -u +%s) * 1000 ))
+        printf '{"@timestamp":%s,"action":"repository_ruleset.update","actor":"alice","repo":"the-hcma/app","name":"protect-main"}\n' "\$(( now_ms - 3600000 ))"
+        printf '{"@timestamp":%s,"action":"repo.add_deploy_key","actor":"bob","repo":"the-hcma/app","name":"ci key"}\n' "\$(( now_ms - 7200000 ))"
+      fi
+      exit 0
+      ;;
+    readfail)
+      if [[ "\$args" == *'phrase='* ]]; then printf 'gh: Bad Gateway (HTTP 502)\n' >&2; exit 1; fi
+      printf '[]\n'
+      exit 0
+      ;;
+    badevents)
+      if [[ "\$args" == *'phrase='* ]]; then printf '123\n'; else printf '[]\n'; fi
+      exit 0
+      ;;
+    401) printf 'gh: Bad credentials (HTTP 401)\n' >&2; exit 1 ;;
+    403) printf 'gh: Must be an org owner (HTTP 403)\n' >&2; exit 1 ;;
+    *) printf 'gh: Bad Gateway (HTTP 502)\n' >&2; exit 1 ;;
+  esac
+fi
+if [[ "\$args" == *'orgs/'*'/repos'* ]]; then
+  [[ '${repos}' != fail ]] || { printf 'gh: Bad Gateway (HTTP 502)\n' >&2; exit 1; }
+  printf 'app\n'
+  exit 0
+fi
+if [[ "\$args" == *'/commits'* ]]; then
+  if [[ '${repos}' == commitfail ]]; then printf 'gh: Bad Gateway (HTTP 502)\n' >&2; exit 1; fi
+  printf 'abc1234\talice\tci: pin actions\n'
+  exit 0
+fi
+printf 'unexpected gh call: %s\n' "\$args" >&2
+exit 1
+MOCK
+  chmod +x "${dir}/bin/gh"
+}
+
+# run_digest <dir> [<args>...]: runs the job with the throwaway HOME, prints nothing, returns its exit status.
+run_digest() {
+  local -r dir="$1"
+  shift
+  # A subshell, so the settings of the caller's own environment never leak into a fixture: every digest setting
+  # (the token, the recipient, the settings-file selectors) is unset, and only the fixture's own files are read.
+  (
+    local var
+    while IFS= read -r var; do
+      unset "$var"
+    done < <(compgen -e | grep -E '^(AUDIT_LOG_DIGEST_|DEP_UPDATER_(SMTP|REPORT))')
+    RP_GH_API_RETRY_SLEEP_SECS=0 RP_GH_API_MAX_ATTEMPTS=1 HOME="$dir" PATH="${dir}/bin:${PATH}" REPO_HELPERS_TEST_MODE=1 \
+      REPO_HELPERS_SMTP_BREADCRUMB="${dir}/smtp.out" \
+      AUDIT_LOG_DIGEST_LOG="${dir}/scratch/repository-helpers/audit-log-digest.log" \
+      AUDIT_LOG_DIGEST_LOCK_FILE="${dir}/scratch/repository-helpers/audit-log-digest.lock" \
+      bash "$script" "$@" >/dev/null 2>"${dir}/stderr.out"
+  )
+}
+
+printf '\n=== static: service assets ===\n'
+expect 'the job, its setup wrapper, unit, timer and env example exist' \
+  test -x "$script" -a -x "$setup_wrapper" -a -f "$unit" -a -f "$timer" -a -f "$env_example"
+expect 'the unit reads the job settings file' grep -qF 'EnvironmentFile=-%h/.config/audit-log-digest.env' "$unit"
+expect 'the unit reads the SMTP settings file' grep -qF 'EnvironmentFile=-%h/.config/dep-updater.env' "$unit"
+expect 'the unit runs the job' grep -qF 'ExecStart=@@REPO_DIR@@/scripts/audit-log-digest' "$unit"
+expect 'the unit logs to its own file' grep -qF 'audit-log-digest.log' "$unit"
+expect 'the timer fires at a fixed UTC time, so the 24 hour window has no DST gap' grep -qxF 'OnCalendar=*-*-* 11:00:00 UTC' "$timer"
+expect 'the unit allows longer than the longest rate-limit wait' grep -qxF 'TimeoutStartSec=75min' "$unit"
+expect 'archived repositories are not left out of the commit reads' not_contains "$(cat "${script_dir}/../scripts/lib/audit-log-digest")" 'rp_exclude_archived=1'
+expect 'the timer is daily and starts the service' grep -qF 'Unit=audit-log-digest.service' "$timer"
+expect 'the unit is not started by default.target' bash -c '! grep -qF "WantedBy=default.target" "$0"' "$unit"
+expect 'the unit is marked as mailing through sendmail' grep -qF 'lint: mails-via-sendmail' "$unit"
+expect 'the env example names the token' grep -qF 'AUDIT_LOG_DIGEST_TOKEN' "$env_example"
+expect 'the env example names the scope the token needs' grep -qF 'read:audit_log' "$env_example"
+expect 'show-services names the setup wrapper' grep -qF 'scripts/setup-audit-log-digest' "${script_dir}/../scripts/show-services"
+expect 'the job holds the timer singleton lock' grep -qF 'timer_singleton_acquire_lock' "$script"
+
+printf '\n=== audit-log-digest: a normal run emails the changes ===\n'
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+home="${tmp}/ok"
+write_home "$home" 'tok-secret-value'
+write_mock_gh "$home" ok
+rc=0
+run_digest "$home" || rc=$?
+mail="$(cat "${home}/smtp.out" 2>/dev/null || true)"
+expect 'the run succeeds' equals "$rc" '0'
+assert_contains 'the first line says the audit log is readable' "$mail" 'Audit log access: OK'
+assert_contains 'the subject counts the changes (two events and one workflow commit)' "$mail" 'Subject: [audit-log-digest] 3 changes: org=the-hcma'
+assert_contains 'a ruleset change is listed' "$mail" 'alice  repository_ruleset.update  the-hcma/app  (protect-main)'
+assert_contains 'a deploy key change is listed' "$mail" 'bob  repo.add_deploy_key  the-hcma/app  (ci key)'
+assert_contains 'a workflow-file commit is listed' "$mail" 'the-hcma/app  abc1234  alice  ci: pin actions'
+assert_contains 'the window is stated in New York time with UTC' "$mail" 'Window: last 24 hours'
+assert_contains 'the mail is sent to the recipient from the settings' "$mail" 'To: owner@example.com'
+expect 'the token is never in the email' not_contains "$mail" 'tok-secret-value'
+expect 'the token is never in the log' not_contains "$(cat "${home}/scratch/repository-helpers/audit-log-digest.log" 2>/dev/null || true)" 'tok-secret-value'
+expect 'the token is never in the job output' not_contains "$(cat "${home}/stderr.out" 2>/dev/null || true)" 'tok-secret-value'
+expect 'no gh call inherits the token variable of the job settings' not_contains "$(cat "${home}/gh.calls")" 'ald=tok-secret-value'
+expect 'the token is never on a command line of gh' not_contains "$(sed 's/ | token=.*//' "${home}/gh.calls")" 'tok-secret-value'
+audit_calls="$(grep '/audit-log' "${home}/gh.calls")"
+expect 'every audit-log call carries the digest token' equals "$(grep -c 'token=tok-secret-value' <<<"$audit_calls")" "$(wc -l <<<"$audit_calls" | tr -d ' ')"
+other_calls="$(grep -v '/audit-log' "${home}/gh.calls" || true)"
+expect 'the other calls do not get the audit-log token' not_contains "$other_calls" 'token=tok-secret-value'
+
+printf '\n=== audit-log-digest: a missing token is said on the first line, and the commits are still listed ===\n'
+home="${tmp}/no-token"
+write_home "$home"
+write_mock_gh "$home" ok
+rc=0
+run_digest "$home" || rc=$?
+mail="$(cat "${home}/smtp.out" 2>/dev/null || true)"
+expect 'a missing token fails the run' equals "$rc" '1'
+first="$(sed -n '/^ERROR: AUDIT_LOG_TOKEN_MISSING/p' <<<"$mail" | head -1)"
+assert_contains 'the email names the missing token and where to put it' "$first" 'AUDIT_LOG_DIGEST_TOKEN'
+assert_contains 'the email says an org owner creates it' "$first" 'org owner'
+assert_contains 'the subject says FAILED' "$mail" 'Subject: [audit-log-digest] FAILED: org=the-hcma'
+assert_contains 'the workflow-file commits are still listed' "$mail" 'ci: pin actions'
+assert_contains 'a missing token leaves the audit-log groups marked not read' "$mail" 'not read: the audit log could not be read'
+expect 'a missing token never shows none under an audit-log group' not_contains "$(sed -n '/^Rulesets and branch/,/^Workflow files/p' <<<"$mail" | head -12)" '  none'
+expect 'no audit-log call is made without a token' equals "$(grep -c '/audit-log' "${home}/gh.calls" || true)" '0'
+
+printf '\n=== audit-log-digest: a rejected or forbidden token is named, never an empty digest ===\n'
+for mode in 401 403 502; do
+  home="${tmp}/mode-${mode}"
+  write_home "$home" 'tok-secret-value'
+  write_mock_gh "$home" "$mode"
+  rc=0
+  run_digest "$home" || rc=$?
+  mail="$(cat "${home}/smtp.out" 2>/dev/null || true)"
+  expect "an audit-log answer of ${mode} fails the run" equals "$rc" '1'
+  case "$mode" in
+    401) assert_contains 'a 401 says the token expired or was revoked' "$mail" 'ERROR: AUDIT_LOG_TOKEN_REJECTED' ;;
+    403) assert_contains 'a 403 says the token lacks owner rights or the plan lacks the audit log' "$mail" 'ERROR: AUDIT_LOG_ACCESS_DENIED' ;;
+    *) assert_contains 'any other error says the audit log could not be read' "$mail" 'ERROR: AUDIT_LOG_READ_FAILED' ;;
+  esac
+  expect "the ${mode} email never says there were no changes in the audit log" not_contains "$mail" 'Subject: [audit-log-digest] no changes'
+done
+
+printf '\n=== audit-log-digest: a failed read after a good probe is a read failure, not a quiet day ===\n'
+home="${tmp}/readfail"
+write_home "$home" 'tok-secret-value'
+write_mock_gh "$home" readfail
+rc=0
+run_digest "$home" || rc=$?
+mail="$(cat "${home}/smtp.out" 2>/dev/null || true)"
+expect 'a failed event read fails the run' equals "$rc" '1'
+assert_contains 'the email names the failed read in its first error line' "$(grep -m1 '^ERROR:' <<<"$mail")" 'AUDIT_LOG_READ_FAILED'
+expect 'the email never says there were no changes' not_contains "$mail" 'Subject: [audit-log-digest] no changes'
+assert_contains 'the audit-log groups say they were not read' "$mail" 'not read: the audit log could not be read'
+expect 'the email does not count unshown audit-log events it never read' not_contains "$mail" 'other audit-log events in the window'
+log_text="$(cat "${home}/stderr.out" 2>/dev/null || true)"
+assert_contains 'the job output names the failed read and its error' "$log_text" 'audit-log events read for the-hcma failed: Bad Gateway (HTTP 502)'
+expect 'the job output never holds the token' not_contains "$log_text" 'tok-secret-value'
+
+printf '\n=== audit-log-digest: events that cannot be classified are a read failure ===\n'
+home="${tmp}/badevents"
+write_home "$home" 'tok-secret-value'
+write_mock_gh "$home" badevents
+rc=0
+run_digest "$home" || rc=$?
+mail="$(cat "${home}/smtp.out" 2>/dev/null || true)"
+expect 'events that cannot be classified fail the run' equals "$rc" '1'
+assert_contains 'the email names the failed read' "$(grep -m1 '^ERROR:' <<<"$mail")" 'AUDIT_LOG_READ_FAILED'
+assert_contains 'the subject says FAILED' "$mail" 'Subject: [audit-log-digest] FAILED'
+
+printf '\n=== audit-log-digest: unreadable workflow commits fail the run ===\n'
+home="${tmp}/commitfail"
+write_home "$home" 'tok-secret-value'
+write_mock_gh "$home" ok commitfail
+rc=0
+run_digest "$home" || rc=$?
+mail="$(cat "${home}/smtp.out" 2>/dev/null || true)"
+expect 'a run where no repository commits can be read fails' equals "$rc" '1'
+assert_contains 'the email says the workflow commits could not be read' "$mail" 'ERROR: WORKFLOW_COMMITS_UNREADABLE'
+assert_contains 'the subject says FAILED, not no changes' "$mail" 'Subject: [audit-log-digest] FAILED'
+
+printf '\n=== audit-log-digest: arguments and print mode ===\n'
+home="${tmp}/args"
+write_home "$home" 'tok-secret-value'
+write_mock_gh "$home" ok
+rc=0
+run_digest "$home" --window-hours 0 || rc=$?
+expect 'a zero window is refused' equals "$rc" '2'
+rc=0
+run_digest "$home" --org 'bad org' || rc=$?
+expect 'an invalid org name is refused' equals "$rc" '2'
+rc=0
+run_digest "$home" --bogus || rc=$?
+expect 'an unknown argument is refused' equals "$rc" '2'
+: >"${home}/gh.calls"
+rc=0
+run_digest "$home" --print || rc=$?
+expect 'print mode succeeds' equals "$rc" '0'
+expect 'print mode makes no API call' test ! -s "${home}/gh.calls"
+rc=0
+out="$(HOME="$home" bash "$script" --help)" || rc=$?
+expect 'help succeeds' equals "$rc" '0'
+assert_contains 'help names the token the job needs' "$out" 'read:audit_log'
+
+printf '\n=== audit-log-digest: options win over the settings file, and a failed repository listing keeps the audit log ===\n'
+home="${tmp}/opts"
+write_home "$home" 'tok-secret-value'
+printf 'AUDIT_LOG_DIGEST_WINDOW_H=24\nAUDIT_LOG_DIGEST_SUBJECT_PREFIX=[custom]\n' >>"${home}/.config/audit-log-digest.env"
+write_mock_gh "$home" ok
+rc=0
+run_digest "$home" --window-hours 48 || rc=$?
+mail="$(cat "${home}/smtp.out" 2>/dev/null || true)"
+assert_contains 'a --window-hours option wins over the settings file' "$mail" 'Window: last 48 hours'
+assert_contains 'the subject prefix comes from the settings file' "$mail" 'Subject: [custom] '
+rc=0
+run_digest "$home" --org || rc=$?
+expect 'an option without its value is refused with exit 2' equals "$rc" '2'
+assert_contains 'the refusal says which option needs a value' "$(cat "${home}/stderr.out")" '--org needs a value'
+rc=0
+help_out="$(HOME="$home" bash "$script" --help)" || rc=$?
+expect 'help prints the usage and stops before the code' not_contains "$help_out" 'set -euo pipefail'
+home="${tmp}/no-repos"
+write_home "$home" 'tok-secret-value'
+write_mock_gh "$home" ok fail
+rc=0
+run_digest "$home" || rc=$?
+mail="$(cat "${home}/smtp.out" 2>/dev/null || true)"
+expect 'a failed repository listing fails the run' equals "$rc" '1'
+assert_contains 'the audit-log changes that were read are still listed' "$mail" 'alice  repository_ruleset.update'
+assert_contains 'the email says the repositories could not be listed' "$mail" 'ERROR: WORKFLOW_COMMITS_UNREADABLE'
+
+# shellcheck disable=SC2154  # pass and fail are set by test_init
+printf '\n=== summary ===\n%s passed, %s failed\n' "$pass" "$fail"
+(( fail == 0 ))

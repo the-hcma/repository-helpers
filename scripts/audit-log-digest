@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# audit-log-digest — daily email digest of the org audit log (repository-helpers#1049, part 2).
+#
+# Reports, for the last AUDIT_LOG_DIGEST_WINDOW_H hours (default 24): ruleset and branch-protection changes,
+# deploy key changes, environment protection and secret changes (from the org audit log) and workflow-file
+# changes on default branches (from the commits of each repository, since the audit log does not record them).
+#
+# The audit log needs a token only an org owner can create (a classic token with read:audit_log, on an
+# Enterprise Cloud org). Put it in ~/.config/audit-log-digest.env as AUDIT_LOG_DIGEST_TOKEN (mode 600). The token
+# is used for the audit-log calls only and is never printed. The first line of the email says whether the token
+# works, so a missing or dead token shows up in the email instead of as a silently empty digest.
+#
+# Reuses ~/.config/dep-updater.env for SMTP unless ~/.config/audit-log-digest.env overrides.
+#
+# Usage:
+#   audit-log-digest [--print] [--org ORG] [--window-hours N]
+#   audit-log-digest --help
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+helpers_repo_dir="$(cd "$script_dir/.." && pwd)"
+readonly helpers_repo_dir
+
+# shellcheck disable=SC1091  # located at run time from BASH_SOURCE, which shellcheck cannot follow
+source "${script_dir}/lib/tooling-path"
+if [[ "${REPO_HELPERS_TEST_MODE:-0}" != '1' ]]; then
+  tooling_path_bootstrap_cron_minimal || exit 1
+else
+  tooling_path_ensure_gnu_userland || exit 1
+fi
+
+# shellcheck disable=SC1091  # located at run time from BASH_SOURCE, which shellcheck cannot follow
+source "${script_dir}/lib/smtp-mail"
+# shellcheck disable=SC1091  # located at run time from BASH_SOURCE, which shellcheck cannot follow
+source "${script_dir}/lib/email-multipart"
+# shellcheck disable=SC1091  # located at run time from BASH_SOURCE, which shellcheck cannot follow
+source "${script_dir}/lib/run-context"
+# shellcheck disable=SC1091  # located at run time from BASH_SOURCE, which shellcheck cannot follow
+source "${script_dir}/lib/runner-bootstrap"
+# shellcheck disable=SC1091  # located at run time from BASH_SOURCE, which shellcheck cannot follow
+source "${script_dir}/lib/timer-singleton-lock"
+# shellcheck disable=SC1091  # located at run time from BASH_SOURCE, which shellcheck cannot follow
+source "${script_dir}/lib/repo-practices"
+# shellcheck disable=SC1091  # located at run time from BASH_SOURCE, which shellcheck cannot follow
+source "${script_dir}/lib/audit-log-digest"
+
+env_file="${AUDIT_LOG_DIGEST_ENV_FILE:-${HOME}/.config/audit-log-digest.env}"
+fallback_env_file="${AUDIT_LOG_DIGEST_FALLBACK_ENV_FILE:-${HOME}/.config/dep-updater.env}"
+log_file="${AUDIT_LOG_DIGEST_LOG:-${HOME}/scratch/repository-helpers/audit-log-digest.log}"
+lock_file="${AUDIT_LOG_DIGEST_LOCK_FILE:-${HOME}/scratch/repository-helpers/audit-log-digest.lock}"
+org="${AUDIT_LOG_DIGEST_ORG:-the-hcma}"
+window_hours="${AUDIT_LOG_DIGEST_WINDOW_H:-24}"
+subject_prefix='[audit-log-digest]'
+print_only=0
+digest_from_header=''
+
+usage() {
+  sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+die() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 2
+}
+
+# load_env: the fallback (SMTP) file first, then the job's own file, which wins.
+load_env() {
+  local f
+  for f in "$fallback_env_file" "$env_file"; do
+    if [[ -f "$f" ]]; then
+      set -a
+      # shellcheck source=/dev/null
+      source "$f"
+      set +a
+    fi
+  done
+  # The token stays a shell variable: the audit-log calls pass it on their own command line, and no other
+  # subprocess (repository listing, commit reads, mail) may inherit it, whether it came from a settings file or
+  # from the service's EnvironmentFile.
+  export -n AUDIT_LOG_DIGEST_TOKEN 2>/dev/null || true
+  org="${AUDIT_LOG_DIGEST_ORG:-$org}"
+  window_hours="${AUDIT_LOG_DIGEST_WINDOW_H:-$window_hours}"
+  subject_prefix="${AUDIT_LOG_DIGEST_SUBJECT_PREFIX:-$subject_prefix}"
+}
+
+apply_mail_defaults() {
+  : "${AUDIT_LOG_DIGEST_REPORT_TO:=${DEP_UPDATER_REPORT_TO:-}}"
+  : "${AUDIT_LOG_DIGEST_REPORT_FROM:=${DEP_UPDATER_REPORT_FROM:-audit-log-digest@example.com}}"
+  : "${AUDIT_LOG_DIGEST_REPORT_REPLY_TO:=${AUDIT_LOG_DIGEST_REPORT_FROM}}"
+  export AUDIT_LOG_DIGEST_REPORT_TO AUDIT_LOG_DIGEST_REPORT_FROM AUDIT_LOG_DIGEST_REPORT_REPLY_TO
+  digest_from_header="$(repo_helpers_email_from_header "$AUDIT_LOG_DIGEST_REPORT_FROM" \
+    "${AUDIT_LOG_DIGEST_REPORT_FROM_NAME:-audit-log-digest}")"
+}
+
+# access_line <state>: the first line of the email, one sentence naming what is wrong and how to fix it.
+access_line() {
+  case "$1" in
+    ok) printf 'Audit log access: OK\n' ;;
+    missing-token)
+      printf 'ERROR: AUDIT_LOG_TOKEN_MISSING the digest has no audit-log section: set AUDIT_LOG_DIGEST_TOKEN in %s (an org owner creates a classic token with read:audit_log)\n' "$env_file"
+      ;;
+    rejected)
+      printf 'ERROR: AUDIT_LOG_TOKEN_REJECTED GitHub answered 401: the token expired or was revoked; an org owner must create a new one\n'
+      ;;
+    forbidden)
+      printf 'ERROR: AUDIT_LOG_ACCESS_DENIED GitHub answered 403/404: the token is not an org owner'\''s with read:audit_log, or the org is not on an Enterprise Cloud plan\n'
+      ;;
+    *)
+      printf 'ERROR: AUDIT_LOG_READ_FAILED the audit log could not be read (a GitHub error, see the log)\n'
+      ;;
+  esac
+}
+
+send_report() {
+  local -r body="$1" status_text="$2"
+
+  if [[ -z "${AUDIT_LOG_DIGEST_REPORT_TO:-}" ]]; then
+    printf 'WARNING: AUDIT_LOG_DIGEST_REPORT_TO unset; skipping email\n' >&2
+    printf '%s\n' "$body"
+    return 0
+  fi
+  repo_helpers_email_write_multipart \
+    "$AUDIT_LOG_DIGEST_REPORT_TO" "$digest_from_header" "$AUDIT_LOG_DIGEST_REPORT_REPLY_TO" \
+    "${subject_prefix} ${status_text}: org=${org}" "$body" 'audit-log-digest' \
+    | repo_helpers_smtp_send "$AUDIT_LOG_DIGEST_REPORT_FROM" "$AUDIT_LOG_DIGEST_REPORT_TO"
+}
+
+main() {
+  local state=0 access='' since_ms until_ms events classified workflows rendered body status_text count
+  local started_at wf_ec=0
+
+  # The settings file is read first, so an option given on the command line wins over it.
+  load_env
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --print) print_only=1; shift ;;
+      --org)
+        [[ $# -ge 2 ]] || die '--org needs a value (see --help)'
+        org="$2"
+        shift 2
+        ;;
+      --window-hours)
+        [[ $# -ge 2 ]] || die '--window-hours needs a value (see --help)'
+        window_hours="$2"
+        shift 2
+        ;;
+      --help | -h) usage; exit 0 ;;
+      *) die "Unknown argument: $1 (see --help)" ;;
+    esac
+  done
+  [[ "$window_hours" =~ ^[1-9][0-9]{0,3}$ ]] || die "window hours must be a positive integer (got '${window_hours}')"
+  [[ "$org" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die "invalid org name '${org}'"
+  apply_mail_defaults
+  runner_exec 'audit-log-digest mkdir log dir' -- mkdir -p "$(dirname "$log_file")"
+
+  if (( print_only == 1 )); then
+    body="$(printf 'Sample audit-log-digest report for org=%s (no API call)\n' "$org")"
+    printf '%s\n' "$body"
+    exit 0
+  fi
+
+  timer_singleton_acquire_lock "$lock_file" "$log_file" 'audit-log-digest'
+
+  started_at="$(runner_exec_stdout 'audit-log-digest started_at' -- date -Is)"
+  until_ms="$(( $(date -u +%s) * 1000 ))"
+  since_ms="$(( until_ms - window_hours * 3600 * 1000 ))"
+
+  access="$(ald_probe_access "$org")" || state=1
+  classified=''
+  if (( state == 0 )); then
+    if events="$(ald_fetch_events "$org" "$since_ms")"; then
+      classified="$(ald_classify_events "$events" "$since_ms" "$until_ms")" || { state=1; access=error; }
+    else
+      state=1
+      access=error
+    fi
+  fi
+  workflows="$(ald_fetch_workflow_commits "$org" "$since_ms" "$until_ms")" || wf_ec=$?
+  body="$(access_line "$access")"$'\n'
+  body+="Window: last ${window_hours} hours, $(ald_format_time "$since_ms") to $(ald_format_time "$until_ms")"$'\n'
+  if (( wf_ec != 0 )); then
+    state=1
+    body+="ERROR: WORKFLOW_COMMITS_UNREADABLE the repositories of ${org} could not be listed"$'\n'
+  fi
+  if grep -q '^unreadable'$'\t' <<<"$workflows"; then
+    state=1
+    body+="ERROR: WORKFLOW_COMMITS_UNREADABLE some repositories of ${org} could not be read (named below)"$'\n'
+  fi
+  body+=$'\n'
+
+  # Whatever was read is listed: a failed audit-log read leaves `classified` empty, and a failed repository
+  # listing leaves `workflows` empty, so neither failure hides what the other read found.
+  rendered="$(ald_render_org "$org" "$classified" "$workflows" "$access")"
+  count="$(sed -n 's/^COUNT=//p' <<<"$rendered")"
+  body+="$(grep -v '^COUNT=' <<<"$rendered")"$'\n\n'
+  body+="Started: ${started_at}"$'\n'
+  body+="Command: ${BASH_SOURCE[0]} --org ${org} --window-hours ${window_hours}"$'\n'
+
+  if (( state != 0 )); then
+    status_text='FAILED'
+  elif [[ "${count:-0}" == 0 ]]; then
+    status_text='no changes'
+  else
+    status_text="${count} changes"
+  fi
+  send_report "$body" "$status_text"
+  exit "$state"
+}
+
+main "$@"
