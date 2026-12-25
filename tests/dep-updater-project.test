@@ -1,0 +1,352 @@
+#!/usr/bin/env bash
+# Tests for `--project <dir>` (#918): one run per nested project.
+#
+# dep-updater handled one project per run (the root uv project, one npm package), so a repository with a second
+# Python project (tools/skillguard/pyproject.toml) never had it updated. `--project` points a run at one nested
+# project: its uv project and its npm package, with branches that carry the project name, and nothing
+# repository-wide.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+updater_script="${script_dir}/../scripts/dep-updater"
+readonly updater_script
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# shellcheck disable=SC1091  # library under test
+source "${script_dir}/../scripts/lib/dep-discovery"
+# shellcheck disable=SC1090
+source <(awk '/^sanitize_branch_name\(\)/,/^}$/' "$updater_script")
+# shellcheck disable=SC1090
+source <(awk '/^py_project_root\(\)/,/^}$/' "$updater_script")
+# shellcheck disable=SC1090
+source <(awk '/^py_repo_rel_path\(\)/,/^}$/' "$updater_script")
+# shellcheck disable=SC1090
+source <(awk '/^project_branch\(\)/,/^}$/' "$updater_script")
+# shellcheck disable=SC1090
+source <(awk '/^project_path_checksum\(\)/,/^}$/' "$updater_script")
+# shellcheck disable=SC1090
+source <(awk '/^project_cleanup_arg\(\)/,/^}$/' "$updater_script")
+# shellcheck disable=SC2317,SC2329  # called from project_path_checksum
+dep_runner_sh_stdout() { shift; [[ "$1" == -- ]] && shift; bash -c "$*"; }
+# shellcheck disable=SC2317,SC2329
+die() { printf '%s\n' "$*" >&2; return 1; }
+
+printf '\n=== behavioural: py_project_root and py_repo_rel_path follow the selected project ===\n'
+export py_project_prefix=""
+assert_contains "with no project the root is the base" "$(py_project_root /wt)" "/wt"
+assert_contains "with no project a file keeps its name" "$(py_repo_rel_path uv.lock)" "uv.lock"
+export py_project_prefix="tools/skillguard"
+assert_contains "the project root is under the base" "$(py_project_root /wt)" "/wt/tools/skillguard"
+assert_contains "a project file is repository relative" "$(py_repo_rel_path uv.lock)" "tools/skillguard/uv.lock"
+
+printf '\n=== behavioural: project_branch keeps two projects apart ===\n'
+export project_branch_tag=""
+assert_contains "no project keeps the old branch name" "$(project_branch py fastapi)" "dep-updates/py-fastapi"
+export project_branch_tag; project_branch_tag="tools-skillguard-abc123"
+assert_contains "a project branch carries the project" "$(project_branch py fastapi)" "dep-updates/py-tools-skillguard-abc123-fastapi"
+assert_contains "an npm project branch carries the project" "$(project_branch npm react)" "dep-updates/npm-tools-skillguard-abc123-react"
+
+printf '\n=== behavioural: the project checksum tells tools/a and tools-a apart ===\n'
+check_eq() { if [[ "$2" == "$3" ]]; then pass_case "$1"; else fail_case "$1 (expected [$3], got [$2])"; fi; }
+check_eq "the default checksum is the first six md5 digits" "$(project_path_checksum tools/a)" "$(printf 'tools/a' | md5sum | cut -c1-6)"
+sum6="$(project_path_checksum tools/a 6)"
+sum8="$(project_path_checksum tools/a 8)"
+check_eq "a checksum is exactly six hex digits" "${#sum6}" "6"
+check_eq "the state-file form is exactly eight hex digits" "${#sum8}" "8"
+check_eq "the eight digit form is the md5 prefix" "$(project_path_checksum tools/a 8)" "$(printf 'tools/a' | md5sum | cut -c1-8)"
+if [[ "$(project_path_checksum tools/a 6)" != "$(project_path_checksum tools-a 6)" ]]; then
+  pass_case "two paths with one readable slug get different checksums"
+else
+  fail_case "two paths with one readable slug get different checksums"
+fi
+
+printf '\n=== behavioural: discovery marks only the selected Python project scanned ===\n'
+classify() { printf '%s\n' "$@" | dep_discovery_classify "" " python-pyproject " "" "" "$PY_PREFIX" "${PY_PREFIX:+x}" | awk -F'\t' '{ print $2 "=" $3 ":" $4 }' | paste -sd, -; }
+PY_PREFIX="tools/skillguard"
+out="$(classify pyproject.toml tools/skillguard/pyproject.toml tools/other/pyproject.toml)"
+assert_contains "the root project is not the selected one" "$out" "pyproject.toml=unsupported:not_the_selected_python_project"
+assert_contains "the selected project is scanned" "$out" "tools/skillguard/pyproject.toml=scanned:"
+assert_contains "another nested project is not the selected one" "$out" "tools/other/pyproject.toml=unsupported:not_the_selected_python_project"
+PY_PREFIX=""
+out="$(printf '%s\n' pyproject.toml | dep_discovery_classify "tools/web" " npm " "" "" "" "x" | awk -F'\t' '{ print $2 "=" $3 ":" $4 }')"
+assert_contains "an npm-only project run calls the root pyproject.toml not selected" "$out" "pyproject.toml=unsupported:not_the_selected_python_project"
+out="$(classify pyproject.toml tools/skillguard/pyproject.toml)"
+assert_contains "with no project the root is scanned" "$out" "pyproject.toml=scanned:"
+assert_contains "with no project a nested one is still reported" "$out" "tools/skillguard/pyproject.toml=unsupported:nested_python_project_not_scanned"
+
+printf '\n=== behavioural: --project runs only that project (dry run, no network) ===\n'
+make_repo() {
+  local -r name="$1"
+  local -r repo="${work}/${name}"
+  local -r origin="${work}/${name}.git"
+  git init -q --bare -b main "$origin"
+  git init -q -b main "$repo"
+  git -C "$repo" config user.email t@example.com
+  git -C "$repo" config user.name t
+  git -C "$repo" config commit.gpgsign false
+  mkdir -p "${repo}/.github/workflows" "${repo}/tools/app"
+  printf 'name: ci\non: push\njobs: {}\n' >"${repo}/.github/workflows/ci.yml"
+  printf '[project]\nname = "app"\nversion = "0"\ndependencies = []\n' >"${repo}/tools/app/pyproject.toml"
+  git -C "$repo" add -A
+  git -C "$repo" commit -q -m init
+  git -C "$repo" remote add origin "$origin"
+  git -C "$repo" push -q -u origin main
+  printf '%s' "$repo"
+}
+repo="$(make_repo proj)"
+# A throwaway HOME ahead of PATH holds a stub gh (the script puts $HOME/.local/bin first), so the runs never
+# depend on the host's gh login, its extensions (gh stack) or the network.
+gh_home="${work}/ghhome"
+mkdir -p "${gh_home}/.local/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' >"${gh_home}/.local/bin/gh"
+chmod +x "${gh_home}/.local/bin/gh"
+dry_run() {
+  HOME="$gh_home" PATH="${gh_home}/.local/bin:${PATH}" "$updater_script" --dry-run "$@"
+}
+run_project() {
+  local rc=0
+  dry_run --dir "$repo" "$@" 2>&1 || rc=$?
+  printf '\nRC=%s\n' "$rc"
+}
+out="$(run_project --project ./tools/app/)"
+assert_contains "a spelling with ./ and a trailing slash is the same project" "$out" "NOTE: PROJECT_PYTHON_UNSUPPORTED path=tools/app "
+out="$(run_project --project tools/./app)"
+assert_contains "a dot segment is refused" "$out" "--project must be a repository-relative subdirectory"
+out="$(run_project --project tools/app/.)"
+assert_contains "a trailing dot segment is refused" "$out" "--project must be a repository-relative subdirectory"
+out="$(run_project --project "")"
+assert_contains "an empty --project is refused, not run repository-wide" "$out" "--project requires a non-empty repository-relative directory"
+out="$(run_project --project fixtures/app)"
+assert_contains "a path through a fixtures directory is refused" "$out" "--project must not name or sit under a 'fixtures' directory"
+out="$(run_project --project tools/nope)"
+assert_contains "a project that does not exist fails loudly" "$out" "ERROR: PROJECT_NOT_FOUND path=tools/nope"
+assert_contains "a missing project exits non-zero" "$out" "RC=1"
+out="$(HOME="$gh_home" PATH="${gh_home}/.local/bin:${PATH}" "$updater_script" --batch --all --project tools/app 2>&1 || true)"
+assert_contains "--project with --batch --all is refused" "$out" "--project cannot be used with --batch --all"
+out="$(run_project --project tools/app)"
+assert_contains "a Python project with no uv.lock is named unsupported, not skipped silently" "$out" "NOTE: PROJECT_PYTHON_UNSUPPORTED path=tools/app"
+assert_contains "no workflow bump is planned for a --project run" "$out" "No supported ecosystem detected"
+assert_contains "the run exits 0" "$out" "RC=0"
+out="$(run_project --project ../escape)"
+assert_contains "a path that leaves the repository is refused" "$out" "--project must be a repository-relative subdirectory"
+out="$(run_project --project /abs)"
+assert_contains "an absolute path is refused" "$out" "--project must be a repository-relative subdirectory"
+
+
+printf '\n=== behavioural: an npm-only --project run never reports the root package.json scanned ===\n'
+npm_classify() { printf '%s\n' "$@" | dep_discovery_classify "$NPM_PREFIX" " npm " "" "" "" "$PROJECT" | awk -F'\t' '{ print $2 "=" $3 ":" $4 }' | paste -sd, -; }
+NPM_PREFIX="tools/web"; PROJECT="x"
+out="$(npm_classify package.json tools/web/package.json)"
+assert_contains "the root package.json is not the selected project" "$out" "package.json=unsupported:not_the_selected_npm_project"
+assert_contains "the selected npm project is scanned" "$out" "tools/web/package.json=scanned:"
+NPM_PREFIX=""; PROJECT=""
+out="$(npm_classify package.json)"
+assert_contains "with no project the root package.json is scanned" "$out" "package.json=scanned:"
+
+printf '\n=== behavioural: a nested project reads the root .dep-updater-acked-caps ===\n'
+export py_uv_cap_ack_file_relpath=".dep-updater-acked-caps"
+# shellcheck disable=SC1090
+source <(awk '/^py_uv_cap_is_acked\(\)/,/^}$/' "$updater_script")
+ack_repo="${work}/ack"
+mkdir -p "${ack_repo}/tools/app"
+printf 'foo<2.0\n' >"${ack_repo}/.dep-updater-acked-caps"
+export py_project_prefix="tools/app"
+if py_uv_cap_is_acked "${ack_repo}/tools/app/pyproject.toml" foo "<2.0"; then
+  pass_case "a cap acknowledged at the repository root covers a nested project"
+else
+  fail_case "a cap acknowledged at the repository root covers a nested project"
+fi
+export py_project_prefix=""
+if py_uv_cap_is_acked "${ack_repo}/pyproject.toml" foo "<2.0"; then
+  pass_case "the root project still reads the root file"
+else
+  fail_case "the root project still reads the root file"
+fi
+
+printf '\n=== behavioural: the batch branch reuse never picks another project'"'"'s branch ===\n'
+script_text="$(<"$updater_script")"
+assert_contains "the reuse filter checks the project prefix" "$script_text" "[[ \"\$b\" == \"\$(project_branch batch '')\"* ]] || continue"
+
+
+printf '\n=== behavioural: py_uv_actual_lines_from_lock reads the lock of a nested project ===\n'
+# shellcheck disable=SC1090
+source <(awk '/^py_uv_lock_highest_version\(\)/,/^}$/' "$updater_script")
+# shellcheck disable=SC1090
+source <(awk '/^py_uv_actual_lines_from_lock\(\)/,/^}$/' "$updater_script")
+lock_repo="${work}/lockrepo"
+git init -q -b main "$lock_repo"
+git -C "$lock_repo" config user.email t@example.com
+git -C "$lock_repo" config user.name t
+git -C "$lock_repo" config commit.gpgsign false
+mkdir -p "${lock_repo}/tools/app"
+printf '[[package]]\nname = "idna"\nversion = "3.20"\n' >"${lock_repo}/tools/app/uv.lock"
+git -C "$lock_repo" add -A
+git -C "$lock_repo" commit -q -m init
+printf '[[package]]\nname = "idna"\nversion = "3.22"\n' >"${lock_repo}/tools/app/uv.lock"
+git -C "$lock_repo" add -A
+lines="$(py_uv_actual_lines_from_lock "${lock_repo}/tools/app" "idna 3.20 3.22")"
+assert_contains "a transitive bump staged in a nested project is reported" "$lines" "idna 3.20 3.22"
+
+printf '\n=== behavioural: an exclude rule for a Python manifest that is not there does not drop an npm project ===\n'
+repo2="$(make_repo npmproj)"
+mkdir -p "${repo2}/tools/web" "${repo2}/.github"
+printf '{"name":"web","version":"0.0.0","dependencies":{}}\n' >"${repo2}/tools/web/package.json"
+printf 'exclude-paths:\n  - path: "**/pyproject.toml"\n    reason: test\n' >"${repo2}/.github/dep-updater.yml"
+git -C "$repo2" add -A
+git -C "$repo2" commit -q -m npm
+git -C "$repo2" push -q origin main
+out="$(dry_run --dir "$repo2" --project tools/web 2>&1 || true)"
+assert_contains "the npm project is still detected" "$out" "Detected: npm"
+printf '{"name":"x"}\n' >"${repo2}/tools/web/package.json"
+mkdir -p "${repo2}/tools/mix"
+printf '{"name":"mix","version":"0.0.0","dependencies":{}}\n' >"${repo2}/tools/mix/package.json"
+printf '[project]\nname = "mix"\nversion = "0"\ndependencies = []\n' >"${repo2}/tools/mix/pyproject.toml"
+printf '  - path: "tools/mix/package.json"\n    reason: test\n' >>"${repo2}/.github/dep-updater.yml"
+printf '[[package]]\nname = "mix"\nversion = "0"\n' >"${repo2}/tools/mix/uv.lock"
+git -C "$repo2" add -A
+git -C "$repo2" commit -q -m mix
+git -C "$repo2" push -q origin main
+out="$(dry_run --dir "$repo2" --project tools/mix --ecosystem npm 2>&1 || true)"
+printf 'exclude-paths:\n  - path: "tools/mix/package.json"\n    reason: test\n' >"${repo2}/.github/dep-updater.yml"
+git -C "$repo2" add -A
+git -C "$repo2" commit -q -m npm-only-excluded
+git -C "$repo2" push -q origin main
+out_auto="$(dry_run --dir "$repo2" --project tools/mix 2>&1 || true)"
+assert_contains "the excluded npm manifest is named under --ecosystem auto" "$out_auto" "NOTE: DEP_UPDATER_ECOSYSTEM_EXCLUDED ecosystem=project path=tools/mix/package.json"
+assert_contains "the python project still runs when only its npm manifest is excluded" "$out_auto" "Detected: python/uv"
+printf '  - path: "tools/mix/pyproject.toml"\n    reason: test\n' >>"${repo2}/.github/dep-updater.yml"
+git -C "$repo2" add -A
+git -C "$repo2" commit -q -m both
+git -C "$repo2" push -q origin main
+out_both="$(dry_run --dir "$repo2" --project tools/mix 2>&1 || true)"
+assert_contains "both excluded manifests are named: package.json" "$out_both" "ecosystem=project path=tools/mix/package.json"
+assert_contains "both excluded manifests are named: pyproject.toml" "$out_both" "ecosystem=project path=tools/mix/pyproject.toml"
+assert_contains "a project with every manifest excluded runs nothing" "$out_both" "No supported ecosystem detected"
+assert_contains "an excluded npm manifest is named when --ecosystem npm selects it" "$out" "NOTE: DEP_UPDATER_ECOSYSTEM_EXCLUDED ecosystem=project path=tools/mix/package.json"
+
+
+printf '\n=== behavioural: init_state_file keys the state on the project ===\n'
+# shellcheck disable=SC1090
+source <(awk '/^init_state_file\(\)/,/^}$/' "$updater_script")
+# shellcheck disable=SC2317,SC2329  # called from init_state_file
+state_prune_if_worktree_missing() { :; }
+# shellcheck disable=SC2034,SC2154  # dir, project_dir and wt_tmpdir are read, state_file is set, by init_state_file
+state_for() { ( dir="/repo"; project_dir="$1"; wt_tmpdir="$work"; state_file=""; init_state_file; printf '%s' "$state_file" ); }
+root_state="$(state_for "")"
+proj_a_state="$(state_for tools/a)"
+proj_b_state="$(state_for tools/b)"
+if [[ "$root_state" != "$proj_a_state" && "$proj_a_state" != "$proj_b_state" && "$root_state" != "$proj_b_state" ]]; then
+  pass_case "the root and two projects of one repository keep separate state files"
+else
+  fail_case "the root and two projects of one repository keep separate state files"
+fi
+check_eq "one project spelling always gives one state file" "$(state_for tools/a)" "$proj_a_state"
+
+
+printf '\n=== behavioural: an excluded uv project is not also reported unsupported ===\n'
+repo3="$(make_repo excl)"
+mkdir -p "${repo3}/tools/both" "${repo3}/.github"
+printf '{"name":"both","version":"0.0.0","dependencies":{}}\n' >"${repo3}/tools/both/package.json"
+printf '[project]\nname = "both"\nversion = "0"\ndependencies = []\n' >"${repo3}/tools/both/pyproject.toml"
+printf 'x==1\n' >"${repo3}/tools/both/requirements.txt"
+printf 'exclude-paths:\n  - path: "tools/both/pyproject.toml"\n    reason: test\n' >"${repo3}/.github/dep-updater.yml"
+git -C "$repo3" add -A
+git -C "$repo3" commit -q -m both
+git -C "$repo3" push -q origin main
+out="$(dry_run --dir "$repo3" --project tools/both 2>&1 || true)"
+assert_contains "the excluded pyproject.toml is named" "$out" "ecosystem=project path=tools/both/pyproject.toml"
+assert_not_contains "the excluded uv project is not also called unsupported" "$out" "PROJECT_PYTHON_UNSUPPORTED"
+
+printf '\n=== static: py_update_one reads the constraint from the worktree project ===\n'
+update_one_fn="$(awk '/^py_update_one\(\)/,/^}$/' "$updater_script")"
+# shellcheck disable=SC2016  # literal source text
+assert_contains "the uv constraint is read from the worktree's project, not the primary clone" "$update_one_fn" 'py_constraint_op "$pkg" "$(py_project_root "$worktree_path")/pyproject.toml"'
+# shellcheck disable=SC2016  # literal source text
+assert_not_contains "the uv constraint is not read from the primary clone" "$update_one_fn" 'py_constraint_op "$pkg" "$(py_project_root "$dir")'
+
+
+printf '\n=== behavioural: a uv --project run calls uv in the project directory (stubbed uv, no network) ===\n'
+repo4="$(make_repo uvproj)"
+mkdir -p "${repo4}/tools/svc"
+printf '[project]\nname = "svc"\nversion = "0"\ndependencies = ["idna>=3.0"]\n' >"${repo4}/tools/svc/pyproject.toml"
+printf 'version = 1\n\n[[package]]\nname = "idna"\nversion = "3.10"\n' >"${repo4}/tools/svc/uv.lock"
+git -C "$repo4" add -A
+git -C "$repo4" commit -q -m svc
+git -C "$repo4" push -q origin main
+# The script puts $HOME/.local/bin first on PATH, so the stub lives in a throwaway HOME, ahead of any real uv.
+stub_home="${work}/stubhome"
+stub_bin="${stub_home}/.local/bin"
+uv_calls="${work}/uv-calls.log"
+mkdir -p "$stub_bin" "${stub_home}/.config"
+cat >"${stub_bin}/uv" <<'STUB'
+#!/usr/bin/env bash
+printf '%s|%s\n' "$PWD" "$*" >>"${UV_CALLS_LOG:?}"
+case "$*" in
+  *"pip list"*) printf '[]\n' ;;
+  *pip-audit*) printf '{"dependencies":[]}\n' ;;
+esac
+exit 0
+STUB
+chmod +x "${stub_bin}/uv"
+: >"$uv_calls"
+rc=0
+out="$(PATH="${stub_bin}:${PATH}" UV_CALLS_LOG="$uv_calls" DEP_UPDATER_SKIP_PYPI_REGISTRY=1 \
+  dry_run --dir "$repo4" --project tools/svc 2>&1)" || rc=$?
+assert_exit_0 "the stubbed uv project run" "$out" "$rc"
+assert_contains "the run reaches the update scan of the selected project" "$out" "[worktree] Ready:"
+calls="$(<"$uv_calls")"
+assert_contains "uv ran inside the selected project directory of the worktree" "$calls" "/tools/svc|"
+assert_not_contains "uv never ran at the repository root of the worktree" "$(grep -vF '/tools/svc|' <<<"$calls" | grep -E '^[^|]*uv-wt|dep-updater-wt[^|]*\|' || true)" "dep-updater-wt"
+
+printf '\n=== behavioural: a symlinked --project path is refused ===\n'
+repo5="$(make_repo linkproj)"
+mkdir -p "${work}/outside"
+printf '[project]\nname = "o"\nversion = "0"\ndependencies = []\n' >"${work}/outside/pyproject.toml"
+ln -s "${work}/outside" "${repo5}/tools/linked"
+git -C "$repo5" add -A
+git -C "$repo5" commit -q -m link
+git -C "$repo5" push -q origin main
+out="$(dry_run --dir "$repo5" --project tools/linked 2>&1 || true)"
+assert_contains "a symlinked project path is refused" "$out" "ERROR: PROJECT_SYMLINK path=tools/linked"
+
+printf '\n=== behavioural: a symlinked manifest inside a real project directory is refused ===\n'
+repo6="$(make_repo linkmanifest)"
+ln -s ../../pyproject.toml "${repo6}/tools/app/uv.lock"
+git -C "$repo6" add -A
+git -C "$repo6" commit -q -m manifest-link
+git -C "$repo6" push -q origin main
+out="$(dry_run --dir "$repo6" --project tools/app 2>&1 || true)"
+assert_contains "a symlinked lockfile is refused" "$out" "ERROR: PROJECT_SYMLINK path=tools/app/uv.lock"
+
+printf '\n=== behavioural: a project path with a space gives a valid branch tag and a quoted hint ===\n'
+tag="$(sanitize_branch_name 'tools/web ui' | sed 's|[^a-z0-9-]|-|g; s|-\+|-|g; s|^-||; s|-$||')"
+check_eq "a space in the project path becomes a dash in the slug" "$tag" "tools-web-ui"
+# shellcheck disable=SC2034  # read by the sourced project_cleanup_arg
+project_dir='tools/web ui'
+check_eq "the cleanup hint quotes a project path with a space" "$(project_cleanup_arg)" " --project tools/web\\ ui"
+# shellcheck disable=SC2034  # read by the sourced project_cleanup_arg
+project_dir=''
+check_eq "no project gives an empty cleanup hint" "$(project_cleanup_arg)" ""
+
+printf '\n=== static: every printed cleanup command names the project ===\n'
+cleanup_lines="$(grep -n -- '--cleanup --dir' "$updater_script" | grep -E 'log |die ' || true)"
+missing="$(grep -vF 'project_cleanup_arg' <<<"$cleanup_lines" || true)"
+check_eq "no cleanup hint omits --project" "$missing" ""
+
+printf '\n=== static: the project wiring is in place ===\n'
+assert_contains "--project is documented in --help" "$("$updater_script" --help 2>&1 || true)" "--project <dir>"
+if rg --quiet 'dep-updates/(py|npm)-\$\{' "$updater_script"; then
+  fail_case "no branch name bypasses project_branch"
+else
+  pass_case "no branch name bypasses project_branch"
+fi
+
+test_summary
