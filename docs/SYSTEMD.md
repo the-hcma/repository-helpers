@@ -7,7 +7,7 @@ This repository ships systemd user services for daily repository maintenance:
 | `dep-updater.service` | `scripts/dep-updater-batch-run` | 03:00 daily | Dependency update run results |
 | `github-repo-lint.service` | `scripts/github-repo-lint` | 04:00 daily | Repository-practices compliance |
 | `secret-audit.service` | `scripts/secret-audit-batch-run` | 05:00 daily | TruffleHog org deep-scan results |
-| `audit-log-digest.service` | `scripts/audit-log-digest` | 06:00 daily | Org audit-log changes and workflow-file commits |
+| `audit-log-digest.service` | `scripts/audit-log-digest` | 11:00 UTC daily | Org audit-log changes and workflow-file commits |
 
 All four are oneshot services installed under `~/.config/systemd/user/`, with logs under `~/scratch/repository-helpers/`.
 
@@ -300,7 +300,7 @@ Daily org audit-log digest via `scripts/audit-log-digest` (repository-helpers#10
 ./scripts/setup-audit-log-digest --status
 ```
 
-The service unit has **no `[Install]` section** — only `audit-log-digest.timer` starts it (`OnCalendar=06:00`). A missing or dead token is reported on the first line of the email and fails the run; check it by running `scripts/audit-log-digest` by hand once the token is in place (`--print` makes no API call, so it does not test the token).
+The service unit has **no `[Install]` section** — only `audit-log-digest.timer` starts it (`OnCalendar=*-*-* 11:00:00 UTC`, fixed in UTC so the 24-hour window never gains a gap or overlap when the clocks change). A missing or dead token is reported on the first line of the email and fails the run; check it by running `scripts/audit-log-digest` by hand once the token is in place (`--print` makes no API call, so it does not test the token).
 
 ### Status and logs
 

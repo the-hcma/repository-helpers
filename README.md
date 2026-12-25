@@ -180,7 +180,7 @@ The audit log needs a token only an **org owner** can create: a classic token wi
 ```bash
 scripts/audit-log-digest --print                  # placeholder line only: makes no API call and sends nothing
 scripts/audit-log-digest --org the-hcma --window-hours 48
-scripts/setup-audit-log-digest                    # install the daily 06:00 user timer
+scripts/setup-audit-log-digest                    # install the daily 11:00 UTC user timer
 ```
 
 ### Development workflow
