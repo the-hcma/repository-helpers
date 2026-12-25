@@ -1,6 +1,6 @@
 # GitHub App authentication for the timer fleet (#958)
 
-The three daily jobs (`dep-updater`, the `github-repo-lint` enforcer and `secret-audit`) can run under an org GitHub App installation instead of the operator's `gh` login or PAT. The same configuration works for the systemd user timers on the service host (tron) and for repository-helpers packaged in a container in Azure. Only one thing differs between the two: where the App private key comes from.
+The daily jobs (`audit-log-digest`, `dep-updater`, the `github-repo-lint` enforcer and `secret-audit`) can run under an org GitHub App installation instead of the operator's `gh` login or PAT. The same configuration works for the systemd user timers on the service host (tron) and for repository-helpers packaged in a container in Azure. Only one thing differs between the two: where the App private key comes from.
 
 ## How it works
 
@@ -110,6 +110,7 @@ Start from the least that each job needs, and widen only for a 403 that names a 
 
 | Job | Needs | Notes |
 | --- | --- | --- |
+| `audit-log-digest` | Repository `contents: read`, `metadata: read`; installed on all repositories | Lists the repositories and reads workflow-file commits. The org audit log is read with the owner's token, never the installation token. |
 | `secret-audit` | Repository `contents: read`, `metadata: read` | Read-only clone and scan of every repo in scope. Private repos need the installation to cover them. |
 | `github-repo-lint` enforcer | Read-heavy: `metadata`, `contents`, `administration` (rulesets, branch protection and merge settings), `actions`, `pull_requests` and `issues` read, plus `organization_custom_properties` read (the agent-review property schema check reads `GET /orgs/{org}/properties/schema`; the installation must hold it, and the example in `etc/github-repo-lint.env.example` lists it) | It only reports drift; it does not apply fixes. |
 | `dep-updater` | `contents: write`, `pull_requests: write`, `workflows: write` (bumps of workflow `uses:` pins), `actions: write` (re-running failed jobs), `checks: read`, `statuses: read` | Opens, updates and enqueues PRs. |
