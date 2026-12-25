@@ -136,7 +136,7 @@ Commands:
 Environment:
   AGENT_REVIEW_AGENT            Agent profile name (default: copilot)
   AGENT_REVIEW_FALLBACK_AGENT   Legacy; ignored when AGENT_REVIEW_QUOTA_FALLBACK_CHAIN is unset
-  AGENT_REVIEW_QUOTA_FALLBACK_CHAIN  Comma-separated quota escalation (default: copilot,coderabbit; the agent-reviewers property selects the set)
+  AGENT_REVIEW_QUOTA_FALLBACK_CHAIN  Comma-separated quota escalation (default: copilot,coderabbit; the agent-reviewers property selects the set and its order)
   AGENT_REVIEW_CODERABBIT_RESUME_PAUSED  0 leaves a CodeRabbit review that auto-paused on the head paused
                                          (default 1: the loop asks once per head for a full review, never while rate limited)
   AGENT_REVIEW_RELEASE_GRACE_S      Seconds after `release` the loop waits for the incremental review before asking for one (default 600, 0 off)
@@ -196,7 +196,8 @@ Exit codes:
  15  CI is not progressing (loop): a check is shown as pending although its job is done (ERROR: CI_STUCK, with the job
      id and the rerun command), or CI stayed pending past AGENT_REVIEW_CI_PENDING_TIMEOUT_S (ERROR: CI_PENDING_TIMEOUT)
  16  the reviewer hands the head to a human (check, loop): Copilot "Needs a closer look" verdict with "No open issues",
-     CI green, nothing unanswered, mergeable. Never an approval: status human_review_requested=true and
+     CI green, nothing unanswered, mergeable, and no other enabled reviewer with a clean review of the head (one
+     clean review completes the PR). Never an approval: status human_review_requested=true and
      human_review_summary quotes the reviewer; loop prints NOTE: AGENT_REVIEW_HUMAN_REVIEW_REQUESTED and the summary,
      then stops (HUMAN_REVIEW_REQUESTED; operator emailed + PR comment). A human reviews; merging stays theirs
 
@@ -1848,7 +1849,8 @@ cmd_loop_track_outstanding_agent_reviews() {
 }
 
 # True when feedback/CI/merge are green and no agent wait remains for this head
-# (requested Copilot/Bugbot, or expected CodeRabbit auto-review).
+# (requested Copilot/Bugbot, or expected CodeRabbit auto-review). A head with a clean review from any enabled
+# reviewer has no agent wait left (#1045).
 # Optional arg 6 (allow_unsigned=1): used by silent-reviewer completion (#934) and human-review stop (#968).
 # Optional arg 7 (allow_rate_limited_coderabbit=1): used only by the human-review stop (#968) so a
 # rate-limited CodeRabbit does not block a Copilot human-review handoff while silent-reviewer completion (#934)
@@ -1869,9 +1871,12 @@ cmd_loop_nothing_outstanding() {
   # Head must have at least one agent sign-off (real pass) — not a bare CR status. A repo with
   # agent review disabled (agent-review-enabled=false) needs none (#716). The silent-reviewer
   # completion passes allow_unsigned=1: a missing sign-off is exactly what it waits out (#934).
-  if [[ "${allow_unsigned}" != 1 ]] && ! agent_review_reviewers_is_disabled "${repo}" \
-    && ! agent_review_agent_signed_off_on_head "${snapshot}" "${head}" "${repo}" "${pr}"; then
-    return 1
+  # A clean review is the merge signal: once one is in, no other reviewer is waited for (#1045).
+  if ! agent_review_reviewers_is_disabled "${repo}"; then
+    if agent_review_agent_signed_off_on_head "${snapshot}" "${head}" "${repo}" "${pr}"; then
+      return 0
+    fi
+    [[ "${allow_unsigned}" == 1 ]] || return 1
   fi
   # Also block while a CodeRabbit workflow is actively running (even if wait list
   # was cleared by a stale prior-head signal).
@@ -1885,8 +1890,7 @@ cmd_loop_nothing_outstanding() {
   fi
   if [[ "${allow_rate_limited_coderabbit}" != 1 ]] \
     && agent_review_reviewers_is_enabled coderabbit "${repo}" \
-    && agent_review_agent_quota_rate_limited_for_agent 'coderabbit' \
-    && ! agent_review_agent_signed_off_on_head "${snapshot}" "${head}" "${repo}" "${pr}"; then
+    && agent_review_agent_quota_rate_limited_for_agent 'coderabbit'; then
     return 1
   fi
   if agent_review_reviewers_is_enabled coderabbit "${repo}" \
@@ -2294,15 +2298,58 @@ cmd_loop_watchdog_report_unposted() {
   fi
 }
 
-# Heartbeat (#886): one line per pass that reaches the review wait saying what the loop is waiting for, until when and
-# what it does next. The earlier gates (merged, hold, CI, pending threads) and the transient-retry waits print their
-# own line, so no wait is silent. It reads the cached cooldown only (no GitHub call).
+# Said on each heartbeat of a head the loop could not ask a fallback reviewer about. Judged after the nudge was
+# skipped, since a review asked by then is pending and quota may have changed, and re-judged at most every
+# cmd_loop_no_fallback_refresh_s seconds, since judging reads GitHub (#1045).
+cmd_loop_heartbeat_no_fallback() {
+  local -r pr="$1" head="$2" repo="$3"
+  local agent rc=0 now owner name snapshot
+
+  printf -v now '%(%s)T' -1
+  if [[ "${cmd_loop_no_fallback_judged_head:-}" != "${head}" ]] \
+    || (( now - ${cmd_loop_no_fallback_judged_at:-0} >= ${cmd_loop_no_fallback_refresh_s:-300} )); then
+    read -r owner name < <(agent_review_repo_parts "${repo}")
+    snapshot="$(agent_review_graphql_pr_snapshot "${owner}" "${name}" "${pr}" 2>/dev/null || true)"
+    agent="$(agent_review_quota_manual_request_agent "${repo}" "${pr}" "${snapshot}")" || rc=$?
+    cmd_loop_no_fallback_line=''
+    if (( rc == 0 )); then
+      printf -v cmd_loop_no_fallback_line \
+        'no fallback review will be asked automatically — ask by hand: AGENT_REVIEW_AGENT=%s %q request --pr %s --repo %s' \
+        "${agent}" "${script_dir}/wait-for-agent-review" "${pr}" "${repo}"
+    elif (( rc == 1 )); then
+      cmd_loop_no_fallback_line="no fallback reviewer can be asked now ($(agent_review_quota_fallback_skip_reasons "${repo}"))"
+    fi
+    cmd_loop_no_fallback_judged_head="${head}"
+    cmd_loop_no_fallback_judged_at="${now}"
+  fi
+  if [[ -n "${cmd_loop_no_fallback_line:-}" ]]; then
+    printf 'wait-for-agent-review: heartbeat PR #%s head %s: %s\n' "${pr}" "${head:0:7}" "${cmd_loop_no_fallback_line}" >&2
+  fi
+}
+
+# True while a running CodeRabbit check is worth waiting for: not when CodeRabbit is out of quota, and not once
+# another reviewer's clean review of the head already is the merge signal (#1045).
+cmd_loop_coderabbit_check_blocks() {
+  local -r repo="$1" pr="$2" head="$3" snapshot="$4"
+
+  ! agent_review_agent_quota_exhausted_for_agent 'coderabbit' \
+    && agent_review_named_pr_check_is_pending "${repo}" "${pr}" 'CodeRabbit' \
+    && ! agent_review_agent_signed_off_on_head "${snapshot}" "${head}" "${repo}" "${pr}"
+}
+
+# Heartbeat (#886): one line per pass that reaches the review wait saying what the loop is waiting for, until when
+# and what it does next (plus one line above it when no fallback reviewer will be asked). The earlier gates (merged, hold, CI, pending threads) and the transient-retry waits print their
+# own line, so no wait is silent. The cooldown line reads the cache only; the no-fallback line may read GitHub (the
+# reviewers property, today's quota state and the PR's review requests).
 cmd_loop_heartbeat() {
   local -r pr="$1"
   local -r head="$2"
   local -r coderabbit_active="${3:-1}"
   local retry_after retry_epoch now_epoch due_epoch next grace_s provisional_hold
 
+  if [[ "${cmd_loop_no_fallback_head:-}" == "${head}" ]]; then
+    cmd_loop_heartbeat_no_fallback "${pr}" "${head}" "${cmd_loop_no_fallback_repo}"
+  fi
   if [[ "${coderabbit_active}" != '1' ]]; then
     printf 'wait-for-agent-review: heartbeat PR #%s head %s waiting on [%s] — CodeRabbit is not enabled for this repository, no CodeRabbit cooldown applies\n' \
       "${pr}" "${head:0:7}" "${agent_review_loop_wait_agents:-none}" >&2
@@ -2890,10 +2937,18 @@ cmd_loop_maybe_request_agents_on_head() {
   current_agent=''
   read -r owner name < <(agent_review_repo_parts "${repo}")
   snapshot="$(agent_review_graphql_pr_snapshot "${owner}" "${name}" "${pr}" 2>/dev/null || true)"
+  # A clean review of the head is already the merge signal: asking another reviewer would only spend quota (#1045).
+  if [[ -n "${snapshot}" ]] && agent_review_agent_signed_off_on_head "${snapshot}" "${head}" "${repo}" "${pr}"; then
+    return 0
+  fi
   while true; do
     if ! agent="$(agent_review_quota_probe_agent_for_today 2>/dev/null)"; then
-      printf 'wait-for-agent-review: no fallback reviewer (Copilot, Bugbot) is enabled or has quota left today — fallback nudge skipped on PR #%s; this does not block the CodeRabbit full-review ask\n' \
-        "${pr}" >&2
+      printf 'wait-for-agent-review: no fallback reviewer can be asked automatically (%s) — fallback nudge skipped on PR #%s; this does not block the CodeRabbit full-review ask\n' \
+        "$(agent_review_quota_fallback_skip_reasons "${repo}")" "${pr}" >&2
+      cmd_loop_no_fallback_head="${head}"
+      cmd_loop_no_fallback_repo="${repo}"
+      # Said now too: a CodeRabbit cooldown wait that follows does not come back to the heartbeat (#1045).
+      cmd_loop_heartbeat_no_fallback "${pr}" "${head}" "${repo}"
       break
     fi
     if [[ "${agent}" == "${current_agent}" ]]; then
@@ -3034,7 +3089,8 @@ cmd_complete_idle() {
     printf 'wait-for-agent-review: refusing idle complete - PR #%s is on hold or its hold state is unknown\n' "${pr}" >&2
     return 2
   fi
-  # A human-review handoff (#968) is never an automatic completion, even if another reviewer signed off.
+  # A human-review handoff (#968) is never an automatic completion. Status reports none once another reviewer has
+  # delivered a clean review of the head (#1045).
   if [[ "$(wait_ar_jq_status "$status" '.human_review_requested // false')" == 'true' ]]; then
     printf 'wait-for-agent-review: refusing idle complete - reviewer asks for a human review on PR #%s\n' "${pr}" >&2
     return 2
@@ -3542,7 +3598,8 @@ cmd_loop_complete_at_max_rounds() {
       "${pr}" >&2
     return 1
   fi
-  if cmd_loop_cap_hold_for_requested "${head}" "${pending_reviewers}"; then
+  # A clean review is already the merge signal, so a signed-off head is not held for a slower reviewer (#1045).
+  if (( signed_off == 0 )) && cmd_loop_cap_hold_for_requested "${head}" "${pending_reviewers}"; then
     # 5: a plain poll and a new pass. The caller must not fall into the CodeRabbit ask, the watchdog or the quota
     # fallback, which would spend another review on a PR that is already at its cap.
     return 5
@@ -3695,6 +3752,10 @@ cmd_loop_stop_for_human_review() {
     && agent_review_named_pr_check_is_pending "${repo}" "${pr}" 'Cursor Bugbot'; then
     printf 'wait-for-agent-review loop: head %s: a human review is asked for, but the Bugbot check is still running\n' \
       "${head:0:7}" >&2
+    return 1
+  fi
+  # A clean review that arrived after the status was built completes the loop instead (#1045).
+  if agent_review_agent_signed_off_on_head "${snapshot}" "${head}" "${repo}" "${pr}"; then
     return 1
   fi
   cmd_loop_track_outstanding_agent_reviews "${repo}" "${pr}" "${head}" "${snapshot}"
@@ -3983,8 +4044,7 @@ cmd_loop() {
     # handle_coderabbit_rate_limit used to run first and could post @coderabbitai full review
     # while the push-triggered workflow was still pending (repository-helpers#368).
     if (( coderabbit_active == 1 )) \
-      && ! agent_review_agent_quota_exhausted_for_agent 'coderabbit' \
-      && agent_review_named_pr_check_is_pending "${repo}" "${pr}" 'CodeRabbit'; then
+      && cmd_loop_coderabbit_check_blocks "${repo}" "${pr}" "${head}" "${snapshot}"; then
       printf 'wait-for-agent-review loop: CodeRabbit workflow in progress on PR #%s…\n' "${pr}" >&2
       pending_exit=0
       cmd_loop_sleep_abort_if_pending "${repo}" "${pr}" \

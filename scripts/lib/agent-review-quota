@@ -225,7 +225,9 @@ agent_review_copilot_quota_write_cache() {
     timeline_slug="${agent_review_copilot_quota_timeline_probed_slug}"
   fi
   probe_requested_flag="${probe_requested_flag:-0}"
-  if [[ "${exhausted_flag}" == '0' && "${confirmed_flag}" != '1' ]] \
+  # A timeline probe or an expiry only carries an older confirmation forward, so neither clears an exhaustion (#1045).
+  if [[ "${exhausted_flag}" == '0' ]] \
+    && [[ "${confirmed_flag}" != '1' || "${source_tag}" == 'timeline_probed' || "${source_tag}" == 'probe_expired' ]] \
     && agent_review_quota_cache_read_fields "${state_file}" \
     && [[ "${agent_review_quota_cache_valid_date}" == "${today}" \
       && "${agent_review_quota_cache_exhausted}" == '1' \
@@ -353,7 +355,9 @@ agent_review_copilot_quota_expire_stale_probe_requested() {
   fi
   reason="Copilot probe_requested expired after ${ttl}s without a review (repository-helpers#408)."
   # Pass the sourced slug explicitly — raw line-parse of %q-encoded values is unreliable.
-  agent_review_copilot_quota_write_cache 0 probe_expired "${reason}" 0 0 '' '' \
+  # A confirmation recorded since the ask stays: an unanswered probe on one PR says nothing against it (#1045).
+  agent_review_copilot_quota_write_cache 0 probe_expired "${reason}" \
+    "${agent_review_copilot_quota_confirmed_today:-0}" 0 '' '' \
     "${agent_review_copilot_quota_timeline_probed_slug:-}"
   printf 'wait-for-agent-review: %s\n' "${reason}" >&2
   return 0
@@ -368,12 +372,19 @@ agent_review_copilot_quota_mark_timeline_probed() {
   local -r slug="${2:-}"
 
   agent_review_copilot_quota_read_cache || true
+  # An exhaustion recorded since the probe started is newer than what the probe read: leave it.
+  if [[ "${agent_review_copilot_quota_exhausted_today:-0}" == '1' ]]; then
+    return 0
+  fi
   # Preserve probe_expired so quota fallback still treats this agent as attempted.
   if [[ "${agent_review_copilot_quota_cache_source:-}" == 'probe_expired' ]]; then
     agent_review_copilot_quota_write_cache 0 probe_expired "${reason}" 0 0 '' '' "${slug}"
     return 0
   fi
-  agent_review_copilot_quota_write_cache 0 timeline_probed "${reason}" 0 '' '' '' "${slug}"
+  # A probe learns nothing about quota: keep today's confirmation. Dropping it left an agent that had already
+  # answered looking "asked but never answered", so no PR could request it again that day (#1045).
+  agent_review_copilot_quota_write_cache 0 timeline_probed "${reason}" \
+    "${agent_review_copilot_quota_confirmed_today:-0}" '' '' '' "${slug}"
 }
 
 # True when today's Copilot cache already records a negative timeline probe for this PR.
@@ -1583,54 +1594,25 @@ agent_review_quota_escalation_next_agent() {
   return 1
 }
 
-# Pick the single agent to use for today's quota probe / reviews on this PR.
-# The operator's preferred reviewer (AGENT_REVIEW_PREFERRED_AGENT) wins first when it is enabled, has
-# quota left and is not an inconclusive manual probe. Otherwise prefers the first confirmed agent in
-# escalation order; otherwise the first agent
-# that is not cached exhausted and has not already had an inconclusive manual probe.
+# Pick the single agent to use for today's quota probe / reviews on this PR: the first one in escalation order
+# (the operator's preferred reviewer, then the order of the chain) that can be asked. It can be asked when it is
+# not cached exhausted and is confirmed today, has had no inconclusive manual probe, or reviews by itself. A
+# confirmation never moves a later reviewer ahead of an earlier one that can still be asked (#1045).
 agent_review_quota_probe_agent_for_today() {
   local agent
-  local -r preferred="${AGENT_REVIEW_PREFERRED_AGENT:-}"
 
-  # The operator's preferred reviewer wins over another reviewer that is merely confirmed today, as
-  # long as it is enabled, not exhausted and not an inconclusive manual probe (#946).
-  if [[ -n "${preferred}" ]]; then
-    while IFS= read -r agent || [[ -n "${agent}" ]]; do
-      [[ "${agent}" == "${preferred}" ]] || continue
-      if agent_review_agent_quota_exhausted_for_agent "${agent}"; then
-        break
-      fi
-      if agent_review_agent_quota_confirmed_for_agent "${agent}" \
-        || ! agent_review_agent_quota_probe_attempted_for_agent "${agent}" \
-        || agent_review_agent_is_auto_review "${agent}"; then
-        printf '%s\n' "${agent}"
-        return 0
-      fi
-      break
-    done < <(agent_review_quota_escalation_agent_ids)
-  fi
   while IFS= read -r agent || [[ -n "${agent}" ]]; do
     [[ -z "${agent}" ]] && continue
     # Confirmed org-wide availability must still honor per-repo disables (#449).
     if agent_review_agent_quota_exhausted_for_agent "${agent}"; then
       continue
     fi
-    if agent_review_agent_quota_confirmed_for_agent "${agent}"; then
+    if agent_review_agent_quota_confirmed_for_agent "${agent}" \
+      || ! agent_review_agent_quota_probe_attempted_for_agent "${agent}" \
+      || agent_review_agent_is_auto_review "${agent}"; then
       printf '%s\n' "${agent}"
       return 0
     fi
-  done < <(agent_review_quota_escalation_agent_ids)
-  while IFS= read -r agent || [[ -n "${agent}" ]]; do
-    [[ -z "${agent}" ]] && continue
-    if agent_review_agent_quota_exhausted_for_agent "${agent}"; then
-      continue
-    fi
-    if agent_review_agent_quota_probe_attempted_for_agent "${agent}" \
-      && ! agent_review_agent_is_auto_review "${agent}"; then
-      continue
-    fi
-    printf '%s\n' "${agent}"
-    return 0
   done < <(agent_review_quota_escalation_agent_ids)
   return 1
 }
@@ -1693,7 +1675,85 @@ agent_review_agent_quota_status_label() {
     printf 'probe expired (no review within TTL; will not re-request today)\n'
     return 0
   fi
+  if agent_review_agent_quota_probe_attempted_for_agent "${agent_id}"; then
+    printf 'asked today without a confirmed review (will not re-request today)\n'
+    return 0
+  fi
   printf 'unconfirmed (will request to probe)\n'
+}
+
+# agent_review_quota_request_state_on_pr <agent> <repo> <pr> <snapshot> — prints "pending" when GitHub still shows a
+# review asked of <agent> and not delivered, "sent" when `request` would send nothing for another reason (already
+# reviewed), else "none".
+agent_review_quota_request_state_on_pr() {
+  local -r agent="$1" repo="$2" pr="$3" snapshot="$4"
+
+  if [[ -z "${pr}" ]]; then
+    printf 'none\n'
+    return 0
+  fi
+  (
+    agent_review_use_agent "${agent}"
+    # Bugbot is triggered by a comment, so it can be running with no review request listed: look at its check.
+    if { [[ -n "${snapshot}" ]] && agent_review_agent_requested_from_snapshot "${snapshot}"; } \
+      || { [[ "${agent}" == 'bugbot' ]] && agent_review_named_pr_check_is_pending "${repo}" "${pr}" 'Cursor Bugbot'; }; then
+      printf 'pending\n'
+    elif declare -F agent_review_profile_request_already_sent >/dev/null 2>&1 \
+      && agent_review_profile_request_already_sent "${repo}" "${pr}"; then
+      printf 'sent\n'
+    else
+      printf 'none\n'
+    fi
+  )
+}
+
+# agent_review_quota_manual_request_agent <repo> [pr] [snapshot] — prints the reviewer a manual `request` would reach
+# now, in escalation order (auto-reviewers excluded). Returns 2 with no output when a review of this PR is already
+# asked for and still coming, 1 when none can be asked. A probe still open on another PR blocks `request` for that
+# reviewer only, so the next one is considered; with no <pr> an open probe counts as pending.
+agent_review_quota_manual_request_agent() {
+  local -r repo="${1:-}" pr="${2:-}" snapshot="${3:-}"
+  local -x AGENT_REVIEW_GITHUB_REPO="${repo}"
+  local agent candidate='' state
+
+  while IFS= read -r agent || [[ -n "${agent}" ]]; do
+    [[ -n "${agent}" && "${agent}" != 'coderabbit' ]] || continue
+    agent_review_reviewers_is_enabled "${agent}" "${repo}" || continue
+    state="$(agent_review_quota_request_state_on_pr "${agent}" "${repo}" "${pr}" "${snapshot}")"
+    [[ "${state}" != 'pending' ]] || return 2
+    if agent_review_agent_quota_probe_requested_for_agent "${agent}"; then
+      [[ -n "${pr}" ]] || return 2
+      continue
+    fi
+    if [[ -z "${candidate}" && "${state}" == 'none' ]] && ! agent_review_agent_quota_exhausted_for_agent "${agent}" \
+      && ! { [[ "${agent}" == 'bugbot' ]] && agent_review_bugbot_quota_repo_is_disabled "${repo}"; }; then
+      candidate="${agent}"
+    fi
+  done < <(agent_review_quota_escalation_agent_ids)
+  [[ -n "${candidate}" ]] || return 1
+  printf '%s\n' "${candidate}"
+}
+
+# agent_review_quota_fallback_skip_reasons <repo> — one line saying, for each reviewer the loop can ask (Copilot,
+# Bugbot), why it will not be asked automatically (#1045).
+agent_review_quota_fallback_skip_reasons() {
+  local -r repo="${1:-}"
+  local agent reason retry_after out=''
+
+  for agent in copilot bugbot; do
+    if ! agent_review_reviewers_is_enabled "${agent}" "${repo}"; then
+      reason='not enabled for this repository'
+    elif [[ "${agent}" == 'bugbot' ]] && agent_review_bugbot_quota_repo_is_disabled "${repo}"; then
+      reason='turned off for this repository (bugbot disabled_repos)'
+    elif agent_review_agent_quota_exhausted_for_agent "${agent}"; then
+      retry_after="$(agent_review_agent_quota_cache_retry_after_for_agent "${agent}" 2>/dev/null || true)"
+      reason="quota exhausted${retry_after:+ until ${retry_after}}"
+    else
+      reason="$(agent_review_agent_quota_status_label "${agent}")"
+    fi
+    out+="${out:+; }${agent}: ${reason}"
+  done
+  printf '%s\n' "${out}"
 }
 
 # Log Copilot, Bugbot, and CodeRabbit quota status once at loop start / cycle preamble.
