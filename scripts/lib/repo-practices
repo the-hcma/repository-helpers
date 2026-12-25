@@ -1162,57 +1162,103 @@ rp_contents_tree_lookup() {
 
 # Pre-PR overlay: GITHUB_REPO_LINT_LOCAL_TREE=<dir> with GITHUB_REPO_LINT_LOCAL_TREE_SLUG=<owner/name> makes the
 # repository-file reads of that one repository (paths, file text, the workflow and systemd listings, the agent-bootstrap
-# symlink probe) come from the committed HEAD tree of the checkout instead of the default branch on GitHub, so a branch
-# that adds what the lint requires is judged as it will look once merged (otherwise it can never pass before it
-# merges). Git objects are read, never the working tree: an untracked, ignored or uncommitted file does not count, and
-# a symlink is read as a symlink. Only reads without an explicit ref are redirected; rulesets, protection and every
-# other API read stay on GitHub.
+# symlink probe) come from one committed tree of the checkout instead of the default branch on GitHub, so a branch that
+# adds what the lint requires is judged as it will look once merged (otherwise it can never pass before it merges).
+# GITHUB_REPO_LINT_LOCAL_TREE_REF pins the tree id the caller keyed its pass reuse on (default: the HEAD tree). Git
+# objects are read, never the working tree: an untracked, ignored or uncommitted file does not count. Only reads without
+# an explicit ref are redirected; rulesets, protection and every other API read stay on GitHub.
 rp_local_tree_active() {
   local -r slug="$1"
   local -r dir="${GITHUB_REPO_LINT_LOCAL_TREE:-}"
 
   [[ -n "$dir" && "$slug" == "${GITHUB_REPO_LINT_LOCAL_TREE_SLUG:-}" ]] || return 1
-  git -C "$dir" rev-parse --verify --quiet 'HEAD^{tree}' >/dev/null 2>&1
+  rp_runner_exec_stdout "repo-practices local tree resolve" --probe \
+    -- git -C "$dir" rev-parse --verify --quiet "${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}" >/dev/null
 }
 
-# rp_local_tree_safe_path <path> — a relative path that stays inside the repository.
-rp_local_tree_safe_path() {
-  [[ -n "$1" && "$1" != /* && "$1" != *..* ]]
+# rp_local_tree_git <label> <git args…> — one git read of the overlaid checkout, recorded by the runner.
+rp_local_tree_git() {
+  local -r label="$1"
+  shift
+  rp_runner_exec_stdout "repo-practices local tree ${label}" --probe -- git -C "$GITHUB_REPO_LINT_LOCAL_TREE" "$@"
 }
 
-# rp_local_tree_has <slug> <path> — the path exists in HEAD (file, symlink or directory).
+# rp_local_tree_norm <path> — the path as the Contents API resolves it (no leading ./, no empty or . segments, no
+# trailing slash); exit 1 for an absolute path or one that climbs out of the repository. A name that merely contains
+# two dots (docs/a..b.md) is fine.
+rp_local_tree_norm() {
+  local -a parts=() out=()
+  local part
+  [[ -n "$1" && "$1" != /* ]] || return 1
+  IFS=/ read -r -a parts <<<"$1"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      '' | .) ;;
+      ..) return 1 ;;
+      *) out+=("$part") ;;
+    esac
+  done
+  (( ${#out[@]} > 0 )) || return 1
+  local IFS=/
+  printf '%s' "${out[*]}"
+}
+
+# rp_local_tree_has <slug> <path> — the path exists in the tree (file, symlink or directory).
 rp_local_tree_has() {
-  rp_local_tree_safe_path "$2" || return 1
-  # cat-file exits 128 for a missing path; the callers read only 1 as "not found"
-  git -C "$GITHUB_REPO_LINT_LOCAL_TREE" cat-file -e "HEAD:${2%/}" 2>/dev/null || return 1
+  local norm
+  norm="$(rp_local_tree_norm "$2")" || return 1
+  # git exits 128 for a missing path; the callers read only 1 as "not found"
+  rp_local_tree_git exists cat-file -e "${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}:${norm}" >/dev/null || return 1
 }
 
-# rp_local_tree_text <slug> <path> — the committed text of a regular file; exit 1 when absent, a directory or empty.
+# rp_local_tree_text <slug> <path> — the committed text of a file, as the Contents API gives it: an in-repo symlink to a
+# file reads as that file's text; exit 1 when absent, a directory, a dangling or outside symlink, or empty.
 rp_local_tree_text() {
-  local text
-  rp_local_tree_safe_path "$2" || return 1
-  [[ "$(git -C "$GITHUB_REPO_LINT_LOCAL_TREE" cat-file -t "HEAD:${2}" 2>/dev/null)" == blob ]] || return 1
-  text="$(git -C "$GITHUB_REPO_LINT_LOCAL_TREE" show "HEAD:${2}" 2>/dev/null; printf x)"
+  local norm kind mode target dir resolved text
+  local -r tree="${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}"
+  norm="$(rp_local_tree_norm "$2")" || return 1
+  mode="$(rp_local_tree_git mode ls-tree "$tree" -- "$norm")" || return 1
+  mode="${mode%% *}"
+  if [[ "$mode" == 120000 ]]; then
+    target="$(rp_local_tree_git link show "${tree}:${norm}")" || return 1
+    dir="${norm%/*}"
+    [[ "$dir" == "$norm" ]] && dir=''
+    [[ "$target" == /* ]] && return 1
+    resolved="$(rp_local_tree_norm "${dir:+${dir}/}${target}")" || return 1
+    norm="$resolved"
+    mode="$(rp_local_tree_git mode ls-tree "$tree" -- "$norm")" || return 1
+    mode="${mode%% *}"
+  fi
+  [[ "$mode" == 100644 || "$mode" == 100755 ]] || return 1
+  kind="$(rp_local_tree_git kind cat-file -t "${tree}:${norm}")" || return 1
+  [[ "$kind" == blob ]] || return 1
+  text="$(rp_local_tree_git text show "${tree}:${norm}"; printf x)" || return 1
   text="${text%x}"
-  [[ -n "$text" ]] || return 1
+  [[ -n "${text//[[:space:]]/}" ]] || return 1
   printf '%s' "$text"
 }
 
-# rp_local_tree_contents_json <slug> <path> — the same JSON the Contents API returns for the path: an array of
-# {name,type} for a directory, {type:"symlink",target} for a symlink, {type:"file"} for a file. Exit 1 when absent.
+# rp_local_tree_contents_json <slug> <path> — what the callers read of a Contents response: an array of {name,type} for a
+# directory (names are literal, read with -z), {type:"symlink",target} for a symlink, {type:"file"} for a file. Exit 1
+# when absent.
 rp_local_tree_contents_json() {
-  local mode kind
-  rp_local_tree_safe_path "$2" || return 1
-  kind="$(git -C "$GITHUB_REPO_LINT_LOCAL_TREE" cat-file -t "HEAD:${2%/}" 2>/dev/null)" || return 1
+  local norm kind mode listing
+  local -r tree="${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}"
+  norm="$(rp_local_tree_norm "$2")" || return 1
+  kind="$(rp_local_tree_git kind cat-file -t "${tree}:${norm}")" || return 1
   case "$kind" in
     tree)
-      git -C "$GITHUB_REPO_LINT_LOCAL_TREE" ls-tree "HEAD:${2%/}" \
-        | jq -c -s -R 'split("\n") | map(select(length > 0) | capture("^(?<mode>[0-7]+) (?<kind>[a-z]+) [0-9a-f]+\t(?<name>.*)$")) | map({name, type: (if .kind == "tree" then "dir" elif .mode == "120000" then "symlink" else "file" end)})'
+      # core.quotePath=false keeps non-ASCII names literal; a command substitution cannot carry the NULs of -z, so a
+      # name holding a newline is not listed (not a valid workflow or unit name anyway)
+      listing="$(rp_local_tree_git listing -c core.quotePath=false ls-tree "$tree" -- "${norm}/")" || return 1
+      rp_runner_jq_file "repo-practices local tree listing json" "$listing" -c -R -s \
+        'split("\n") | map(select(length > 0) | capture("^(?<mode>[0-7]+) (?<kind>[a-z]+) [0-9a-f]+\t(?<name>.*)$")) | map({name: (.name | split("/") | last), type: (if .kind == "tree" then "dir" elif .mode == "120000" then "symlink" else "file" end)})'
       ;;
     blob)
-      mode="$(git -C "$GITHUB_REPO_LINT_LOCAL_TREE" ls-tree HEAD -- "${2%/}" | cut -d' ' -f1)"
-      if [[ "$mode" == 120000 ]]; then
-        jq -n -c --arg t "$(git -C "$GITHUB_REPO_LINT_LOCAL_TREE" show "HEAD:${2%/}")" '{type: "symlink", target: $t}'
+      mode="$(rp_local_tree_git mode ls-tree "$tree" -- "$norm")" || return 1
+      if [[ "${mode%% *}" == 120000 ]]; then
+        rp_runner_jq_n "repo-practices local tree symlink" -c --arg t "$(rp_local_tree_git link show "${tree}:${norm}")" \
+          '{type: "symlink", target: $t}'
       else
         printf '{"type":"file"}'
       fi
@@ -13638,7 +13684,7 @@ rp_repo_reuse_key() {
   # the overlay judges the committed tree of its checkout, so a new commit there must not reuse an older pass
   local local_tree_hash='none'
   if rp_local_tree_active "$slug"; then
-    local_tree_hash="$(git -C "$GITHUB_REPO_LINT_LOCAL_TREE" rev-parse 'HEAD^{tree}')" || return 1
+    local_tree_hash="$(rp_local_tree_git key rev-parse --verify "${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}")" || return 1
   fi
   ledger_file="$(secret_audit_ledger_path 2>/dev/null)" || ledger_file=''
   # the intake ledger is host state the strict audit judges, and a local clone's .gitignore feeds the ignore probes
