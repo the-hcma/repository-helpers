@@ -15,7 +15,7 @@ Installation tokens last one hour, and the jobs can run for hours, so they are r
 Guarantees:
 
 - **Opt-in.** With `GITHUB_APP_SECRET_SOURCE` unset nothing changes: the job keeps its ambient `gh` credentials and prints one `NOTE: GITHUB_APP_AUTH_DISABLED` line.
-- **Fail closed.** With a source set, any failure (bad config, unreadable key, Key Vault refusal, GitHub refusing the mint) stops the job with one `ERROR: GITHUB_APP_AUTH_FAILED job=... source=... reason=...` line. The ambient `GH_TOKEN` / `GITHUB_TOKEN` are dropped first, and a failed activation leaves `GH_TOKEN` at a placeholder, so `gh` answers 401 instead of quietly using the operator's keyring login.
+- **Fail closed.** With a source set, any failure (bad config, unreadable key, Key Vault refusal, GitHub refusing the mint) stops the job with one `ERROR: GITHUB_APP_AUTH_FAILED job=... source=... reason=...` line (`audit-log-digest` is the exception: it reads the audit log with the owner's token, so it still emails a `FAILED` digest without the workflow files and exits 1). The ambient `GH_TOKEN` / `GITHUB_TOKEN` are dropped first, and a failed activation leaves `GH_TOKEN` at a placeholder, so `gh` answers 401 instead of quietly using the operator's keyring login.
 - **No secrets in output.** The PEM, the JWT, the Key Vault bearer token and the installation token travel only through shell variables, pipes, `curl --config -` (stdin) and the child's environment, never argv and never a log line. The key reaches `openssl` through a pipe, not a file on disk, and the runner keeps each command's output in its session directory, so the captured output of every command that carries a secret (the mint response, the Key Vault body, the extracted key and tokens) is emptied right after it is read, and those commands run with `--probe` so a failure never prints it.
 - **Bounded remote calls.** Every Key Vault and identity request has a 5 second connect and 15 second total timeout and is attempted at most 3 times in total (2 retries), retrying only transport errors, 429 and 5xx (`GITHUB_APP_AUTH_RETRY_SLEEP_S` sets the back-off base, default 2). A 401, 403 or 404 is final.
 
@@ -34,7 +34,7 @@ Identifiers and coordinates only. The key bytes never go in an env file.
 | `AZURE_KEYVAULT_SECRET_VERSION` | `azure-keyvault` | Optional. Pin one version. Default: the current version. |
 | `AZURE_CLIENT_ID` | `azure-keyvault` | Optional. Selects a user-assigned managed identity. |
 | `AZURE_KEYVAULT_RESOURCE` | `azure-keyvault` | Optional token audience for sovereign clouds. Default `https://vault.azure.net`. |
-| `GITHUB_APP_PERMISSIONS_<JOB>` / `GITHUB_APP_PERMISSIONS` | all | Optional JSON such as `{"contents":"read"}` (single-quote the whole value in an env file, which is sourced by bash) that narrows the token below the installation's permissions. `<JOB>` is `DEP_UPDATER`, `GITHUB_REPO_LINT` or `SECRET_AUDIT`; the per-job variable wins. |
+| `GITHUB_APP_PERMISSIONS_<JOB>` / `GITHUB_APP_PERMISSIONS` | all | Optional JSON such as `{"contents":"read"}` (single-quote the whole value in an env file, which is sourced by bash) that narrows the token below the installation's permissions. `<JOB>` is `AUDIT_LOG_DIGEST`, `DEP_UPDATER`, `GITHUB_REPO_LINT` or `SECRET_AUDIT`; the per-job variable wins. |
 | `GITHUB_APP_TOKEN_MIN_TTL_S` | `dep-updater`, `github-repo-lint` | Re-mint when less than this is left. Default 1200. |
 | `GITHUB_APP_SECRET_SOURCE_<JOB>` | all | Optional per-job override of the source; set empty to keep one job on the operator login while the others move (for example `GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT=`). |
 
@@ -57,7 +57,7 @@ sudo install -d -m 700 -o "$USER" /var/lib/repository-helpers
 install -m 600 /path/to/downloaded-app-key.pem /var/lib/repository-helpers/app-key.pem
 ```
 
-`~/.config/dep-updater.env` (mode 600, shared by the three jobs):
+`~/.config/dep-updater.env` (mode 600, shared by the jobs):
 
 ```bash
 GITHUB_APP_SECRET_SOURCE=local
@@ -124,7 +124,7 @@ These depend on GitHub's rules for App identities and on how the jobs are built;
 - **Environment approvals.** `scripts/dev/approve-pending-deployments` approves waiting environment jobs, which needs a required reviewer; an App cannot be one. `dep-updater` runs that during its CI wait, so a path-filtered workflow that waits on a protected environment still needs the operator identity (or a reviewer team) for that step.
 - **Code owner review.** `protect-main` bypasses `require_code_owner_review` for the `OrganizationAdmin` role, not for an App, so an App-authored PR still waits for the owner's review before the merge queue lands it.
 - **Git over the network.** The installation token authenticates HTTPS only, so with a source set the library rewrites `git@github.com:` and `ssh://git@github.com/` remotes to HTTPS and resets the credential helper list to `gh auth git-credential` (which answers with `GH_TOKEN`) for the job. A clone with an SSH origin or a cached keychain login therefore pushes over HTTPS with the App token. A rule in the service user's own git config that rewrites HTTPS to SSH (`url.<ssh>.insteadOf` or `pushInsteadOf`) is not overridden, so keep such rules out of the service account. The same goes for a repository-local `http.<url>.extraheader` stored in a scanned checkout other than the one the job starts in (the library resets the headers it finds in the starting checkout and the user's own config, not those of every sibling clone), so keep stored `Authorization` headers out of the service account's clones. This needs git 2.31 or newer (`GIT_CONFIG_COUNT`) and `gh` on the unit's `PATH`; check a push on the first oneshot.
-- **`secret-audit` has two open questions, so it does not follow the shared source.** The code enforces that: `secret-audit` runs under the App only when `GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT` is set to a source by name, and the shared `GITHUB_APP_SECRET_SOURCE` of the other two jobs never applies to it (it logs `NOTE: GITHUB_APP_AUTH_DISABLED` and keeps the operator login). The nightly sweep is one `trufflehog github --org` process with a two hour limit, and a token cannot be renewed under a running process, so a sweep that runs past about an hour would lose authentication part way. TruffleHog's token mode may also assume a user token (it can call `GET /user`, which an installation token cannot). Neither is verified here. Until the first oneshot (#963) proves a full sweep, leave `GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT` unset (or empty) and move the other two jobs.
+- **`secret-audit` has two open questions, so it does not follow the shared source.** The code enforces that: `secret-audit` runs under the App only when `GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT` is set to a source by name, and the shared `GITHUB_APP_SECRET_SOURCE` of the other jobs never applies to it (it logs `NOTE: GITHUB_APP_AUTH_DISABLED` and keeps the operator login). The nightly sweep is one `trufflehog github --org` process with a two hour limit, and a token cannot be renewed under a running process, so a sweep that runs past about an hour would lose authentication part way. TruffleHog's token mode may also assume a user token (it can call `GET /user`, which an installation token cannot). Neither is verified here. Until the first oneshot (#963) proves a full sweep, leave `GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT` unset (or empty) and move the other two jobs.
 - **Commit signing is separate.** The commits `dep-updater` makes are signed by the host's git signing key, as before; the App token only authenticates the API and push.
 
 ## Moving the timers to tron
@@ -133,12 +133,12 @@ The units are pinned to one host with `ConditionHost=` lines that `setup-service
 
 1. **Tron prerequisites.** Install the toolchain the jobs call (`gh`, `jq`, `openssl`, `curl`, GNU coreutils, `rg`, `uv`, `pnpm`, `cargo` as listed in AGENTS.md) and clone the scan root (`DEP_UPDATER_BATCH_SCAN_ROOT`, default the parent of this checkout) on tron's local disk.
 2. **Key.** Put the PEM on tron's local disk (above) and set the variables in `~/.config/dep-updater.env`.
-3. **Host-local state to copy, after step 4.** `~/scratch/repository-helpers/` is not in git and not under the NFS home; in particular `secret-audit-intake.json` (the intake ledger) and, if you want the history, the batch logs and `dep-updater-batch-timings.jsonl`. Do the copy after step 4 has confirmed that all three services on the old host are inactive and before step 6 arms the timers on tron: a sweep still running when you copy can update the ledger afterwards, and tron would start from an older one. Copy it before the first tron run, or the intake ledger check starts from an empty ledger.
+3. **Host-local state to copy, after step 4.** `~/scratch/repository-helpers/` is not in git and not under the NFS home; in particular `secret-audit-intake.json` (the intake ledger) and, if you want the history, the batch logs and `dep-updater-batch-timings.jsonl`. Do the copy after step 4 has confirmed that all the services on the old host are inactive and before step 6 arms the timers on tron: a sweep still running when you copy can update the ledger afterwards, and tron would start from an older one. Copy it before the first tron run, or the intake ledger check starts from an empty ledger.
 4. **Stop the old host first.** Editing the shared unit files does not reload meerkat's running user manager, and `setup-service` runs `daemon-reload` only on the host it is run from, so meerkat would keep its old guards and active timers and both hosts could run the jobs. On meerkat, stop the timers, wait for any running job to finish, and keep them enabled (use `stop`, not `disable`, so the shared wants links survive):
 
    ```bash
-   systemctl --user stop dep-updater.timer github-repo-lint.timer secret-audit.timer
-   systemctl --user is-active dep-updater.service github-repo-lint.service secret-audit.service   # all "inactive" before you go on
+   systemctl --user stop audit-log-digest.timer dep-updater.timer github-repo-lint.timer secret-audit.timer
+   systemctl --user is-active audit-log-digest.service dep-updater.service github-repo-lint.service secret-audit.service   # all "inactive" before you go on
    ```
 
    After tron has regenerated the units (step 6), run `systemctl --user daemon-reload` on meerkat too, so its manager reads the new `ConditionHost=` guards and its timers stay quiet.
@@ -151,8 +151,8 @@ The units are pinned to one host with `ConditionHost=` lines that `setup-service
    rm user-services-host-fqdn user-services-machine-id
    ```
 
-6. **Install on tron** from this repository: `./scripts/setup-service`, `./scripts/setup-github-repo-lint` and `./scripts/setup-secret-audit`. Each captures tron's FQDN and `/etc/machine-id`, injects the `ConditionHost=` lines and arms the timers on tron only.
-7. **Check that only tron fires.** On tron, `systemctl --user list-timers` lists the three timers with a next run. On meerkat the injected `ConditionHost=` lines name tron, so the units cannot start there even though the files are shared: check that no meerkat-side run appears in `journalctl --user` after the cutover. Never disable timers from the standby (that removes the shared links).
+6. **Install on tron** from this repository: `./scripts/setup-service`, `./scripts/setup-audit-log-digest`, `./scripts/setup-github-repo-lint` and `./scripts/setup-secret-audit`. Each captures tron's FQDN and `/etc/machine-id`, injects the `ConditionHost=` lines and arms the timers on tron only.
+7. **Check that only tron fires.** On tron, `systemctl --user list-timers` lists the timers above with a next run. On meerkat the injected `ConditionHost=` lines name tron, so the units cannot start there even though the files are shared: check that no meerkat-side run appears in `journalctl --user` after the cutover. Never disable timers from the standby (that removes the shared links).
 
 ## Validation
 

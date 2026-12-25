@@ -87,7 +87,7 @@ The services have different responsibilities:
 
 ## GitHub App authentication (timers)
 
-The three timers can run under an org GitHub App installation instead of the operator's `gh` login by setting `GITHUB_APP_SECRET_SOURCE` in `~/.config/dep-updater.env` (shared by all three units): `local` reads the App private key from a mode 600 file on the service host's local disk, and `azure-keyvault` reads it from Azure Key Vault with the container's managed identity. The jobs then mint a short-lived installation token at start, fail closed if that does not work, and never fall back to the operator token. The key stays off the NFS-shared home, out of git and out of every env file.
+The `audit-log-digest`, `dep-updater`, `github-repo-lint` and `secret-audit` timers can run under an org GitHub App installation instead of the operator's `gh` login by setting `GITHUB_APP_SECRET_SOURCE` in `~/.config/dep-updater.env` (shared by these units; `secret-audit` needs its own `GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT`): `local` reads the App private key from a mode 600 file on the service host's local disk, and `azure-keyvault` reads it from Azure Key Vault with the container's managed identity. The jobs then mint a short-lived installation token at start, fail closed if that does not work, and never fall back to the operator token. The key stays off the NFS-shared home, out of git and out of every env file.
 
 [docs/github-app-auth.md](./github-app-auth.md) has the configuration table, the Key Vault secret shape and rotation, the permissions each job needs, the checklist for moving the service host from meerkat to tron, and how to validate the first run.
 
