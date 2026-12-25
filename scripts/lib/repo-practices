@@ -1171,9 +1171,9 @@ rp_local_tree_active() {
   local -r slug="$1"
   local -r dir="${GITHUB_REPO_LINT_LOCAL_TREE:-}"
 
-  [[ -n "$dir" && "$slug" == "${GITHUB_REPO_LINT_LOCAL_TREE_SLUG:-}" ]] || return 1
-  rp_runner_exec_stdout "repo-practices local tree resolve" --probe \
-    -- git -C "$dir" rev-parse --verify --quiet "${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}" >/dev/null
+  # Configuration only: once set for this repository the overlay is on, and a tree git cannot read is an error on each
+  # read (exit 2), never a silent fall back to the default branch on GitHub.
+  [[ -n "$dir" && "$slug" == "${GITHUB_REPO_LINT_LOCAL_TREE_SLUG:-}" ]]
 }
 
 # rp_local_tree_git <label> <git args…> — one git read of the overlaid checkout, recorded by the runner.
@@ -1207,37 +1207,45 @@ rp_local_tree_norm() {
   printf '%s' "${kept[*]}"
 }
 
-# rp_local_tree_has <slug> <path> — the path exists in the tree (file, symlink or directory).
+# rp_local_tree_mode <normalized path> — prints the git mode of the entry (040000 directory, 120000 symlink, 100644 and
+# 100755 files); exit 1 when the path is not in the tree, exit 2 when git itself cannot read the tree.
+rp_local_tree_mode() {
+  local out
+  out="$(rp_local_tree_git mode ls-tree "${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}" -- "$1")" || return 2
+  [[ -n "$out" ]] || return 1
+  printf '%s' "${out%% *}"
+}
+
+# rp_local_tree_has <slug> <path> — 0 when the path exists in the tree (file, symlink or directory), 1 when absent, 2 when
+# git cannot read the tree.
 rp_local_tree_has() {
-  local norm
+  local norm rc=0
   norm="$(rp_local_tree_norm "$2")" || return 1
-  # git exits 128 for a missing path; the callers read only 1 as "not found"
-  rp_local_tree_git exists cat-file -e "${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}:${norm}" >/dev/null || return 1
+  rp_local_tree_mode "$norm" >/dev/null || rc=$?
+  return "$rc"
 }
 
 # rp_local_tree_text <slug> <path> — the committed text of a file, as the Contents API gives it: an in-repo symlink to a
-# file reads as that file's text; exit 1 when absent, a directory, a dangling or outside symlink, or empty.
+# file reads as that file's text; exit 1 when absent, a directory, a dangling or outside symlink, or empty; exit 2
+# when git itself cannot read the tree (an unreadable pinned id, a corrupt object), like an API error.
 rp_local_tree_text() {
-  local norm kind mode target dir resolved text
+  local norm kind mode target dir resolved text rc=0
   local -r tree="${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}"
   norm="$(rp_local_tree_norm "$2")" || return 1
-  mode="$(rp_local_tree_git mode ls-tree "$tree" -- "$norm")" || return 1
-  mode="${mode%% *}"
+  mode="$(rp_local_tree_mode "$norm")" || return $?
   if [[ "$mode" == 120000 ]]; then
-    target="$(rp_local_tree_git link show "${tree}:${norm}")" || return 1
+    target="$(rp_local_tree_git link show "${tree}:${norm}")" || return 2
     dir="${norm%/*}"
     [[ "$dir" == "$norm" ]] && dir=''
     [[ "$target" == /* ]] && return 1
     resolved="$(rp_local_tree_norm "${dir:+${dir}/}${target}")" || return 1
     norm="$resolved"
-    mode="$(rp_local_tree_git mode ls-tree "$tree" -- "$norm")" || return 1
-    mode="${mode%% *}"
+    mode="$(rp_local_tree_mode "$norm")" || return $?
   fi
   [[ "$mode" == 100644 || "$mode" == 100755 ]] || return 1
-  kind="$(rp_local_tree_git kind cat-file -t "${tree}:${norm}")" || return 1
-  [[ "$kind" == blob ]] || return 1
-  text="$(rp_local_tree_git text show "${tree}:${norm}"; printf x)" || return 1
-  text="${text%x}"
+  # read the blob and its end marker together, so an empty file is told apart from a failed read
+  text="$(rp_local_tree_git text show "${tree}:${norm}")" || rc=$?
+  (( rc == 0 )) || return 2
   [[ -n "${text//[[:space:]]/}" ]] || return 1
   printf '%s' "$text"
 }
@@ -1246,28 +1254,23 @@ rp_local_tree_text() {
 # directory (names as git prints them with core.quotePath=false: a name holding a quote, backslash or tab stays C-quoted), {type:"symlink",target} for a symlink, {type:"file"} for a file. Exit 1
 # when absent.
 rp_local_tree_contents_json() {
-  local norm kind mode listing
+  local norm mode listing
   local -r tree="${GITHUB_REPO_LINT_LOCAL_TREE_REF:-HEAD}^{tree}"
   norm="$(rp_local_tree_norm "$2")" || return 1
-  kind="$(rp_local_tree_git kind cat-file -t "${tree}:${norm}")" || return 1
-  case "$kind" in
-    tree)
+  mode="$(rp_local_tree_mode "$norm")" || return $?
+  case "$mode" in
+    040000)
       # core.quotePath=false keeps non-ASCII names literal; a command substitution cannot carry the NULs of -z, so a
       # name holding a newline is not listed (not a valid workflow or unit name anyway)
-      listing="$(rp_local_tree_git listing -c core.quotePath=false ls-tree "$tree" -- "${norm}/")" || return 1
+      listing="$(rp_local_tree_git listing -c core.quotePath=false ls-tree "$tree" -- "${norm}/")" || return 2
       rp_runner_jq_file "repo-practices local tree listing json" "$listing" -c -R -s \
         'split("\n") | map(select(length > 0) | capture("^(?<mode>[0-7]+) (?<kind>[a-z]+) [0-9a-f]+\t(?<name>.*)$")) | map({name: (.name | split("/") | last), type: (if .kind == "tree" then "dir" elif .mode == "120000" then "symlink" else "file" end)})'
       ;;
-    blob)
-      mode="$(rp_local_tree_git mode ls-tree "$tree" -- "$norm")" || return 1
-      if [[ "${mode%% *}" == 120000 ]]; then
-        rp_runner_jq_n "repo-practices local tree symlink" -c --arg t "$(rp_local_tree_git link show "${tree}:${norm}")" \
-          '{type: "symlink", target: $t}'
-      else
-        printf '{"type":"file"}'
-      fi
+    120000)
+      rp_runner_jq_n "repo-practices local tree symlink" -c \
+        --arg t "$(rp_local_tree_git link show "${tree}:${norm}")" '{type: "symlink", target: $t}'
       ;;
-    *) return 1 ;;
+    *) printf '{"type":"file"}' ;;
   esac
 }
 
@@ -3499,8 +3502,8 @@ rp_agent_bootstrap_path_is_agents_symlink() {
     if rp_local_tree_active "$slug"; then
       response="$(rp_local_tree_contents_json "$slug" "$path")"
       exit_code=$?
-      # absent from the committed tree is "not found" (1), the same as a 404 from GitHub
-      (( exit_code == 0 )) || { set -e; return 1; }
+      # absent from the committed tree is "not found" (1), like a 404; a git read failure (2) stays an error
+      (( exit_code == 0 )) || { set -e; return "$exit_code"; }
     else
       response="$(rp_runner_gh_api_stream "repo-practices agent-bootstrap symlink probe ${path}" --probe \
         "repos/${slug}/contents/${path}")"
@@ -7777,8 +7780,11 @@ rp_fetch_ci_workflow_text() {
   # The probe just succeeded, so a failing content request is an API error, not an absent file: map it
   # to 2 instead of leaking gh's raw status or an empty text (#800).
   if rp_local_tree_active "$slug"; then
-    rp_local_tree_text "$slug" '.github/workflows/ci.yml' || return 2
-    return
+    local text_rc=0
+    rp_local_tree_text "$slug" '.github/workflows/ci.yml' || text_rc=$?
+    # an empty committed ci.yml is empty text, as the API gives it; only a git failure is an error
+    (( text_rc == 2 )) && return 2
+    return 0
   fi
   encoded="$(rp_runner_gh_api_stream "repo-practices ci.yml content" --probe \
     "repos/${slug}/contents/.github/workflows/ci.yml" --jq '.content')" || return 2
@@ -11818,8 +11824,8 @@ rp_fetch_systemd_unit_names() {
     if rp_local_tree_active "$slug"; then
       response="$(rp_local_tree_contents_json "$slug" 'etc/systemd')"
       fetch_exit_code=$?
-      # absent from the committed tree is "not found" (1), the same as a 404 from GitHub
-      (( fetch_exit_code == 0 )) || { set -e; return 1; }
+      # absent from the committed tree is "not found" (1), like a 404; a git read failure (2) stays an error
+      (( fetch_exit_code == 0 )) || { set -e; return "$fetch_exit_code"; }
     else
       response="$(rp_runner_gh_api_stream "repo-practices gh list systemd units" --probe \
         "repos/${slug}/contents/etc/systemd")"
