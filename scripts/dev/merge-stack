@@ -11,7 +11,7 @@
 #                          gh pr merge <pr> --squash --match-head-commit <sha>
 #                                                            (neither queue nor auto-merge: nothing to enqueue into, so it
 #                                                             merges now, pinned to the head it checked, but only a PR with
-#                                                             mergeStateStatus CLEAN and every check green, on the
+#                                                             mergeStateStatus CLEAN or UNSTABLE, checks green, on the
 #                                                             default branch and known not to be in a stack; otherwise
 #                                                             refused. No reported check at all merges only with
 #                                                             --allow-no-checks)
@@ -910,7 +910,8 @@ require_direct_not_stacked() {
   fi
 }
 
-# require_direct_ready — the gate for a direct merge: mergeStateStatus is CLEAN and every check on the head is
+# require_direct_ready — the gate for a direct merge: mergeStateStatus is CLEAN (or UNSTABLE, which with every
+# non-optional check green can only come from an optional one, #1062) and every non-optional check on the head is
 # green (a success, skipped or neutral conclusion; a pending or failing check is not). Without a queue or
 # auto-merge nothing waits for pending checks, so a PR that is not ready now is refused, never merged on hope.
 # The gate judges readiness only from what GitHub reports on the PR (the check rollup and mergeStateStatus). It does
@@ -922,12 +923,19 @@ require_direct_not_stacked() {
 # always the state of the head being pinned. Every re-read must report the same head as the first: a head that moves
 # (even one that moves away and back) refuses. Exits 2 with nothing merged.
 require_direct_ready() {
-  local snapshot oid merge_state checks attempt pinned=''
+  local snapshot oid merge_state checks attempt pinned='' optional_json optional_def
 
+  # An optional check (the macOS suite by default, #1062) never decides readiness, as in the gates. Read in a
+  # subshell, as note_optional_check_failures does; the names become a jq prefix of the filter.
+  optional_json="$(
+    # shellcheck disable=SC1091  # sibling lib, sourced at runtime
+    source "${script_dir}/../lib/ci-check-rollup" && ci_rollup_optional_checks_json
+  )" || optional_json='[]'
+  optional_def="${optional_json} as \$optional | "
   for attempt in 1 2 3; do
     # CheckRun entries carry .conclusion ("" while running), status contexts carry .state; both must be a green value.
     # shellcheck disable=SC2016  # $pr and $v are jq variables, not shell expansions
-    snapshot="$(gh_read "merge-stack gh pr view ${pr_number} snapshot" pr view "$pr_number" "${repo_flags[@]+"${repo_flags[@]}"}" --json headRefOid,mergeStateStatus,statusCheckRollup --jq '. as $pr | ($pr.statusCheckRollup // []) | map(.conclusion // .state // "") as $v | [($pr.headRefOid // "-"), ($pr.mergeStateStatus // "UNKNOWN"), (if ($v | length) == 0 then "none" elif ($v | any(.[]; IN("SUCCESS", "SKIPPED", "NEUTRAL", "", "PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED") | not)) then "red" elif ($v | any(.[]; IN("", "PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"))) then "pending" else "green" end)] | join(" ")')" || snapshot=''
+    snapshot="$(gh_read "merge-stack gh pr view ${pr_number} snapshot" pr view "$pr_number" "${repo_flags[@]+"${repo_flags[@]}"}" --json headRefOid,mergeStateStatus,statusCheckRollup --jq "${optional_def}"'. as $pr | ($pr.statusCheckRollup // []) | map(select((.name // .context // "") as $n | ($optional | index($n)) == null) | (.conclusion // .state // "")) as $v | [($pr.headRefOid // "-"), ($pr.mergeStateStatus // "UNKNOWN"), (if ($v | length) == 0 then (if (($pr.statusCheckRollup // []) | length) > 0 then "green" else "none" end) elif ($v | any(.[]; IN("SUCCESS", "SKIPPED", "NEUTRAL", "", "PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED") | not)) then "red" elif ($v | any(.[]; IN("", "PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"))) then "pending" else "green" end)] | join(" ")')" || snapshot=''
     read -r oid merge_state checks <<<"$snapshot"
     if [[ ! "$oid" =~ ^[0-9a-f]{40}$ ]]; then
       printf 'ERROR: merge-stack: could not read the head commit of PR #%s, so a direct merge cannot be pinned to what was checked; nothing was merged\n' \
@@ -954,7 +962,9 @@ require_direct_ready() {
     direct_checks='none'
     return 0
   fi
-  if [[ "$merge_state" != 'CLEAN' || "$checks" != 'green' ]]; then
+  # UNSTABLE is "mergeable with a non-passing commit status": with every non-optional check green it can only be an
+  # optional one, so it is accepted like the stack path accepts it (#1062).
+  if [[ ( "$merge_state" != 'CLEAN' && "$merge_state" != 'UNSTABLE' ) || "$checks" != 'green' ]]; then
     printf 'ERROR: merge-stack: PR #%s has no merge queue or auto-merge to wait in, so it can only be merged now, and it is not ready (mergeStateStatus=%s, checks=%s: pending means a check is still running, red means one failed, none means no check is reported yet); wait for pending checks or fix the PR, then run merge-stack again; for a repository with no CI at all pass --allow-no-checks; nothing was merged\n' \
       "$pr_number" "$merge_state" "${checks:-unknown}" >&2
     exit 2
@@ -1026,6 +1036,30 @@ confirm_merged() {
   return 1
 }
 
+# note_optional_check_failures <pr> — one `NOTE: OPTIONAL_CHECK_FAILED` line per optional check (by default the
+# macOS suite, ci_rollup_optional_checks_json) that is red on the PR's head. No gate reads that check, so this is
+# the only place a red run is reported; the merge is never blocked and an unreadable rollup prints nothing (#1062).
+note_optional_check_failures() {
+  local -r target="$1"
+  local rollup rows name conclusion
+  local -a repo_flags=()
+
+  if [[ -n "$repo_arg" ]]; then
+    repo_flags=(--repo "$repo_arg")
+  fi
+  rollup="$(gh_read "merge-stack gh pr view ${target} rollup" --probe pr view "$target" "${repo_flags[@]+"${repo_flags[@]}"}" --json statusCheckRollup --jq '.statusCheckRollup // []')" || return 0
+  # Loaded in a subshell so this shell is left as it was; the library returns at once when it is already loaded
+  # (agent-review loads it from its own functions), so a second load is harmless.
+  rows="$(
+    # shellcheck disable=SC1091  # sibling lib, sourced at runtime
+    source "${script_dir}/../lib/ci-check-rollup" && ci_rollup_optional_failures "$rollup"
+  )" || return 0
+  while IFS=$'\t' read -r name conclusion; do
+    [[ -n "$name" ]] || continue
+    printf 'NOTE: OPTIONAL_CHECK_FAILED pr=#%s check="%s" conclusion=%s reason=not-a-merge-gate\n' "$target" "$name" "$conclusion"
+  done <<<"$rows"
+}
+
 main() {
   local state is_draft stacked=0 direct=0 checks_note merge_rc=0 merge_out tool open_pr open_prs merge_state landed_rc queue_rc plain_flags
   local pin_flag=''
@@ -1053,6 +1087,7 @@ main() {
   [[ "$is_draft" == 'false' ]] || { printf 'ERROR: merge-stack: PR #%s is a draft\n' "$pr_number" >&2; exit 2; }
   require_no_open_threads "$pr_number"
   require_agent_review_on_head "$pr_number"
+  note_optional_check_failures "$pr_number"
 
   if in_stack "$tool"; then
     stacked=1
@@ -1074,6 +1109,7 @@ main() {
       if [[ "$open_pr" != "$pr_number" ]]; then
         require_no_open_threads "$open_pr"
         require_agent_review_on_head "$open_pr"
+        note_optional_check_failures "$open_pr"
       fi
       merge_state="$(ready_state "$open_pr")"
       case "$merge_state" in

@@ -5,6 +5,12 @@
 # on PATH.
 # shellcheck disable=SC2016  # jq filter programs are single-quoted literals
 
+# Loaded once per shell: a second source (merge-stack loads it, agent-review loads it from its own functions, a
+# subshell inherits both the functions and the readonly variables below) would fail on those readonly names (#1062).
+if declare -F ci_rollup_jq_file >/dev/null 2>&1; then
+  return 0
+fi
+
 _ci_rollup_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly _ci_rollup_lib_dir
 # shellcheck disable=SC1091  # runner-ensure loads scripts/lib/runner at runtime
@@ -122,10 +128,49 @@ readonly ci_rollup_jq_is_external='
         or ($v | index("${{") != null);
 '
 
+# ci_rollup_optional_checks_json — the names of the checks that never gate (a JSON array). CI_ROLLUP_OPTIONAL_CHECKS
+# holds them one per line (a name may contain a comma); unset means the macOS suite of ci-macos.yml (#871), set to an
+# empty string means none, so a repository whose own `tests (macOS)` is required opts out with
+# CI_ROLLUP_OPTIONAL_CHECKS= (#1062).
+ci_rollup_optional_checks_json() {
+  printf '%s\n' "${CI_ROLLUP_OPTIONAL_CHECKS-tests (macOS)}" \
+    | ci_rollup_jq_lines "ci-rollup optional checks" -R -s 'split("\n") | map(select(length > 0))'
+}
+
+# ci_rollup_optional_failures <rollup-json> — one line per optional check (ci_rollup_optional_checks_json) whose row
+# is red (failure, error, timed out, startup failure, action required), as `<name><TAB><conclusion>`. Prints nothing
+# when none is, so a caller can report a red optional run that no gate looks at (#1062).
+ci_rollup_optional_failures() {
+  local -r rollup_json="${1:-[]}"
+  local optional_json
+
+  optional_json="$(ci_rollup_optional_checks_json)"
+  # Only the newest row of a check counts: a failed run followed by a newer pass, skip or cancel is not red. This is
+  # a reporting reduction, not ci_rollup_latest_by_name_json, which keeps an older hard result over a newer soft one
+  # for the gates.
+  ci_rollup_jq_file "ci-rollup optional failures" "$(ci_rollup_normalize_json "${rollup_json:-[]}")" -r \
+    --argjson optional "$optional_json" '
+    [ .[]?
+      | select((.name // .context // "") as $n | ($optional | index($n)) != null)
+    ]
+    | group_by(.name // .context // "")
+    | map(sort_by(
+        # gh renders a check that has not started as the zero time, which sorts before everything: read it as missing
+        # and fall back to the completion time.
+        (.startedAt // "") as $s
+        | if $s == "" or ($s | startswith("0001-")) then (.completedAt // "") else $s end
+      ) | .[-1])
+    | map(select((.conclusion // "") as $c
+        | ["FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"] | index($c) != null))
+    | map("\(.name // .context)\t\(.conclusion)")
+    | unique
+    | .[]'
+}
+
 ci_rollup_conclusion_for_gating() {
   local rollup_json="$1"
   local required_contexts="${2:-}"
-  local required_json
+  local required_json optional_json
 
   if [[ -z "$rollup_json" ]]; then
     rollup_json='[]'
@@ -146,7 +191,9 @@ ci_rollup_conclusion_for_gating() {
   # CANCELLED rows beside a green sibling run for the same check name on the same
   # head (repository-helpers#454). Bare CANCELLED after latest-by-name stays
   # pending so waiters keep polling instead of closing the PR.
-  ci_rollup_jq_file "ci-rollup gating conclusion" "$rollup_json" -r --argjson required "$required_json" '
+  optional_json="$(ci_rollup_optional_checks_json)"
+  ci_rollup_jq_file "ci-rollup gating conclusion" "$rollup_json" -r --argjson required "$required_json" \
+    --argjson optional "$optional_json" '
     def fail_conclusions:
       ["FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"];
     def ok_conclusions:
@@ -178,10 +225,11 @@ ci_rollup_conclusion_for_gating() {
     def has_required_success($r):
       any($required[]; rollup_entry($r; .) as $e | is_success($e.conclusion));
 
-    # The macOS suite (ci-macos.yml, #871) is reported next to CI and is never required: a queued macOS runner must not
-    # hold the gate and a red run does not fail it. It is dropped here only, not in is_external, so the flake scan
-    # still reads its workflow (#884), and a caller that lists the name in $required still gates on it.
-    def is_optional($n): ($n // "") == "tests (macOS)";
+    # An optional check (by default the macOS suite of ci-macos.yml, #871; CI_ROLLUP_OPTIONAL_CHECKS, #1062) is
+    # reported next to CI and is never required: a queued runner must not hold the gate and a red run does not fail it.
+    # It is dropped here only, not in is_external, so the flake scan still reads its workflow (#884), and a caller
+    # that lists the name in $required still gates on it.
+    def is_optional($n): ($optional | index($n // "")) != null;
     (. // [])
     | map(select((.name // .context // "") as $n | (is_optional($n) | not) or (($required | index($n)) != null)))
     as $r
@@ -297,14 +345,20 @@ ci_rollup_latest_by_name_json() {
 
 ci_rollup_has_pending_or_in_progress() {
   local -r json="$1"
-  local normalized
+  local -r required_contexts="${2:-}"
+  local normalized optional_json required_json
 
   normalized="$(ci_rollup_normalize_json "${json}")"
-  # The optional macOS suite (ci-macos.yml, #871) is not a gate: a queued runner must not read as pending (the same
-  # row ci_rollup_conclusion_for_gating drops), which every CI wait and the review loop share.
-  ci_rollup_jq_file "ci-rollup pending check" --probe "$normalized" -e '
+  optional_json="$(ci_rollup_optional_checks_json)"
+  required_json="$(printf '%s\n' "$required_contexts" \
+    | ci_rollup_jq_lines "ci-rollup required contexts" -R -s 'split("\n") | map(select(length > 0))')"
+  # An optional check (ci-macos.yml by default, #871, #1062) is not a gate: a queued runner must not read as pending
+  # (the same rows ci_rollup_conclusion_for_gating drops), which every CI wait and the review loop share. A name the
+  # caller lists as required stays in, as in the conclusion filter.
+  ci_rollup_jq_file "ci-rollup pending check" --probe "$normalized" -e --argjson optional "$optional_json" \
+    --argjson required "$required_json" '
     [ .[]?
-      | select((.name // .context // "") != "tests (macOS)")
+      | select((.name // .context // "") as $n | (($optional | index($n)) == null) or (($required | index($n)) != null))
       | (.conclusion // "")
     ]
     | any(. == "" or . == "IN_PROGRESS" or . == "QUEUED" or . == "PENDING")
@@ -478,7 +532,7 @@ ci_rollup_conclusion_for_pr_gating() {
   # merge gates. Leaving them in the rollup made dep-updater WAIT_TIMEOUT on
   # CodeRabbit "pending" after required CI was already green (#401).
   normalized="$(ci_rollup_without_agent_product_checks "$normalized")"
-  if ci_rollup_has_pending_or_in_progress "$normalized"; then
+  if ci_rollup_has_pending_or_in_progress "$normalized" "$required_contexts"; then
     printf '%s\n' 'pending'
     return 0
   fi
