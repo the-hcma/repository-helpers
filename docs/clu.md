@@ -1,0 +1,172 @@
+# clu: the timer fleet as a container (tron and Azure)
+
+clu packages the daily jobs of this repository (`audit-log-digest`, `github-repo-lint`, `secret-audit`, `dep-updater`) as one container image that runs one job and exits. The name is the program in Tron that keeps the grid tidy while the operator is away. It is one constant (`clu` in the image name, unit names and Azure resources) if you want another.
+
+The same image runs on any Linux service host under podman (systemd timers start it; tron is the first one) and in Azure (Container Apps Jobs start it on a cron). Nothing inside the image stays running, so the scheduler is the only thing awake between runs. The GitHub identity is the org App installation from [github-app-auth.md](./github-app-auth.md) in both places; only the source of the App private key differs.
+
+## What runs where
+
+| Job | tron (podman) | Azure | Notes |
+| --- | --- | --- | --- |
+| `audit-log-digest` | yes | yes (default) | Light image. The org audit log still needs an owner's `read:audit_log` token (`AUDIT_LOG_DIGEST_TOKEN`), which the installation token cannot replace. Without it the digest still runs and says `AUDIT_LOG_TOKEN_MISSING`. podman: put the token in the env file (mode 600). Azure: store it as a Key Vault secret and set `auditLogTokenSecretName`. |
+| `github-repo-lint` | yes | yes (default) | Light image. Read-heavy, matches the per-job table in `github-app-auth.md`. |
+| `secret-audit` | opt in | opt in (`enableSecretAudit`) | Light image. Under the App only after #963 proves a full sweep (a token cannot be renewed under one TruffleHog process). Set `GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT` by name. |
+| `dep-updater` | opt in | opt in (`enableDepUpdater`) | `full` image (node, pnpm, uv, rust) and a git signing key, because the org requires signed commits. Deploy it in two steps like the SMTP password: leave `depUpdaterSigningKeySecretName` empty, run `put-secret`, then set the name and apply again. Not yet validated end to end; treat the first run as a trial. |
+
+## The image
+
+`container/Dockerfile` has two targets.
+
+- `light` (default): Ubuntu, bash 5, git, gh, jq, ripgrep, curl, openssl and a pinned TruffleHog. It is the small one, so a cold start is fast and cheap.
+- `full`: `light` plus node, pnpm (corepack), uv and a rust toolchain with `cargo-outdated`, for `dep-updater`.
+
+`container/entrypoint <job>` runs one job (`audit-log-digest`, `github-repo-lint`, `secret-audit`, `dep-updater`) or `doctor`, `version`, `shell`. The CI workflow `.github/workflows/container.yml` builds both targets on every relevant PR and publishes them to GHCR on `main` as `ghcr.io/the-hcma/repository-helpers/clu` and `.../clu-full` (tags `latest` and the 12-character commit). The repository is public and the image holds no secret, so the packages can be public and then nothing needs registry credentials. GitHub creates a new package as private, so after the first publish make both packages public once (package settings, Change visibility; the REST API cannot do it). Until then neither podman nor Azure can pull them: either do that, or log in (`podman login ghcr.io` on the podman host) and give the Azure jobs registry credentials yourself.
+
+Build it yourself with `podman build --target light --tag clu:dev --file container/Dockerfile .`.
+
+Things the container needs that a systemd host gave for free:
+
+- **A mail relay.** The image has no local MTA, so `DEP_UPDATER_SMTP_HOST` must be a real SMTP relay. `localhost` is refused up front with `ERROR: CLU_SMTP_NOT_CONFIGURED`.
+- **Configuration through the environment.** The jobs want an env file; the entrypoint leaves an empty `~/.config/dep-updater.env` so the real environment applies, and never overwrites one you mount.
+- **State.** `~/scratch/repository-helpers` (the intake ledger, the clean-scan reuse records, timings) is a volume. On tron it is a host-local directory, in Azure a 1 GiB file share. Without it a job still runs, but `secret-audit` rescans everything each day.
+
+## Cost on Azure
+
+The design goal is to pay only while a job runs. A Container Apps Job on the Consumption plan has no replicas between runs and no idle charge, and there is no registry bill because the image is public on GHCR. The standing resources are a Key Vault (per operation), a Log Analytics workspace capped at 0.1 GB a day, a 1 GiB file share and a managed identity.
+
+Billing is per second of vCPU and memory while a run executes, and each subscription gets 180,000 vCPU-seconds and 360,000 GiB-seconds free per calendar month (see [Billing in Azure Container Apps](https://learn.microsoft.com/en-us/azure/container-apps/billing)). The template defaults to 0.5 vCPU and 1 GiB per run.
+
+Worst case, if both default jobs ran to their time limits every day (75 minutes and 90 minutes, which real runs should not come close to):
+
+- 9,900 seconds a day at 0.5 vCPU is about 148,500 vCPU-seconds a month, and at 1 GiB about 297,000 GiB-seconds. Both are inside the free grant, if the subscription uses nothing else.
+- Adding `secret-audit` (150 minutes a day at its limit) gives about 283,500 vCPU-seconds and 567,000 GiB-seconds. At roughly $0.000024 per vCPU-second and $0.000003 per GiB-second (third-party figures for US East, June 2026; check the [pricing page](https://azure.microsoft.com/en-us/pricing/details/container-apps/)) the overage is about $3 a month.
+
+Actual runs are shorter than their limits, so these are ceilings, not forecasts. The numbers above are arithmetic on those published rates, not a quote.
+
+Why not the alternatives: Container Instances has no built-in scheduler, so something else would have to start it; Azure Functions would need the jobs rewritten, and its long runs (dep-updater takes hours) do not fit its time limits; an always-on VM or Container App pays for the 23 hours of waiting.
+
+## Choosing what the jobs act on
+
+One configuration surface, the same in both environments (`~/.config/clu.env` for podman, the parameters of `deploy/azure/main.bicepparam` for Azure). The entrypoint maps it onto the variables each tool already reads, so the tools work the same outside the container.
+
+| Setting | podman env file | Azure parameter | Meaning |
+| --- | --- | --- | --- |
+| Org | `CLU_ORG` | `org` | The org the jobs act on. Required: the container never falls back to a built-in default org. |
+| Private repositories | `CLU_INCLUDE_PRIVATE` (`0` or `1`) | `includePrivate` | Include private repositories in `github-repo-lint` and `dep-updater`, and in the repository list `secret-audit` writes to its intake ledger. The App installation must cover them. Default: public only. The `secret-audit` TruffleHog sweep itself scans every repository the installation can see, whatever this says (narrow it with the include and exclude patterns), and `audit-log-digest` reads the org audit log, so it does not follow this switch. |
+| Include | `CLU_INCLUDE_REPOS` | `includeRepos` | Only repository names matching these globs. Empty means every repository. |
+| Exclude | `CLU_EXCLUDE_REPOS` | `excludeRepos` | Never repository names matching these globs. Wins over the include. |
+
+Patterns are comma, space or newline separated globs (`*` and `?`) on the repository name, not `OWNER/NAME`, and match without regard to case. For example `CLU_INCLUDE_REPOS=app-*,shared-lib` with `CLU_EXCLUDE_REPOS=*-archive,sandbox` acts on every `app-*` repository and `shared-lib`, minus the archives and the sandbox. An archived repository is skipped by the tools as before.
+
+The scope applies wherever a tool lists the org's repositories: `github-repo-lint`, `dep-updater --batch --all`, `secret-audit` and its batch run, `audit-log-digest` (for the workflow-file commits it lists), and the TruffleHog org sweep (through its own `--include-repos` and `--exclude-repos`). Two things are deliberately not filtered: a run that names one repository (`--repo OWNER/NAME`), because naming it is a decision, and the org audit log, which is org-wide by nature.
+
+It fails closed. A malformed pattern (anything but letters, digits, `.`, `_`, `-`, `*`, `?`) or an include that holds only separators stops the job before it starts with `ERROR: REPO_SCOPE_INVALID`, and an unset org stops it with `ERROR: CLU_ORG_NOT_CONFIGURED`. A typo never widens the scope to every repository, which matters most for `dep-updater`, which opens pull requests. A filtered listing prints one `NOTE: REPO_SCOPE kept=N dropped=M` line.
+
+A per-tool variable still overrides the shared one, for example `SECRET_AUDIT_ORG=other-org` to sweep a different org from the other jobs.
+
+To see exactly what a configuration will act on before the first scheduled run, use `doctor`: its `repositories in scope` line lists the count and the first names, computed the way the jobs do it, through the installation token.
+
+### More than one org or scope
+
+A GitHub App installation belongs to exactly one org, so a second org has its own `GITHUB_APP_INSTALLATION_ID` (the same App ID and key). Run one instance per org or per scope, each with its own configuration, so a mistake in one never reaches the other.
+
+- podman: install a named instance, `scripts/setup-clu-podman --instance other-org --env-file ~/.config/clu-other-org.env --state-dir /var/lib/repository-helpers/clu-other-org --app-key-file /var/lib/repository-helpers/app-key.pem`. Its units are `clu-other-org-<job>` and it shares nothing with the default install, so it needs the App key mount of its own (the same key file serves both installations).
+- Azure: deploy another stack with a different `namePrefix` and its own parameter file. Each stack has its own vault, identity and jobs, so the cost is the few standing resources plus the run time of its jobs.
+
+## Connecting to GitHub
+
+The identity is the org App `conveyorx` (one org App for everything, per #522); do not register another unless it cannot hold the permissions below. A fresh org needs the same steps with its own App.
+
+1. **App permissions.** Repository: `contents` read (write for dep-updater), `metadata` read, `administration` read, `actions` read (write for dep-updater), `pull_requests` read (write for dep-updater), `issues` read, `checks` read, `statuses` read, `workflows` write (dep-updater only). Organization: `custom properties` read. The per-job table with the reasons is in [github-app-auth.md](./github-app-auth.md#permissions-per-job).
+2. **Install it on the org** for all repositories (org settings, GitHub Apps, Configure). The number at the end of the installation page URL is `GITHUB_APP_INSTALLATION_ID`; the App ID is on the App's settings page.
+3. **Private key.** Generate one in the App settings. It goes to a mode-600 file on tron (`--app-key-file`) or into Key Vault (`put-secret`). It never goes into git, an org or repo secret, an env file, a log or an email.
+4. **Check the connection.** `clu doctor` mints a token the way the jobs do and probes one read per permission, printing PASS or FAIL for each (`scripts/clu-doctor`, run as `<image> doctor`). It also shows the installation's own rate-limit bucket. Run it after install and after every key rotation.
+
+## Install on a podman host (tron)
+
+Prerequisites: podman (rootless) and systemd user units on the host that will run the timers. Nothing here is specific to one machine. The units carry a `ConditionHost=` guard so a standby host that shares the same home directory (NFS) never fires them, and the host it pins to is, in order: `--service-host NAME` (with `--service-machine-id ID`, or the machine-id read from `/etc/machine-id` when you run it on that host), the host `setup-service` recorded in `~/.config/user-services-*` (see [SYSTEMD.md](./SYSTEMD.md#service-host-single-machine-guard)), or else the machine you run it on (it says so). `--no-host-guard` writes units with no guard, for a home directory that is not shared.
+
+```bash
+# 1. Host-local state and key, on the host's own disk (not a shared home).
+sudo install -d -o "$USER" -m 755 /var/lib/repository-helpers
+sudo install -d -o "$USER" -m 700 /var/lib/repository-helpers/clu-state
+install -m 600 /path/to/downloaded-app-key.pem /var/lib/repository-helpers/app-key.pem
+
+# 2. Configuration (identifiers and relay; no key bytes). Written for podman --env-file: no quotes.
+install -m 600 etc/clu.env.example ~/.config/clu.env
+"${EDITOR:-vi}" ~/.config/clu.env
+
+# 3. Turn off the bare-metal timers of the jobs you are moving (the installer refuses to run beside an enabled one).
+#    On a host shared over NFS do this only on the service host, and see the cutover notes in github-app-auth.md first.
+systemctl --user disable --now github-repo-lint.timer audit-log-digest.timer
+#    dep-updater keeps its bare-metal timer until you move it too: that needs the full image and a signing key, so do it as its own
+#    cutover (--jobs dep-updater --image <full image>, see the dep-updater notes below) and disable dep-updater.timer then.
+
+# 4. Install the podman timers (preview first with --print).
+scripts/setup-clu-podman --app-key-file /var/lib/repository-helpers/app-key.pem --print
+scripts/setup-clu-podman --app-key-file /var/lib/repository-helpers/app-key.pem
+
+# 5. Prove the connection, then run one job by hand.
+podman run --rm --userns=keep-id:uid=10001,gid=10001 --env-file ~/.config/clu.env \
+  --volume /var/lib/repository-helpers/app-key.pem:/run/secrets/github-app-key.pem:ro,z \
+  --env GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/github-app-key.pem \
+  ghcr.io/the-hcma/repository-helpers/clu:latest doctor
+systemctl --user start clu-github-repo-lint.service
+journalctl --user -u clu-github-repo-lint.service -n 50
+```
+
+`--jobs` picks the jobs (default `audit-log-digest,github-repo-lint`), `--image` picks the image (use the `clu-full` image for `dep-updater`), `--uninstall` and `--status` do what they say. The timers keep the schedules and time budgets of the bare-metal units (the test suite checks they match). The units pull a newer image when one exists (`--pull=newer`), so a merge to `main` reaches tron on the next run.
+
+Moving the service host from one machine to another (meerkat to tron) (re-pinning, stopping the old host, copying `~/scratch/repository-helpers`) is the checklist in [github-app-auth.md](./github-app-auth.md#moving-the-timers-to-tron). With the podman flavour the state directory is `--state-dir` instead of `~/scratch/repository-helpers`, so copy the intake ledger there.
+
+## Install in Azure
+
+Prerequisites: the Azure CLI logged into the target subscription, a resource group, and the App ID and installation ID from above.
+
+```bash
+az group create --name rg-clu --location eastus
+
+# 1. Parameters. Identifiers only; keys, tokens and passwords go to Key Vault, never here.
+#    Set operatorObjectId to your own id (az ad signed-in-user show --query id -o tsv): the vault uses RBAC, and
+#    Owner or Contributor on the subscription cannot write secrets, so the template grants you Secrets Officer.
+cp deploy/azure/main.example.bicepparam deploy/azure/main.bicepparam
+"${EDITOR:-vi}" deploy/azure/main.bicepparam
+
+# 2. Preview, then deploy. A second stack in the same resource group needs its own namePrefix and --prefix; the deployment
+#    name follows the prefix, so put-secret always finds the right vault.
+#    Preview, then deploy. The vault is created by this deploy, so a secret that a parameter names (smtpPasswordSecretName,
+#    auditLogTokenSecretName) cannot exist yet: leave those names empty now.
+scripts/clu-azure-deploy what-if -g rg-clu -p deploy/azure/main.bicepparam
+scripts/clu-azure-deploy apply   -g rg-clu -p deploy/azure/main.bicepparam
+
+# 3. Put the secrets into the vault (read from a file, value never on a command line or in output).
+scripts/clu-azure-deploy put-secret -g rg-clu github-app-private-key /path/to/downloaded-app-key.pem
+scripts/clu-azure-deploy put-secret -g rg-clu smtp-password /path/to/smtp-password.txt        # only if the relay needs AUTH
+scripts/clu-azure-deploy put-secret -g rg-clu audit-log-token /path/to/audit-log-token.txt    # only for the org audit log
+#    Then set smtpPasswordSecretName / auditLogTokenSecretName to those names in the parameters and run `apply` again.
+
+# 4. Prove the connection, then run a job by hand.
+scripts/clu-azure-deploy doctor -g rg-clu
+scripts/clu-azure-deploy start  -g rg-clu github-repo-lint
+scripts/clu-azure-deploy runs   -g rg-clu github-repo-lint
+```
+
+What the template creates (`deploy/azure/main.bicep`): a user-assigned managed identity that can read secrets from one Key Vault (the `Key Vault Secrets User` role), the vault (RBAC, soft delete, purge protection optional) with a Secrets Officer role for the operator when `operatorObjectId` is set, a Container Apps environment on the Consumption plan, one Container Apps Job per enabled job on a UTC cron plus a manual `doctor` job that never runs on its own, a capped Log Analytics workspace and a 1 GiB file share mounted at the state path. The container gets only coordinates (vault URI, secret name, App and installation IDs); it reads the key with its managed identity, so no `az` CLI or client secret is in the image. The cron schedules are UTC and default to the bare-metal times read as UTC; change them with `auditLogDigestCron`, `githubRepoLintCron`, `auditSweepCron` and `depUpdaterCron`.
+
+To run a different image tag, set `image` (for example the 12-character commit tag instead of `latest`) and deploy again.
+
+## Rotation
+
+Both hosts rotate the same way (GitHub Apps hold two keys at once): generate a new key in the App settings, put it where the job reads it (replace the file on tron atomically, or `put-secret` a new version in Key Vault), run `doctor`, then run each job that reads a key once (`clu-azure-deploy start` and `runs` in Azure, `systemctl --user start` on a podman host) and confirm it finished successfully. Delete the old key only after that: `doctor` exercises the `github-repo-lint` path only, and in Azure it reports that the run started, not that it finished. No image rebuild or restart is involved. See [github-app-auth.md](./github-app-auth.md#rotation).
+
+## Known limits
+
+- `dep-updater` in a container is unproven: it needs the `full` image, a signing key whose public half is registered on the account of the commit author (`CLU_GIT_SIGNING_KEY_FILE`, `CLU_GIT_USER_NAME`, `CLU_GIT_USER_EMAIL`; the entrypoint copies the key to a private file because `ssh-keygen` refuses a world-readable one), and the `gh stack` extension has not been confirmed in the image. The limits in `github-app-auth.md` (environment approvals, code owner review) apply unchanged.
+- `secret-audit` under the App waits on #963.
+- One identity reads the whole Azure vault. Every job (and `doctor`) runs as the same managed identity, so a credential stored in the vault (the audit-log token, the signing key) is readable by every job even though the template only injects it into the job that needs it. The vault is dedicated to the stack, which bounds the exposure to the stack. A per-job identity with a per-secret grant is the stricter design; it is not built yet.
+- The Azure deployment is incremental. Turning `enableSecretAudit` or `enableDepUpdater` off omits that job from the template but does not delete one that exists: delete it with `az containerapp job delete`. Changing `operatorObjectId` adds a Secrets Officer assignment for the new principal and leaves the old one: remove it with `az role assignment delete`. Re-applying successfully does not prove either authority is gone.
+- `doctor`'s `repositories in scope` line is the list for `github-repo-lint` and `dep-updater`, with archived repositories marked `(archived)` because `github-repo-lint` audits them and `dep-updater` skips them. It is not a preview of every job: `audit-log-digest` also reads private and archived repositories for workflow commits, the `secret-audit` sweep scans every visible repository, and a per-tool org override (`GITHUB_REPO_LINT_ORG`, `SECRET_AUDIT_ORG`, ...) can point a job at another org.
+- The intake ledger moves with `--state-dir` (or the Azure file share). The default install moves `github-repo-lint` (the reader) and, with `--jobs secret-audit`, its producer; if you move only the reader, copy the old `secret-audit-intake.json` across once and install `secret-audit` too, because an absent ledger is advisory and a stale one ages out the strict check.
+- The audit-log digest still needs an owner token for the org audit log (`AUDIT_LOG_DIGEST_TOKEN`, see the table above); `clu doctor` reports whether the installation token can read it itself (it should print INFO, not PASS, because only the owner's token can).
+- The Azure template was compiled and reviewed but not deployed from CI: run `what-if` and read it before `apply`.
+- Azure Files is an SMB share, so file locks there are local to one run. That is fine because each job is one execution; do not point two executions of the same job at one share at once.

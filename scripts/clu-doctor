@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# clu-doctor — check the GitHub connection of the clu timer fleet end to end (repository-helpers#958).
+#
+# Mints an installation token the way the jobs do (GITHUB_APP_SECRET_SOURCE=local|azure-keyvault), then probes one
+# read per permission the jobs need and prints PASS/FAIL for each. Run it on the podman host or in Azure
+# (`clu-azure-deploy start doctor`) after install, and again after rotating the key.
+#
+# Usage: clu-doctor [--org ORG]
+#   --org ORG   Org to probe (default: $GITHUB_REPO_LINT_ORG, else $AUDIT_LOG_DIGEST_ORG, else $DEP_UPDATER_ORG).
+#
+# Exit: 0 every required probe passed, 1 a required probe failed, 2 usage or auth error.
+# Nothing secret is printed: probes print counts and PASS/FAIL only.
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091
+source "${script_dir}/lib/runner-bootstrap"
+# shellcheck disable=SC1091
+source "${script_dir}/lib/github-app-auth"
+# shellcheck disable=SC1091
+source "${script_dir}/lib/repo-scope"
+
+gh_api="${script_dir}/gh-api"
+# Tests stub the API wrapper and skip minting a token (never honored outside test mode).
+test_stub_api=0
+if [[ "${REPO_HELPERS_TEST_MODE:-0}" == '1' && -n "${CLU_DOCTOR_TEST_GH_API:-}" ]]; then
+  gh_api="$CLU_DOCTOR_TEST_GH_API"
+  test_stub_api=1
+fi
+readonly gh_api test_stub_api
+failures=0
+
+die() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 2
+}
+
+# probe <required|info> <label> <gh api path> [jq filter]
+probe() {
+  local -r need="$1" label="$2" path="$3" filter="${4:-.}"
+  local out
+  if out="$("$gh_api" api "$path" --jq "$filter" 2>/dev/null)"; then
+    printf 'PASS  %-34s %s\n' "$label" "$out"
+  elif [[ "$need" == required ]]; then
+    printf 'FAIL  %-34s (the installation lacks this permission or repository access)\n' "$label"
+    failures=$((failures + 1))
+  else
+    printf 'INFO  %-34s not available to the installation token (expected)\n' "$label"
+  fi
+}
+
+# probe_admin <label> <repo>: branch protection needs administration:read (rulesets do not), and a 404 "Branch not
+# protected" still proves access, while a 403 or "Resource not accessible" does not.
+probe_admin() {
+  local -r label="$1" repo="$2"
+  local branch out
+  branch="$("$gh_api" api "repos/${repo}" --jq '.default_branch' 2>/dev/null || true)"
+  [[ -n "$branch" ]] || branch=main
+  if out="$("$gh_api" api "repos/${repo}/branches/${branch}/protection" --jq '"protection readable"' 2>&1)"; then
+    printf 'PASS  %-34s %s\n' "$label" "$out"
+  elif [[ "$out" == *'Branch not protected'* ]]; then
+    printf 'PASS  %-34s branch not protected (access confirmed)\n' "$label"
+  else
+    printf 'FAIL  %-34s (the installation lacks administration read)\n' "$label"
+    failures=$((failures + 1))
+  fi
+}
+
+main() {
+  local org="${GITHUB_REPO_LINT_ORG:-${AUDIT_LOG_DIGEST_ORG:-${DEP_UPDATER_ORG:-}}}"
+  local repo private_repo target scope_names scope_jq source_kind repo_rows
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --org) org="${2:?--org needs a value}"; shift 2 ;;
+      -h | --help) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; return 0 ;;
+      *) die "unknown argument: $1" ;;
+    esac
+  done
+  [[ -n "$org" ]] || die 'no org: pass --org or set GITHUB_REPO_LINT_ORG'
+  # The same resolution github_app_auth_activate uses: a per-job variable (even an empty one) beats the shared one.
+  source_kind="${GITHUB_APP_SECRET_SOURCE:-}"
+  if [[ -n "${GITHUB_APP_SECRET_SOURCE_GITHUB_REPO_LINT+x}" ]]; then
+    source_kind="$GITHUB_APP_SECRET_SOURCE_GITHUB_REPO_LINT"
+  fi
+  [[ -n "$source_kind" ]] || die 'no GitHub App key source is set for github-repo-lint (GITHUB_APP_SECRET_SOURCE or GITHUB_APP_SECRET_SOURCE_GITHUB_REPO_LINT): nothing to check (see docs/clu.md)'
+
+  if [[ "$test_stub_api" -eq 0 ]]; then
+    github_app_auth_activate github-repo-lint || die 'App authentication failed (see the ERROR line above)'
+    # Activation also returns success when a job is configured to stay on the operator login, so confirm a token.
+    [[ "${GITHUB_APP_AUTH_ACTIVE:-0}" == '1' ]] || die 'App authentication is not active for github-repo-lint: probes would use ambient credentials'
+  fi
+  printf 'OK    installation token minted (source=%s)\n' "$source_kind"
+
+  probe required 'rate limit (installation bucket)' 'rate_limit' '.resources.core | "limit=\(.limit) remaining=\(.remaining)"'
+  probe required 'installation repositories (metadata)' 'installation/repositories?per_page=1' '"\(.total_count) repositories visible"'
+  # Every installation page: the first populated repository (an empty one answers 409 to a commit read) and the first
+  # populated private one (a public repository answers a read with no permission at all, so it proves nothing).
+  repo_rows="$("$gh_api" api 'installation/repositories?per_page=100' --paginate \
+    --jq '.repositories[] | [.full_name, (.private | tostring), (.size | tostring)] | @tsv' 2>/dev/null || true)"
+  repo="$(awk -F'\t' '$3 > 0 { print $1; exit }' <<<"$repo_rows")"
+  private_repo="$(awk -F'\t' '$2 == "true" && $3 > 0 { print $1; exit }' <<<"$repo_rows")"
+  if [[ -z "$repo_rows" ]]; then
+    printf 'FAIL  no repository is visible to the installation: install the App on the org (All repositories)\n'
+    return 1
+  fi
+  # The repositories the tools will act on: the org listing as the installation sees it, narrowed by REPO_SCOPE_*.
+  # Private ones only with CLU_INCLUDE_PRIVATE=1 (the lint enforcer honors GITHUB_REPO_LINT_INCLUDE_PRIVATE too, which
+  # the container maps from it). github-repo-lint audits archived repositories, dep-updater skips them, so they stay
+  # in the list with an "(archived)" suffix rather than vanishing.
+  if [[ "${CLU_INCLUDE_PRIVATE:-0}" == 1 ]]; then
+    scope_jq='.[] | [.name, (.archived | tostring)] | @tsv'
+  else
+    scope_jq='.[] | select(.private == false) | [.name, (.archived | tostring)] | @tsv'
+  fi
+  scope_names="$("$gh_api" api "orgs/${org}/repos?per_page=100" --paginate --jq "$scope_jq" 2>/dev/null | repo_scope_filter_tsv 2>/dev/null | awk -F'\t' '{ print $1 ($2 == "true" ? "(archived)" : "") }')" \
+    || scope_names=''
+  if [[ -n "$scope_names" ]]; then
+    printf 'PASS  %-34s %s repositories: %s\n' "repositories in scope ($org)" "$(wc -l <<<"$scope_names" | tr -d ' ')" \
+      "$(head -n 20 <<<"$scope_names" | paste -sd ' ' -)$([[ $(wc -l <<<"$scope_names") -gt 20 ]] && printf ' ...')"
+  else
+    printf 'FAIL  %-34s nothing matches (check CLU_ORG, CLU_INCLUDE_REPOS, CLU_EXCLUDE_REPOS and the installation access)\n' "repositories in scope ($org)"
+    failures=$((failures + 1))
+  fi
+  # Prefer a populated private repository for every probe: a public repository answers a read with no permission.
+  target="${private_repo:-$repo}"
+  if [[ -z "$target" ]]; then
+    printf 'INFO  %-34s every visible repository is empty, so the commit-dependent probes cannot establish a permission\n' 'repository permission probes'
+  else
+    if [[ -z "$private_repo" ]]; then
+      printf 'INFO  %-34s no populated private repository is installed: the PASS lines below may reflect public access\n' 'repository permission probes'
+    fi
+    probe required "contents:read ($target)" "repos/${target}/commits?per_page=1" 'length | "\(.) commit"'
+    probe required "pull_requests:read ($target)" "repos/${target}/pulls?per_page=1&state=all" 'length | "\(.) pull request listed"'
+    probe required "issues:read ($target)" "repos/${target}/issues?per_page=1&state=all" 'length | "\(.) issue listed"'
+    probe_admin "administration:read ($target)" "$target"
+    # checks and statuses are dep-updater grants, which the enforcer token can be narrowed below, so they only inform.
+    probe info "checks:read ($target)" "repos/${target}/commits/HEAD/check-runs?per_page=1" '"\(.total_count) check runs"'
+    probe info "statuses:read ($target)" "repos/${target}/commits/HEAD/status" '"state \(.state)"'
+  fi
+  # Reading a public repository needs no permission, so only a private repository can show actions:read is granted.
+  if [[ -n "$private_repo" ]]; then
+    probe required "actions:read ($private_repo)" "repos/${private_repo}/actions/runs?per_page=1" '"\(.total_count) runs"'
+  else
+    printf 'INFO  %-34s no populated private repository is installed, so a public read cannot prove the grant\n' 'actions:read'
+  fi
+  probe required "org custom properties ($org)" "orgs/${org}/properties/schema" 'length | "\(.) properties"'
+  probe info "org audit log ($org)" "orgs/${org}/audit-log?per_page=1" 'length | "\(.) entries"'
+
+  if [[ "$failures" -gt 0 ]]; then
+    printf 'ERROR: CLU_DOCTOR_FAILED failures=%s (widen the App permissions per docs/github-app-auth.md, then accept the update on the org installation)\n' "$failures" >&2
+    return 1
+  fi
+  printf 'OK    every required probe passed\n'
+}
+
+main "$@"
