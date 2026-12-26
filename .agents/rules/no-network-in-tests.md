@@ -9,8 +9,8 @@ A test must give the same result with the network cable pulled. It never calls G
 
 ## What enforces it
 
-- `tests/lib/no-network` (sourced by `tests/lib/no-host-pacing`, and so by every test file, and by `scripts/dev/run-tests`) points every proxy at a port nothing listens on, lets git use local repositories only, and replaces the `gh` token with one that opens nothing.
-- A `gh` call that no stub answers is refused with `ERROR: NETWORK_IN_TEST`. Under `scripts/dev/run-tests` it also fails the test file, even when the code under test ignored the failure.
+- `tests/lib/no-network` (sourced by every test file, mostly through `tests/lib/no-host-pacing`, and by `scripts/dev/run-tests`) points every proxy at a port nothing listens on, lets git use local repositories only, and replaces the `gh` token with one that opens nothing.
+- A `gh` call that no stub answers is refused with `ERROR: NETWORK_IN_TEST`. Under `scripts/dev/run-tests` it also fails the test file, even when the code under test ignored the failure. A script that puts another `gh` directory first on `PATH` skips the refusal and its record: the real `gh` then runs, and only the proxy and the token stop it.
 
 The block covers programs that honor proxy variables (`gh`, `curl`, `uv`, `npm`, `pnpm`, `cargo`, Python). A raw socket would get past it, so do not write one.
 
