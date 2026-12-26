@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# clu-azure-deploy — deploy and operate the clu timer fleet on Azure Container Apps Jobs (repository-helpers#958).
+#
+# Usage:
+#   clu-azure-deploy [what-if]  -g RG -p PARAMS        preview the deployment (default; changes nothing)
+#   clu-azure-deploy apply      -g RG -p PARAMS        deploy (runs what-if first and shows it)
+#   clu-azure-deploy put-secret -g RG NAME FILE        store FILE as Key Vault secret NAME (value never on argv)
+#   clu-azure-deploy start      -g RG JOB              start one job now (JOB: audit-log-digest | github-repo-lint |
+#                                                      secret-audit | dep-updater)
+#   clu-azure-deploy doctor     -g RG                  run the GitHub connection check (clu-doctor) in Azure, as the
+#                                                      manual "doctor" job (it never runs on its own and costs nothing idle)
+#   clu-azure-deploy runs       -g RG JOB              list recent executions of JOB
+#
+# Options:
+#   -g, --resource-group RG   Resource group (create it first: az group create). Required.
+#   -p, --params FILE         Bicep parameters file (copy deploy/azure/main.example.bicepparam). what-if/apply only.
+#   -n, --name NAME           Deployment name (default: the --prefix, so stacks with different prefixes never share one); its outputs name the vault.
+#   --prefix PREFIX           Resource name prefix used at deploy time (default clu).
+#   -h, --help                Show this help.
+#
+# Every az call has a timeout. The script never prints secret values; put-secret uses `--file` and `--output none`
+# because `az keyvault secret set` otherwise echoes the stored value.
+set -euo pipefail
+
+script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+readonly script_dir
+readonly template="${script_dir}/../deploy/azure/main.bicep"
+readonly az_timeout="${CLU_AZ_TIMEOUT:-900}"
+
+# shellcheck disable=SC1091  # sibling lib resolved at runtime
+source "${script_dir}/lib/runner-bootstrap"
+
+die() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+# az_run <az args...>: every az call goes through the shared runner, with a time limit.
+az_run() {
+  runner_exec_stdout "az ${1:-} ${2:-}" --timeout "$az_timeout" -- az "$@"
+}
+
+usage() {
+  sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'
+}
+
+main() {
+  local cmd='what-if'
+  local rg='' params='' name='' prefix='clu'
+  local -a positional=()
+  local vault
+
+  if [[ $# -gt 0 && "${1:0:1}" != '-' ]]; then
+    cmd="$1"
+    shift
+  fi
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -g | --resource-group) rg="${2:?$1 needs a value}"; shift 2 ;;
+      -p | --params) params="${2:?$1 needs a value}"; shift 2 ;;
+      -n | --name) name="${2:?$1 needs a value}"; shift 2 ;;
+      --prefix) prefix="${2:?$1 needs a value}"; shift 2 ;;
+      -h | --help) usage; return 0 ;;
+      -*) die "unknown option: $1" ;;
+      *) positional+=("$1"); shift ;;
+    esac
+  done
+  [[ -n "$rg" ]] || die 'a resource group is required (-g RG)'
+  [[ -n "$name" ]] || name="$prefix"
+  command -v az >/dev/null 2>&1 || die 'the Azure CLI (az) is not installed'
+
+  case "$cmd" in
+    what-if | apply)
+      [[ -f "$params" ]] || die "parameters file not found: ${params:-<none>} (copy deploy/azure/main.example.bicepparam)"
+      az_run deployment group what-if --resource-group "$rg" --name "$name" --template-file "$template" --parameters "$params"
+      [[ "$cmd" == apply ]] || return 0
+      az_run deployment group create --resource-group "$rg" --name "$name" --template-file "$template" \
+        --parameters "$params" --query 'properties.outputs' --output json
+      printf '\nNext: put the App private key into the vault (clu-azure-deploy put-secret -g %s --name %s --prefix %s github-app-private-key app-key.pem),\n' "$rg" "$name" "$prefix"
+      printf 'then run: clu-azure-deploy start -g %s --prefix %s github-repo-lint   and check docs/clu.md for the doctor run.\n' "$rg" "$prefix"
+      ;;
+    put-secret)
+      [[ ${#positional[@]} -eq 2 ]] || die 'usage: put-secret -g RG NAME FILE'
+      [[ -f "${positional[1]}" ]] || die "file not found: ${positional[1]}"
+      vault="$(az_run deployment group show --resource-group "$rg" --name "$name" --query 'properties.outputs.keyVaultName.value' --output tsv)"
+      [[ -n "$vault" ]] || die "no keyVaultName output in deployment ${name}: deploy first"
+      az_run keyvault secret set --vault-name "$vault" --name "${positional[0]}" --file "${positional[1]}" --output none
+      printf 'Stored secret %s in vault %s (value not shown).\n' "${positional[0]}" "$vault"
+      ;;
+    start)
+      [[ ${#positional[@]} -eq 1 ]] || die 'usage: start -g RG JOB'
+      az_run containerapp job start --resource-group "$rg" --name "${prefix}-${positional[0]}" --output none
+      printf 'Started %s-%s. List runs with: clu-azure-deploy runs -g %s %s\n' "$prefix" "${positional[0]}" "$rg" "${positional[0]}"
+      ;;
+    doctor)
+      az_run containerapp job start --resource-group "$rg" --name "${prefix}-doctor" --output none
+      printf 'Started %s-doctor. Read its output with: az containerapp job logs show -g %s -n %s-doctor --container doctor\n' "$prefix" "$rg" "$prefix"
+      ;;
+    runs)
+      [[ ${#positional[@]} -eq 1 ]] || die 'usage: runs -g RG JOB'
+      az_run containerapp job execution list --resource-group "$rg" --name "${prefix}-${positional[0]}" \
+        --query '[].{execution:name,status:properties.status,started:properties.startTime,ended:properties.endTime}' --output table
+      ;;
+    *) die "unknown command: ${cmd} (see --help)" ;;
+  esac
+}
+
+main "$@"

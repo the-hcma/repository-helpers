@@ -91,6 +91,8 @@ The `audit-log-digest`, `dep-updater`, `github-repo-lint` and `secret-audit` tim
 
 [docs/github-app-auth.md](./github-app-auth.md) has the configuration table, the Key Vault secret shape and rotation, the permissions each job needs, the checklist for moving the service host from meerkat to tron, and how to validate the first run.
 
+To run the same jobs as a container (podman timers on tron, or Azure Container Apps Jobs that are billed only while a job runs) see [docs/clu.md](./clu.md).
+
 ## Dependency Updater
 
 The **Dependency Updater** runs `dep-updater --batch --all` over git repositories discovered under a **scan root**. By default the scan root is the parent directory of this checkout: `dep-updater` processes each immediate child directory that contains a `.git` folder.

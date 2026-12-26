@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# clu container entrypoint: run ONE timer job and exit (nothing stays running, so the platform's
+# scheduler (systemd timer on a podman host, Container Apps Job cron in Azure) is the only thing that is awake).
+#
+# Usage: entrypoint <job> [job args...]
+#   jobs: audit-log-digest | github-repo-lint | secret-audit | dep-updater | version | shell
+#
+# Scope: CLU_ORG, CLU_INCLUDE_PRIVATE, CLU_INCLUDE_REPOS and CLU_EXCLUDE_REPOS choose the org and repositories.
+# Identity: GitHub App auth is handled by the job itself (scripts/lib/github-app-auth, #958) from
+# GITHUB_APP_* / AZURE_KEYVAULT_* variables. This script never reads or prints key material.
+set -euo pipefail
+
+readonly app_dir="${CLU_APP_DIR:-/opt/clu/app}"
+
+usage() {
+  cat <<'USAGE'
+Usage: entrypoint <job> [args...]
+  audit-log-digest   daily org audit-log digest email
+  github-repo-lint   org repo-practices enforcer report
+  secret-audit       TruffleHog org sweep (opt in: needs GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT)
+  dep-updater        batch dependency updates (full image only; needs a git signing key)
+  doctor             check the GitHub App connection and permissions (no email, no changes)
+  version            print the image version and exit
+  shell              open bash (debugging)
+USAGE
+}
+
+# configure_signing: optional SSH commit signing for dep-updater. The key is a mounted file, never an env value.
+configure_signing() {
+  local -r key_file="${CLU_GIT_SIGNING_KEY_FILE:-}"
+  [[ -n "$key_file" ]] || return 0
+  if [[ ! -r "$key_file" ]]; then
+    printf 'ERROR: CLU_SIGNING_KEY_UNREADABLE path=%s\n' "$key_file" >&2
+    return 1
+  fi
+  # ssh-keygen refuses a private key that others can read, and a mounted secret file usually is: use a private copy.
+  local -r private_key="${HOME}/.ssh/clu-signing-key"
+  install -d -m 700 "${HOME}/.ssh"
+  install -m 600 "$key_file" "$private_key"
+  git config --global gpg.format ssh
+  git config --global user.signingkey "$private_key"
+  git config --global commit.gpgsign true
+  [[ -z "${CLU_GIT_USER_NAME:-}" ]] || git config --global user.name "$CLU_GIT_USER_NAME"
+  [[ -z "${CLU_GIT_USER_EMAIL:-}" ]] || git config --global user.email "$CLU_GIT_USER_EMAIL"
+}
+
+# require_mail_relay: there is no local MTA in the image, so the jobs' reports need a real SMTP relay.
+# The tools resolve the host themselves (a per-tool variable, then DEP_UPDATER_SMTP_HOST, which they also read from the
+# mounted ~/.config env files), so the check resolves it the same way and refuses only an effective localhost or none.
+require_mail_relay() {
+  local -r job="$1"
+  local host='' var file
+  case "$job" in
+    github-repo-lint) var="${GITHUB_REPO_LINT_SMTP_HOST:-}" ;;
+    *) var='' ;;
+  esac
+  host="${var:-${DEP_UPDATER_SMTP_HOST:-}}"
+  if [[ -z "$host" ]]; then
+    for file in "${HOME}/.config/${job}.env" "${HOME}/.config/dep-updater.env"; do
+      [[ -f "$file" ]] || continue
+      host="$(sed -n 's/^\(GITHUB_REPO_LINT_SMTP_HOST\|DEP_UPDATER_SMTP_HOST\)=//p' "$file" | tail -n 1 | tr -d "\"'")"
+      [[ -z "$host" ]] || break
+    done
+  fi
+  if [[ -z "$host" || "$host" == localhost || "$host" == 127.0.0.1 ]]; then
+    printf 'ERROR: CLU_SMTP_NOT_CONFIGURED reason=no local sendmail in the image; set DEP_UPDATER_SMTP_HOST (or the tool variable, or the mounted env file) to an SMTP relay\n' >&2
+    return 2
+  fi
+}
+
+# apply_scope_config <job>: one CLU_* surface for every tool, mapped onto the variables each tool already reads.
+#   CLU_ORG              org the jobs act on (required: the tools' built-in default org is never assumed here)
+#   CLU_INCLUDE_PRIVATE  1 to include private repositories in github-repo-lint, dep-updater and the secret-audit intake
+#                        list (default: public only); the secret-audit sweep ignores this switch (it scans every visible repository the
+#                        include and exclude patterns allow)
+#                        and audit-log-digest is org-level
+#   CLU_INCLUDE_REPOS    only repository names matching these globs (comma separated; default all)
+#   CLU_EXCLUDE_REPOS    never repository names matching these globs
+# A per-tool variable that is already set (for example SECRET_AUDIT_ORG) wins over the shared value.
+apply_scope_config() {
+  local -r job="$1"
+  local org_var
+
+  export AUDIT_LOG_DIGEST_ORG="${AUDIT_LOG_DIGEST_ORG:-${CLU_ORG:-}}"
+  export GITHUB_REPO_LINT_ORG="${GITHUB_REPO_LINT_ORG:-${CLU_ORG:-}}"
+  export SECRET_AUDIT_ORG="${SECRET_AUDIT_ORG:-${CLU_ORG:-}}"
+  export DEP_UPDATER_ORG="${DEP_UPDATER_ORG:-${CLU_ORG:-}}"
+  case "$job" in
+    audit-log-digest) org_var=AUDIT_LOG_DIGEST_ORG ;;
+    github-repo-lint | doctor) org_var=GITHUB_REPO_LINT_ORG ;;
+    secret-audit) org_var=SECRET_AUDIT_ORG ;;
+    dep-updater) org_var=DEP_UPDATER_ORG ;;
+    *) return 0 ;;
+  esac
+  if [[ -z "${!org_var}" ]]; then
+    printf 'ERROR: CLU_ORG_NOT_CONFIGURED job=%s reason=set CLU_ORG (or %s) to the org this job should act on\n' "$job" "$org_var" >&2
+    return 2
+  fi
+
+  case "${CLU_INCLUDE_PRIVATE:-0}" in
+    0 | '') ;;
+    1)
+      export GITHUB_REPO_LINT_INCLUDE_PRIVATE="${GITHUB_REPO_LINT_INCLUDE_PRIVATE:-1}"
+      export SECRET_AUDIT_INCLUDE_PRIVATE="${SECRET_AUDIT_INCLUDE_PRIVATE:-1}"
+      export DEP_UPDATER_INCLUDE_PRIVATE="${DEP_UPDATER_INCLUDE_PRIVATE:-1}"
+      ;;
+    *)
+      printf 'ERROR: CLU_INCLUDE_PRIVATE_INVALID value=%q reason=use 0 or 1\n' "$CLU_INCLUDE_PRIVATE" >&2
+      return 2
+      ;;
+  esac
+
+  export REPO_SCOPE_INCLUDE="${REPO_SCOPE_INCLUDE:-${CLU_INCLUDE_REPOS:-}}"
+  export REPO_SCOPE_EXCLUDE="${REPO_SCOPE_EXCLUDE:-${CLU_EXCLUDE_REPOS:-}}"
+  # Fail before the job starts on a malformed pattern; the tools also fail closed, this just says so early.
+  # shellcheck disable=SC1091  # resolved from the image path at runtime
+  source "${app_dir}/scripts/lib/repo-scope"
+  repo_scope_validate
+}
+
+main() {
+  local -r job="${1:-}"
+  [[ $# -eq 0 ]] || shift
+  mkdir -p "${HOME}/scratch/repository-helpers" "${HOME}/.config"
+  # The jobs insist on an env file; in a container the configuration is the real environment, so an empty
+  # fallback satisfies them without overriding any variable (a mounted file of the same name wins).
+  [[ -e "${HOME}/.config/dep-updater.env" ]] || : >"${HOME}/.config/dep-updater.env"
+  case "$job" in
+    audit-log-digest | github-repo-lint | secret-audit | dep-updater) require_mail_relay "$job" ;;
+  esac
+  apply_scope_config "$job"
+  case "$job" in
+    audit-log-digest) exec "${app_dir}/scripts/audit-log-digest" "$@" ;;
+    github-repo-lint) exec "${app_dir}/scripts/github-repo-lint" "$@" ;;
+    secret-audit) exec "${app_dir}/scripts/secret-audit-batch-run" "$@" ;;
+    dep-updater)
+      if ! command -v cargo >/dev/null 2>&1; then
+        printf 'ERROR: CLU_JOB_UNAVAILABLE job=dep-updater reason=needs-full-image (target "full")\n' >&2
+        return 2
+      fi
+      configure_signing
+      exec "${app_dir}/scripts/dep-updater-batch-run" "$@"
+      ;;
+    version) printf 'clu %s (%s)\n' "${CLU_VERSION:-unknown}" "${CLU_VCS_REF:-unknown}" ;;
+    doctor) exec "${app_dir}/scripts/clu-doctor" "$@" ;;
+    shell) exec bash "$@" ;;
+    -h | --help | help) usage ;;
+    *)
+      usage >&2
+      printf 'ERROR: CLU_UNKNOWN_JOB job=%s\n' "$job" >&2
+      return 2
+      ;;
+  esac
+}
+
+main "$@"

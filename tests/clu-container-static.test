@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Static checks of the clu container packaging (repository-helpers#958): container/Dockerfile, deploy/azure/main.bicep,
+# the workflow and the docs. The behavioural tests are in tests/clu-container.test (split to keep each file small).
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+dockerfile="${repo_dir}/container/Dockerfile"
+bicep="${repo_dir}/deploy/azure/main.bicep"
+setup_podman="${repo_dir}/scripts/setup-clu-podman"
+entrypoint="${repo_dir}/container/entrypoint"
+azure_deploy="${repo_dir}/scripts/clu-azure-deploy"
+
+printf '\n=== static: Dockerfile ===\n'
+
+df_text="$(cat "$dockerfile")"
+assert_contains 'the light target exists' "$df_text" 'FROM ubuntu:26.04 AS light'
+assert_contains 'the full target extends light' "$df_text" 'FROM light AS full'
+assert_contains 'the image runs as a fixed non-root user' "$df_text" 'USER clu'
+assert_contains 'the entrypoint is the one-shot dispatcher' "$df_text" 'ENTRYPOINT ["/opt/clu/entrypoint"]'
+assert_contains 'pnpm is on PATH in the full image' "$df_text" 'corepack enable'
+assert_contains 'trufflehog comes from the pinned installer of secret-audit' "$df_text" 'secret_audit_install_trufflehog'
+assert_not_contains 'no PEM is ever copied into the image' "$df_text" '.pem'
+assert_not_contains 'the image does not bake in an env file' "$df_text" 'dep-updater.env'
+if grep -qE '^FROM .*:latest' "$dockerfile"; then
+  fail_case 'every base image is a versioned tag, never latest'
+else
+  pass_case 'every base image is a versioned tag, never latest'
+fi
+
+printf '\n=== static: Azure template (cost shape and secret handling) ===\n'
+
+bicep_text="$(cat "$bicep")"
+assert_contains 'the lint job is scheduled' "$bicep_text" "trigger: 'Schedule', cron: githubRepoLintCron"
+assert_contains 'the digest job is scheduled' "$bicep_text" "trigger: 'Schedule', cron: auditLogDigestCron"
+assert_contains 'the trigger type comes from the job definition' "$bicep_text" 'triggerType: j.trigger'
+assert_count_equals 'only the doctor job is manual, so nothing else runs unscheduled' "$bicep_text" "trigger: 'Manual'" 1
+assert_contains 'each run is one replica with no retry storm' "$bicep_text" 'replicaRetryLimit: 0'
+assert_not_contains 'no workload profile reserves capacity (consumption only)' "$bicep_text" 'workloadProfiles'
+assert_not_contains 'no always-on container app is deployed' "$bicep_text" "Microsoft.App/containerApps@"
+assert_not_contains 'no container registry resource is billed (the image is public)' "$bicep_text" 'Microsoft.ContainerRegistry'
+assert_contains 'logs are capped per day' "$bicep_text" 'dailyQuotaGb'
+assert_contains 'the vault uses RBAC, not access policies' "$bicep_text" 'enableRbacAuthorization: true'
+assert_contains 'the identity reads secrets with the Secrets User role only' "$bicep_text" '4633458b-17de-408a-b874-0511b2d4f6fa'
+assert_contains 'the App key is fetched from the vault at run time' "$bicep_text" "value: 'azure-keyvault'"
+assert_not_contains 'no key material is a template parameter' "$bicep_text" 'param githubAppPrivateKey'
+assert_contains 'the org is a required parameter with no default' "$bicep_text" 'param org string'
+assert_contains 'the org reaches the container as CLU_ORG' "$bicep_text" "{ name: 'CLU_ORG', value: org }"
+assert_contains 'private repositories are opt-in' "$bicep_text" 'param includePrivate bool = false'
+assert_contains 'an include list is a parameter' "$bicep_text" "param includeRepos string = ''"
+assert_contains 'an exclude list is a parameter' "$bicep_text" "param excludeRepos string = ''"
+assert_contains 'a manual doctor job exists and never runs on its own' "$bicep_text" "name: 'doctor', trigger: 'Manual'"
+assert_contains 'the operator can be granted Secrets Officer' "$bicep_text" 'b86a8fe4-44ce-4948-aee5-eccb2d44bd7d'
+assert_contains 'the operator role is a parameter' "$bicep_text" "param operatorObjectId string = ''"
+assert_contains 'the audit-log token comes from Key Vault' "$bicep_text" "{ name: 'AUDIT_LOG_DIGEST_TOKEN', secretRef: 'audit-log-token' }"
+assert_count_equals 'the signing key secret, mount and volume all wait for the secret name' "$bicep_text" "j.name == 'dep-updater' && !empty(depUpdaterSigningKeySecretName)" 3
+assert_contains 'the signing key name starts empty because the vault does not exist on the first deploy' "$bicep_text" "param depUpdaterSigningKeySecretName string = ''"
+clu_doc_text="$(<"${repo_dir}/docs/clu.md")"
+dockerfile_text="$df_text"
+assert_contains 'the full image installs a pinned gh-stack with a checksum' "$dockerfile_text" 'GH_STACK_SHA256_ARM64'
+workflow_text="$(<"${repo_dir}/.github/workflows/container.yml")"
+assert_contains 'CI smoke-tests gh stack in the full image' "$workflow_text" 'gh stack --help'
+assert_contains 'the cutover keeps the dep-updater timer until it is moved on its own' "$clu_doc_text" 'dep-updater keeps its bare-metal timer'
+assert_contains 'the docs say secret-audit does not follow the private switch' "$clu_doc_text" 'does not follow this switch'
+assert_not_contains 'the role id is not held in a variable a secret scanner mistakes for a key' "$bicep_text" 'keyVaultSecretsUserRole'
+assert_contains 'secret-audit stays opt-in' "$bicep_text" 'param enableSecretAudit bool = false'
+assert_contains 'dep-updater stays opt-in' "$bicep_text" 'param enableDepUpdater bool = false'
+if command -v bicep >/dev/null 2>&1; then
+  rc=0
+  out="$(bicep build "$bicep" --stdout 2>&1 >/dev/null)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then pass_case 'the template compiles'; else printf '%s\n' "$out" >&2; fail_case 'the template compiles'; fi
+else
+  printf '[SKIP] bicep is not installed; the template compile check is skipped\n'
+fi
+
+printf '\n=== static: no sibling org repository is named ===\n'
+others="$(grep -nE 'the-hcma/[a-z0-9-]+' "$setup_podman" "$azure_deploy" "$entrypoint" "$dockerfile" "$bicep" \
+  "${repo_dir}/scripts/clu-doctor" "${repo_dir}/.github/workflows/container.yml" | grep -vF 'the-hcma/repository-helpers' || true)"
+if [[ -z "$others" ]]; then
+  pass_case 'the clu files name no repository other than this one'
+else
+  printf '%s\n' "$others" >&2
+  fail_case 'the clu files name no repository other than this one'
+fi
+
+printf '\n=== static: review follow-ups ===\n'
+assert_file_contains() {
+  if grep -qF -- "$2" "$3"; then pass_case "$1"; else fail_case "$1"; fi
+}
+assert_file_contains 'only the publish job holds packages: write' 'packages: write' "${repo_dir}/.github/workflows/container.yml"
+if [[ "$(grep -c 'packages: write' "${repo_dir}/.github/workflows/container.yml")" == 1 ]]; then
+  pass_case 'packages: write appears once, in the main-only publish job'
+else
+  fail_case 'packages: write appears once, in the main-only publish job'
+fi
+assert_file_contains 'the image exports DEPLOYED_COMMIT from the build revision' "DEPLOYED_COMMIT=\${CLU_VCS_REF}" "$dockerfile"
+assert_file_contains 'the rustup download has a timeout' '--max-time 120' "$dockerfile"
+assert_file_contains 'the org audit fingerprint covers the scope library' 'scripts/lib/repo-scope' "${repo_dir}/scripts/lib/pre-pr-ecosystem"
+assert_file_contains 'the org audit fingerprint covers the scope values' 'REPO_SCOPE_INCLUDE-' "${repo_dir}/scripts/lib/pre-pr-ecosystem"
+assert_file_contains 'the installer routes systemctl through the runner' 'run_command_or_die "systemctl daemon-reload"' "$setup_podman"
+if grep -qE 'DEP_UPDATER_SMTP_PASSWORD=[^#]*#' "${repo_dir}/etc/clu.env.example"; then
+  fail_case 'the env example has no inline comment after a value'
+else
+  pass_case 'the env example has no inline comment after a value'
+fi
+
+assert_file_contains 'the full image installs poetry' "poetry==\${POETRY_VERSION}" "$dockerfile"
+assert_file_contains 'the full image installs pipenv' "pipenv==\${PIPENV_VERSION}" "$dockerfile"
+assert_file_contains 'the full image has pip for requirements projects' 'python3-pip' "$dockerfile"
+assert_file_contains 'the full smoke test runs poetry, pipenv and pip' 'poetry --version && pipenv --version && python3 -m pip --version' "${repo_dir}/.github/workflows/container.yml"
+assert_file_contains 'the named-instance example carries the App key' '--app-key-file /var/lib/repository-helpers/app-key.pem' "${repo_dir}/docs/clu.md"
+
+test_summary

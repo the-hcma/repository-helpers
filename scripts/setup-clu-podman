@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# setup-clu-podman — install the clu timer fleet on a service host as podman-run systemd user timers.
+#
+# Each job gets one oneshot unit that runs `podman run --rm <image> <job>` and one timer. The image sleeps
+# between runs because nothing in it stays running: the timer is the only thing that is awake.
+# The units carry a ConditionHost= guard so that a standby host sharing the same home directory never fires
+# them. The service host is, in order: --service-host NAME, the host recorded by setup-service in
+# ~/.config/user-services-host (+ -machine-id, -fqdn), else the machine this script runs on. --no-host-guard
+# installs units that fire wherever they are loaded.
+#
+# Usage:
+#   setup-clu-podman [--image REF] [--jobs a,b] [--env-file PATH] [--state-dir DIR] [--app-key-file PATH]
+#                    [--instance NAME] [--service-host NAME [--service-machine-id ID] | --no-host-guard]
+#                    [--print | --uninstall | --status]
+#
+# Options:
+#   --image REF         Image to run (default: $CLU_IMAGE, else ghcr.io/the-hcma/repository-helpers/clu:latest).
+#   --jobs a,b          Jobs to install (default: audit-log-digest,github-repo-lint). One of audit-log-digest,
+#                       github-repo-lint, secret-audit, dep-updater (dep-updater needs the "full" image).
+#   --env-file PATH     Non-secret configuration, mode 600 (default: ~/.config/clu.env; see etc/clu.env.example).
+#   --state-dir DIR     HOST-LOCAL directory for the intake ledger, locks and logs (default:
+#                       /var/lib/repository-helpers/clu-state). Not under the NFS-shared home.
+#   --app-key-file PATH GitHub App PEM on a local disk, mode 600; mounted read-only into the container.
+#   --instance NAME     Name this install (units clu-NAME-<job>) so one host can serve several orgs or repository
+#                       scopes, each with its own --env-file and --state-dir. Default: no instance (units clu-<job>).
+#   --service-host NAME The host that may run the timers (short hostname). Without --service-machine-id its
+#                       machine-id is read from /etc/machine-id, so run this on that host or pass the id.
+#   --service-machine-id ID  32 hex characters from /etc/machine-id of the service host.
+#   --no-host-guard     Do not pin the units to a host (for a home directory that is not shared).
+#   --print             Print the generated units and exit (no files, no systemctl).
+#   --uninstall         Stop, disable and remove the clu units of the selected jobs.
+#   --status            Show timer and service state of the selected jobs.
+#   -h, --help          Show this help.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # runner-bootstrap begins the session for the runner_exec calls below
+source "${script_dir}/lib/runner-bootstrap"
+# shellcheck disable=SC1091
+source "${script_dir}/lib/service-host-guard"
+# shellcheck disable=SC1091  # GNU stat, tr and sed are assumed (macOS gets them from Homebrew gnubin)
+source "${script_dir}/lib/tooling-path"
+tooling_path_ensure_gnu_userland
+
+readonly default_image='ghcr.io/the-hcma/repository-helpers/clu:latest'
+readonly default_jobs='audit-log-digest,github-repo-lint'
+readonly default_state_dir='/var/lib/repository-helpers/clu-state'
+readonly unit_dir="${CLU_UNIT_DIR:-${HOME}/.config/systemd/user}"
+readonly config_dir="${CLU_HOST_CONFIG_DIR:-${HOME}/.config}"
+readonly key_mount='/run/secrets/github-app-key.pem'
+# Unit and container name prefix: clu, or clu-<instance> so one host can serve several orgs or scopes.
+unit_prefix='clu'
+# The units name podman by absolute path (systemd does not search PATH the way a shell does); install resolves it.
+podman_bin='/usr/bin/podman'
+
+die() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'
+}
+
+# job_schedule <job>: OnCalendar value (same times as the bare-metal timers in etc/systemd).
+job_schedule() {
+  case "$1" in
+    audit-log-digest) printf '*-*-* 11:00:00 UTC' ;;
+    dep-updater) printf '*-*-* 03:00:00' ;;
+    github-repo-lint) printf '*-*-* 04:00:00' ;;
+    secret-audit) printf '*-*-* 05:00:00' ;;
+    *) return 1 ;;
+  esac
+}
+
+# job_timeout <job>: TimeoutStartSec value (same budgets as the bare-metal services).
+job_timeout() {
+  case "$1" in
+    audit-log-digest) printf '75min' ;;
+    dep-updater) printf '4h 30min' ;;
+    github-repo-lint) printf '1h 30min' ;;
+    secret-audit) printf '2h 30min' ;;
+    *) return 1 ;;
+  esac
+}
+
+# render_service <job> <image> <env_file> <state_dir> <app_key_file>
+render_service() {
+  local -r job="$1" image="$2" env_file="$3" state_dir="$4" app_key_file="$5"
+  local key_args=''
+  local timeout_value
+  timeout_value="$(job_timeout "$job")"
+  if [[ -n "$app_key_file" ]]; then
+    key_args=" --volume ${app_key_file}:${key_mount}:ro,z --env GITHUB_APP_PRIVATE_KEY_FILE=${key_mount}"
+  fi
+  cat <<EOF
+[Unit]
+Description=clu ${job} (podman, one run then exit)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=${timeout_value}
+TimeoutStopSec=2min
+# keep-id maps the service user to the image's uid 10001, so the state directory stays owned by the service user.
+ExecStart=${podman_bin} run --rm --replace --name ${unit_prefix}-${job} --pull=newer --userns=keep-id:uid=10001,gid=10001 \\
+  --cap-drop=all --security-opt=no-new-privileges \\
+  --env-file ${env_file} --volume ${state_dir}:/home/clu/scratch/repository-helpers:z${key_args} \\
+  ${image} ${job}
+ExecStop=-${podman_bin} stop --time 30 ${unit_prefix}-${job}
+EOF
+}
+
+# render_timer <job>
+render_timer() {
+  local -r job="$1"
+  local schedule
+  schedule="$(job_schedule "$job")"
+  cat <<EOF
+[Unit]
+Description=clu ${job} - daily schedule
+
+[Timer]
+OnCalendar=${schedule}
+Persistent=true
+Unit=${unit_prefix}-${job}.service
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
+# host_guard_values <service_host> <service_machine_id>
+# Prints "<short>\n<fqdn>\n<machine-id>" for the service host: the explicit values, else the host recorded by
+# setup-service, else this machine. Prints nothing and returns 3 when no host can be determined.
+host_guard_values() {
+  local short="$1" mid="$2"
+  local fqdn='' short_is_local=0
+  if [[ -z "$short" && -r "${config_dir}/user-services-host" ]]; then
+    short="$(tr -d '[:space:]' <"${config_dir}/user-services-host")"
+    if [[ -z "$mid" && -r "${config_dir}/user-services-machine-id" ]]; then
+      mid="$(tr -d '[:space:]' <"${config_dir}/user-services-machine-id")"
+    fi
+    if [[ -r "${config_dir}/user-services-host-fqdn" ]]; then
+      fqdn="$(tr -d '[:space:]' <"${config_dir}/user-services-host-fqdn")"
+    fi
+  fi
+  if [[ -z "$short" ]]; then
+    short="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)"
+    short_is_local=1
+    printf 'NOTE: no service host configured; pinning the units to this machine (%s)\n' "$short" >&2
+  fi
+  # A name given explicitly that is this machine's own is local too, so the machine id can be read here.
+  if [[ -n "$short" && "$short_is_local" -eq 0 && -z "$mid" ]]; then
+    local this_host
+    this_host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)"
+    if [[ -n "$this_host" && "${short,,}" == "${this_host,,}" ]]; then
+      short_is_local=1
+    fi
+  fi
+  if [[ -z "$mid" && "$short_is_local" -eq 1 && -r /etc/machine-id ]]; then
+    mid="$(tr -d '[:space:]' </etc/machine-id)"
+  fi
+  # A named service host with no machine id is never completed from THIS machine: that would authorize the host the
+  # installer happens to run on (a standby) to run the jobs instead of the service host.
+  if [[ -n "$short" && -z "$mid" && "$short_is_local" -eq 0 ]]; then
+    die "service host ${short} has no machine id: pass --service-machine-id (or let setup-service record it on that host), or --no-host-guard"
+  fi
+  [[ -n "$short" && -n "$mid" ]] || return 3
+  [[ "$mid" =~ ^[0-9a-f]{32}$ ]] || die "machine-id '${mid}' is not 32 lowercase hex characters"
+  printf '%s\n%s\n%s\n' "$short" "$fqdn" "$mid"
+}
+
+main() {
+  local image="${CLU_IMAGE:-$default_image}"
+  local jobs_csv="$default_jobs"
+  local env_file="${HOME}/.config/clu.env"
+  local state_dir="$default_state_dir"
+  local app_key_file=''
+  local service_host='' service_machine_id='' host_guard=1 instance=''
+  local mode='install'
+  local -a jobs=()
+  local -a guard=()
+  local job unit state unit_text mode_bits path_value linger
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --image) image="${2:?--image needs a value}"; shift 2 ;;
+      --jobs) jobs_csv="${2:?--jobs needs a value}"; shift 2 ;;
+      --env-file) env_file="${2:?--env-file needs a value}"; shift 2 ;;
+      --state-dir) state_dir="${2:?--state-dir needs a value}"; shift 2 ;;
+      --app-key-file) app_key_file="${2:?--app-key-file needs a value}"; shift 2 ;;
+      --instance) instance="${2:?--instance needs a value}"; shift 2 ;;
+      --service-host) service_host="${2:?--service-host needs a value}"; shift 2 ;;
+      --service-machine-id) service_machine_id="${2:?--service-machine-id needs a value}"; shift 2 ;;
+      --no-host-guard) host_guard=0; shift ;;
+      --print) mode='print'; shift ;;
+      --uninstall) mode='uninstall'; shift ;;
+      --status) mode='status'; shift ;;
+      -h | --help) usage; return 0 ;;
+      *) die "unknown argument: $1 (see --help)" ;;
+    esac
+  done
+
+  if [[ -n "$instance" ]]; then
+    [[ "$instance" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "--instance must be lowercase letters, digits and hyphens (got '${instance}')"
+    unit_prefix="clu-${instance}"
+  fi
+
+  IFS=',' read -r -a jobs <<<"$jobs_csv"
+  for job in "${jobs[@]}"; do
+    job_schedule "$job" >/dev/null || die "unknown job '${job}' (audit-log-digest, github-repo-lint, secret-audit, dep-updater)"
+  done
+
+  if [[ "$mode" == 'status' ]]; then
+    for job in "${jobs[@]}"; do
+      runner_exec "systemctl list-timers ${unit_prefix}-${job}.timer" --probe --stream-stdout -- \
+        systemctl --user list-timers "${unit_prefix}-${job}.timer" --no-pager || true
+      runner_exec "systemctl is-active ${unit_prefix}-${job}.service" --probe --stream-stdout -- \
+        systemctl --user is-active "${unit_prefix}-${job}.service" || true
+    done
+    return 0
+  fi
+
+  # The unit runs from the user's home, so a relative path would point somewhere else; and systemd splits a command
+  # line on white space and expands % and $, so such a path is refused rather than written into a unit.
+  for path_value in "$state_dir" "$app_key_file"; do
+    [[ "$path_value" != *:* ]] || die "bind-mount path must not contain a colon (podman reads it as a volume separator): ${path_value}"
+  done
+  for path_value in "$env_file" "$state_dir" "$app_key_file"; do
+    [[ -z "$path_value" || "$path_value" == /* ]] || die "path must be absolute: ${path_value}"
+    [[ "$path_value" =~ ^[A-Za-z0-9._/+@:,=-]*$ ]] \
+      || die "path has characters a systemd command line cannot carry (use letters, digits and . _ / + @ : , = -): ${path_value}"
+  done
+
+  if [[ "$mode" == 'uninstall' ]]; then
+    for job in "${jobs[@]}"; do
+      runner_exec "systemctl disable ${unit_prefix}-${job}.timer" --probe -- \
+        systemctl --user disable --now "${unit_prefix}-${job}.timer" || true
+      runner_exec "systemctl stop ${unit_prefix}-${job}.service" --probe -- \
+        systemctl --user stop "${unit_prefix}-${job}.service" || true
+      rm -f "${unit_dir}/${unit_prefix}-${job}.service" "${unit_dir}/${unit_prefix}-${job}.timer"
+    done
+    run_command_or_die "systemctl daemon-reload" systemctl --user daemon-reload
+    printf 'Removed clu units for: %s\n' "$jobs_csv"
+    return 0
+  fi
+
+  if [[ "$mode" == 'install' ]]; then
+    podman_bin="$(command -v podman 2>/dev/null || true)"
+    [[ "$podman_bin" == /* ]] || die 'podman is not installed (no absolute path found on PATH)'
+    [[ -f "$env_file" ]] || die "env file not found: ${env_file} (copy etc/clu.env.example, mode 600)"
+    mode_bits="$(stat --format '%a' "$env_file")"
+    [[ "$mode_bits" == 600 ]] || die "env file ${env_file} must be mode 600 (is ${mode_bits})"
+    [[ -d "$state_dir" && -w "$state_dir" ]] \
+      || die "state dir ${state_dir} must exist and be writable (host-local disk, not the NFS home): sudo install -d -o \"\$USER\" -m 700 ${state_dir}"
+    if [[ -n "$app_key_file" ]]; then
+      [[ -f "$app_key_file" ]] || die "app key file not found: ${app_key_file}"
+      mode_bits="$(stat --format '%a' "$app_key_file")"
+      [[ "$mode_bits" == 600 ]] || die "app key file ${app_key_file} must be mode 600 (is ${mode_bits})"
+    fi
+    for job in "${jobs[@]}"; do
+      if runner_exec "systemctl is-enabled ${job}.timer" --probe -- systemctl --user is-enabled "${job}.timer"; then
+        die "the bare-metal ${job}.timer is enabled: turn it off first (systemctl --user disable --now ${job}.timer) so the job does not run twice"
+      fi
+      # A timer that was only disabled can still be running, and a oneshot service that is executing reports
+      # "activating", which `is-active` exits non-zero for, so the reported state is read instead of the exit status.
+      for unit in "${job}.timer" "${job}.service"; do
+        state="$(runner_exec_stdout "systemctl is-active ${unit}" --probe -- systemctl --user is-active "$unit" || true)"
+        case "$state" in
+          active | activating | deactivating | reloading | refreshing)
+            die "the bare-metal ${unit} is ${state}: stop it (systemctl --user disable --now ${job}.timer, and let ${job}.service finish) so the job does not run twice"
+            ;;
+          *) ;;
+        esac
+      done
+    done
+  fi
+
+  if [[ "$host_guard" -eq 1 ]]; then
+    mapfile -t guard < <(host_guard_values "$service_host" "$service_machine_id")
+    [[ ${#guard[@]} -eq 3 ]] \
+      || die 'cannot determine the service host: pass --service-host NAME --service-machine-id ID, or --no-host-guard'
+  fi
+
+  [[ "$mode" == 'print' ]] || mkdir -p "$unit_dir"
+  for job in "${jobs[@]}"; do
+    unit_text="$(render_service "$job" "$image" "$env_file" "$state_dir" "$app_key_file")"
+    if [[ "$host_guard" -eq 1 ]]; then
+      unit_text="$(service_host_guard_inject_into_unit "$unit_text" "${guard[0]}" "${guard[1]}" "${guard[2]}")"
+    fi
+    if [[ "$mode" == 'print' ]]; then
+      printf '# ===== %s-%s.service =====\n%s\n# ===== %s-%s.timer =====\n%s\n' \
+        "$unit_prefix" "$job" "$unit_text" "$unit_prefix" "$job" "$(render_timer "$job")"
+      continue
+    fi
+    printf '%s\n' "$unit_text" >"${unit_dir}/${unit_prefix}-${job}.service"
+    render_timer "$job" >"${unit_dir}/${unit_prefix}-${job}.timer"
+  done
+
+  [[ "$mode" == 'install' ]] || return 0
+  # A user manager stops at logout and does not start at boot unless the user lingers, so the timers would not fire
+  # unattended. Same check as scripts/setup-service; macOS has no loginctl and is not a service host for this.
+  if command -v loginctl >/dev/null 2>&1; then
+    linger="$(runner_exec_stdout "loginctl show-user" --probe -- loginctl show-user "$(id -un)" -p Linger --value || true)"
+    if [[ "$linger" != yes ]]; then
+      printf 'Enabling lingering for %s (the timers must run with no login session).\n' "$(id -un)"
+      run_command "loginctl enable-linger" loginctl enable-linger "$(id -un)" || die "could not enable lingering: run 'sudo loginctl enable-linger $(id -un)' and re-run"
+    fi
+  fi
+  run_command_or_die "systemctl daemon-reload" systemctl --user daemon-reload
+  for job in "${jobs[@]}"; do
+    run_command_or_die "systemctl enable ${unit_prefix}-${job}.timer" \
+      systemctl --user enable --now "${unit_prefix}-${job}.timer"
+  done
+  printf 'Installed clu timers for: %s (image %s)\n' "$jobs_csv" "$image"
+  printf 'Next: run one job by hand: systemctl --user start %s-%s.service && journalctl --user -u %s-%s.service -n 50\n' \
+    "$unit_prefix" "${jobs[0]}" "$unit_prefix" "${jobs[0]}"
+}
+
+main "$@"

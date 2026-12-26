@@ -1,0 +1,336 @@
+// clu on Azure: the repository-helpers timer fleet as Container Apps Jobs (repository-helpers#958).
+//
+// Cost shape: a Container Apps Job on the Consumption plan is billed only for the seconds a run executes, so a
+// daily job that runs minutes costs close to nothing and nothing is billed between runs (no replicas, no always-on
+// plan, no registry: the image is public on GHCR). The only standing resources are a Key Vault (per-operation
+// pricing), a Log Analytics workspace (daily-capped), a 1 GiB file share and a managed identity.
+//
+// Scope: resource group.  Deploy with scripts/clu-azure-deploy (which runs what-if first), not by hand.
+targetScope = 'resourceGroup'
+
+@description('Name prefix for every resource (letters and digits, 3 to 10 characters).')
+@minLength(3)
+@maxLength(10)
+param namePrefix string = 'clu'
+
+param location string = resourceGroup().location
+
+@description('Image for audit-log-digest, github-repo-lint and secret-audit (target "light").')
+param image string = 'ghcr.io/the-hcma/repository-helpers/clu:latest'
+
+@description('Image for dep-updater (target "full"); only used when enableDepUpdater is true.')
+param fullImage string = 'ghcr.io/the-hcma/repository-helpers/clu-full:latest'
+
+@description('Numeric GitHub App ID (an identifier, not a secret).')
+param githubAppId string
+
+@description('Numeric installation ID of the App on the org (an identifier, not a secret).')
+param githubAppInstallationId string
+
+@description('Key Vault secret that holds the App private key (PEM, or base64 of it). Create it after the deploy: see docs/clu.md.')
+param appKeySecretName string = 'github-app-private-key'
+
+@description('Org the jobs act on (CLU_ORG). Deploy one stack per org: use a different namePrefix for each.')
+param org string
+
+@description('Include private repositories (CLU_INCLUDE_PRIVATE) in github-repo-lint, dep-updater and the secret-audit intake list; the secret-audit sweep scans every visible repository. The App installation must cover them.')
+param includePrivate bool = false
+
+@description('Only repository names matching these globs, comma separated (CLU_INCLUDE_REPOS). Empty: every repository in the org.')
+param includeRepos string = ''
+
+@description('Never repository names matching these globs, comma separated (CLU_EXCLUDE_REPOS). Wins over includeRepos.')
+param excludeRepos string = ''
+
+@description('SMTP relay for the reports. The image has no local MTA, so this must be a real relay.')
+param smtpHost string
+param smtpPort string = '587'
+param smtpUser string = ''
+@description('Key Vault secret name that holds the SMTP password; empty when the relay needs no AUTH. Must exist before the deploy when set.')
+param smtpPasswordSecretName string = ''
+param reportTo string
+param reportFrom string
+
+@description('vCPU per run. 0.5 is enough for the audit and lint jobs.')
+param cpu string = '0.5'
+@description('Memory per run.')
+param memory string = '1Gi'
+
+@description('Daily schedules, UTC cron (Container Apps cron is always UTC).')
+param auditLogDigestCron string = '0 11 * * *'
+param githubRepoLintCron string = '0 4 * * *'
+param auditSweepCron string = '0 5 * * *'
+param depUpdaterCron string = '0 3 * * *'
+
+@description('secret-audit under the App is opt-in until #963 proves a full sweep (a token cannot be renewed under a running TruffleHog process).')
+param enableSecretAudit bool = false
+
+@description('dep-updater needs the full image and a git signing key (Key Vault secret depUpdaterSigningKeySecretName). Opt-in.')
+param enableDepUpdater bool = false
+@description('Leave empty on the first deploy: the vault is created by it, so the secret cannot exist yet. Store the key with put-secret, then deploy again with the name.')
+param depUpdaterSigningKeySecretName string = ''
+param gitUserName string = ''
+param gitUserEmail string = ''
+
+@description('Irreversible once on (the vault name stays reserved for the soft-delete period after a delete). Recommended for production.')
+param purgeProtection bool = false
+
+@description('Object id of the person who runs `clu-azure-deploy put-secret`. They get Key Vault Secrets Officer on the vault: Owner and Contributor have no secret data access under RBAC. Find yours with `az ad signed-in-user show --query id -o tsv`. Empty: assign the role yourself.')
+param operatorObjectId string = ''
+@allowed(['User', 'Group', 'ServicePrincipal'])
+param operatorPrincipalType string = 'User'
+
+@description('Key Vault secret holding the org owner token (classic, read:audit_log) that audit-log-digest needs for the org audit log; empty leaves the audit-log section reporting AUDIT_LOG_TOKEN_MISSING. Must exist before the deploy when set.')
+param auditLogTokenSecretName string = ''
+
+@description('Log retention in days. Logs are capped at 0.1 GB/day to bound cost.')
+param logRetentionDays int = 30
+
+var suffix = uniqueString(resourceGroup().id)
+var vaultName = take('${namePrefix}-kv-${suffix}', 24)
+var storageName = take(toLower('${namePrefix}st${suffix}'), 24)
+// Built-in Azure role ids (public). Reader: read secret values. Officer: also create and update them.
+var vaultReaderRoleId = '4633458b-17de-408a-b874-0511b2d4f6fa'
+var vaultOfficerRoleId = 'b86a8fe4-44ce-4948-aee5-eccb2d44bd7d'
+var vaultUri = 'https://${vaultName}${environment().suffixes.keyvaultDns}/'
+var stateMount = '/home/clu/scratch/repository-helpers'
+
+resource workspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
+  name: '${namePrefix}-logs'
+  location: location
+  properties: {
+    sku: { name: 'PerGB2018' }
+    retentionInDays: logRetentionDays
+    workspaceCapping: { dailyQuotaGb: json('0.1') }
+  }
+}
+
+resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: '${namePrefix}-id'
+  location: location
+}
+
+resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
+  name: vaultName
+  location: location
+  properties: {
+    tenantId: subscription().tenantId
+    sku: { family: 'A', name: 'standard' }
+    enableRbacAuthorization: true
+    enableSoftDelete: true
+    softDeleteRetentionInDays: 90
+    enablePurgeProtection: purgeProtection ? true : null
+  }
+}
+
+// Read-only access to this vault's secrets for the jobs' identity. Operators add the secret values themselves.
+resource vaultReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: vault
+  name: guid(vault.id, identity.id, vaultReaderRoleId)
+  properties: {
+    principalId: identity.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', vaultReaderRoleId)
+  }
+}
+
+// Lets the operator store the App key and other secrets (data-plane access is separate from Owner/Contributor).
+resource operatorOfficer 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(operatorObjectId)) {
+  scope: vault
+  name: guid(vault.id, operatorObjectId, vaultOfficerRoleId)
+  properties: {
+    principalId: operatorObjectId
+    principalType: operatorPrincipalType
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', vaultOfficerRoleId)
+  }
+}
+
+// Host-local state of the jobs (secret-audit intake ledger, clean-scan reuse, timings): a 1 GiB share, cents per month.
+resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: storageName
+  location: location
+  kind: 'StorageV2'
+  sku: { name: 'Standard_LRS' }
+  properties: {
+    minimumTlsVersion: 'TLS1_2'
+    allowBlobPublicAccess: false
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+resource fileService 'Microsoft.Storage/storageAccounts/fileServices@2023-05-01' = {
+  parent: storage
+  name: 'default'
+}
+
+resource share 'Microsoft.Storage/storageAccounts/fileServices/shares@2023-05-01' = {
+  parent: fileService
+  name: 'clu-state'
+  properties: { shareQuota: 1 }
+}
+
+// Consumption only (no workload profile): nothing is reserved, so nothing is billed between runs.
+resource env 'Microsoft.App/managedEnvironments@2024-03-01' = {
+  name: '${namePrefix}-env'
+  location: location
+  properties: {
+    appLogsConfiguration: {
+      destination: 'log-analytics'
+      logAnalyticsConfiguration: {
+        customerId: workspace.properties.customerId
+        sharedKey: workspace.listKeys().primarySharedKey
+      }
+    }
+  }
+}
+
+resource envStorage 'Microsoft.App/managedEnvironments/storages@2024-03-01' = {
+  parent: env
+  name: 'clu-state'
+  properties: {
+    azureFile: {
+      accountName: storage.name
+      accountKey: storage.listKeys().keys[0].value
+      shareName: share.name
+      accessMode: 'ReadWrite'
+    }
+  }
+}
+
+var baseEnv = [
+  { name: 'GITHUB_APP_SECRET_SOURCE', value: 'azure-keyvault' }
+  { name: 'GITHUB_APP_ID', value: githubAppId }
+  { name: 'GITHUB_APP_INSTALLATION_ID', value: githubAppInstallationId }
+  { name: 'AZURE_KEYVAULT_URI', value: vaultUri }
+  { name: 'AZURE_KEYVAULT_SECRET_NAME', value: appKeySecretName }
+  { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
+  { name: 'DEP_UPDATER_SMTP_HOST', value: smtpHost }
+  { name: 'DEP_UPDATER_SMTP_PORT', value: smtpPort }
+  { name: 'DEP_UPDATER_SMTP_USER', value: smtpUser }
+  { name: 'DEP_UPDATER_REPORT_TO', value: reportTo }
+  { name: 'DEP_UPDATER_REPORT_FROM', value: reportFrom }
+  { name: 'CLU_ORG', value: org }
+  { name: 'CLU_INCLUDE_PRIVATE', value: includePrivate ? '1' : '0' }
+  { name: 'CLU_INCLUDE_REPOS', value: includeRepos }
+  { name: 'CLU_EXCLUDE_REPOS', value: excludeRepos }
+]
+
+var smtpSecrets = empty(smtpPasswordSecretName) ? [] : [
+  {
+    name: 'smtp-password'
+    keyVaultUrl: '${vaultUri}secrets/${smtpPasswordSecretName}'
+    identity: identity.id
+  }
+]
+var smtpEnv = empty(smtpPasswordSecretName) ? [] : [
+  { name: 'DEP_UPDATER_SMTP_PASSWORD', secretRef: 'smtp-password' }
+]
+
+var auditTokenSecrets = empty(auditLogTokenSecretName) ? [] : [
+  {
+    name: 'audit-log-token'
+    keyVaultUrl: '${vaultUri}secrets/${auditLogTokenSecretName}'
+    identity: identity.id
+  }
+]
+var auditTokenEnv = empty(auditLogTokenSecretName) ? [] : [
+  { name: 'AUDIT_LOG_DIGEST_TOKEN', secretRef: 'audit-log-token' }
+]
+
+var jobs = concat(
+  [
+    { name: 'audit-log-digest', trigger: 'Schedule', cron: auditLogDigestCron, timeout: 4500, image: image, extraEnv: auditTokenEnv }
+    { name: 'github-repo-lint', trigger: 'Schedule', cron: githubRepoLintCron, timeout: 5400, image: image, extraEnv: [] }
+    // Manual job: never runs on its own and costs nothing until started (clu-azure-deploy doctor).
+    { name: 'doctor', trigger: 'Manual', cron: '', timeout: 600, image: image, extraEnv: [] }
+  ],
+  enableSecretAudit ? [
+    {
+      name: 'secret-audit'
+      trigger: 'Schedule'
+      cron: auditSweepCron
+      timeout: 9000
+      image: image
+      extraEnv: [{ name: 'GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT', value: 'azure-keyvault' }]
+    }
+  ] : [],
+  enableDepUpdater ? [
+    {
+      name: 'dep-updater'
+      trigger: 'Schedule'
+      cron: depUpdaterCron
+      timeout: 16200
+      image: fullImage
+      extraEnv: [
+        { name: 'CLU_GIT_SIGNING_KEY_FILE', value: '/run/secrets/clu/signing-key' }
+        { name: 'CLU_GIT_USER_NAME', value: gitUserName }
+        { name: 'CLU_GIT_USER_EMAIL', value: gitUserEmail }
+      ]
+    }
+  ] : []
+)
+
+resource job 'Microsoft.App/jobs@2024-03-01' = [for j in jobs: {
+  name: '${namePrefix}-${j.name}'
+  location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: { '${identity.id}': {} }
+  }
+  properties: {
+    environmentId: env.id
+    configuration: {
+      triggerType: j.trigger
+      replicaTimeout: j.timeout
+      replicaRetryLimit: 0
+      scheduleTriggerConfig: j.trigger == 'Schedule' ? {
+        cronExpression: j.cron
+        parallelism: 1
+        replicaCompletionCount: 1
+      } : null
+      manualTriggerConfig: j.trigger == 'Manual' ? {
+        parallelism: 1
+        replicaCompletionCount: 1
+      } : null
+      secrets: concat(smtpSecrets, j.name == 'audit-log-digest' ? auditTokenSecrets : [], j.name == 'dep-updater' && !empty(depUpdaterSigningKeySecretName) ? [
+        {
+          name: 'git-signing-key'
+          keyVaultUrl: '${vaultUri}secrets/${depUpdaterSigningKeySecretName}'
+          identity: identity.id
+        }
+      ] : [])
+    }
+    template: {
+      containers: [
+        {
+          name: j.name
+          image: j.image
+          args: [j.name]
+          resources: { cpu: json(cpu), memory: memory }
+          env: concat(baseEnv, smtpEnv, j.extraEnv)
+          volumeMounts: concat(
+            [{ volumeName: 'state', mountPath: stateMount }],
+            j.name == 'dep-updater' && !empty(depUpdaterSigningKeySecretName) ? [{ volumeName: 'signing', mountPath: '/run/secrets/clu' }] : []
+          )
+        }
+      ]
+      volumes: concat(
+        [{ name: 'state', storageType: 'AzureFile', storageName: envStorage.name }],
+        j.name == 'dep-updater' && !empty(depUpdaterSigningKeySecretName) ? [
+          {
+            name: 'signing'
+            storageType: 'Secret'
+            secrets: [{ secretRef: 'git-signing-key', path: 'signing-key' }]
+          }
+        ] : []
+      )
+    }
+  }
+  dependsOn: [vaultReader]
+}]
+
+output keyVaultName string = vault.name
+output keyVaultUri string = vaultUri
+output identityClientId string = identity.properties.clientId
+output identityPrincipalId string = identity.properties.principalId
+output jobNames array = [for (j, i) in jobs: job[i].name]

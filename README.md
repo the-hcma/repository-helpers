@@ -19,6 +19,7 @@ Run scripts from a clone of this repo (paths below are relative to the repo root
 | [`secret-scan`](#secret-scanning) | Local + CI gitleaks scan for leaked credentials (canonical org helper) |
 | [`secret-audit`](#secret-audit-deep-scan) | TruffleHog deep scan (full git history); intake marker + periodic org sweep |
 | [`audit-log-digest`](#audit-log-digest) | Daily email of org audit-log changes (rulesets, deploy keys, environments, secrets) and workflow-file commits |
+| [`clu` container](docs/clu.md) | The timer fleet as one image (podman on tron, Azure Container Apps Jobs billed only while running): `setup-clu-podman`, `clu-azure-deploy`, `clu-doctor` |
 | [`setup-service` / systemd](#systemd--services) | Install and inspect optional daily user services |
 | [`ship-and-review`](#wait-for-agent-review--ship-and-review) | Submit stack → wait for CI → agent review loop |
 | [`start-development` / ship helpers](#development-workflow) | Worktrees, local CI gates, stack submit, CI wait |

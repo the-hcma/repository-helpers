@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# repo-scope — which repositories of the org the tools act on (repository-helpers#958).
+#
+# The org is chosen per tool (DEP_UPDATER_ORG, GITHUB_REPO_LINT_ORG, SECRET_AUDIT_ORG, AUDIT_LOG_DIGEST_ORG). This
+# library narrows the repositories inside that org, for every tool that discovers repositories from the org listing
+# (github-repo-lint, dep-updater --batch --all, secret-audit and its batch run, audit-log-digest) and for the
+# TruffleHog org sweep (through its own --include-repos / --exclude-repos).
+#
+# Configuration (comma, space or newline separated globs on the repository NAME, not OWNER/NAME; case-insensitive):
+#
+#   REPO_SCOPE_INCLUDE   only repositories matching one of these (unset or empty: every repository)
+#   REPO_SCOPE_EXCLUDE   never repositories matching one of these (wins over an include)
+#
+#   REPO_SCOPE_INCLUDE='app-*,shared-lib'  REPO_SCOPE_EXCLUDE='*-archive,sandbox'
+#
+# An explicit single-repository run (--repo OWNER/NAME) is not filtered: naming a repository is a decision.
+# Invalid configuration fails closed: the filter prints one `ERROR: REPO_SCOPE_INVALID ...` line, returns 2 and
+# passes nothing through, so a typo never widens the scope to every repository.
+#
+# Defines:
+#   repo_scope_active          true when an include or exclude is set
+#   repo_scope_validate        0 valid, 2 (with the ERROR line) when a pattern is malformed
+#   repo_scope_allowed <name>  true when the repository name is in scope
+#   repo_scope_filter_names    stdin: one repository name per line -> the in-scope names
+#   repo_scope_filter_tsv      stdin: TSV whose first column is the name -> the in-scope rows
+#   repo_scope_trufflehog_flags <org> <array>  append --include-repos= / --exclude-repos= for an org sweep
+if declare -F repo_scope_allowed >/dev/null 2>&1; then
+  return 0
+fi
+
+set -euo pipefail
+
+# _repo_scope_split <value> <array-name>: split on commas, whitespace and newlines.
+_repo_scope_split() {
+  local -r value="$1"
+  local -n out_ref="$2"
+  local -a tokens=()
+  # read -a never globs, so a pattern such as s* is not expanded against the files in the current directory.
+  IFS=$', \t\n' read -r -d '' -a tokens <<<"$value" || true
+  out_ref=()
+  out_ref+=("${tokens[@]}")
+}
+
+repo_scope_active() {
+  [[ -n "${REPO_SCOPE_INCLUDE:-}${REPO_SCOPE_EXCLUDE:-}" ]]
+}
+
+repo_scope_validate() {
+  local -a includes=() excludes=()
+  local pattern
+  _repo_scope_split "${REPO_SCOPE_INCLUDE:-}" includes
+  _repo_scope_split "${REPO_SCOPE_EXCLUDE:-}" excludes
+  for pattern in "${includes[@]}" "${excludes[@]}"; do
+    if [[ ! "$pattern" =~ ^[A-Za-z0-9._*?-]+$ ]]; then
+      printf 'ERROR: REPO_SCOPE_INVALID pattern=%q reason=only letters, digits, . _ - and the globs * ? are allowed\n' "$pattern" >&2
+      return 2
+    fi
+  done
+  # An include that is set but yields no pattern (only separators) must not mean "everything".
+  if [[ -n "${REPO_SCOPE_INCLUDE:-}" && ${#includes[@]} -eq 0 ]]; then
+    printf 'ERROR: REPO_SCOPE_INVALID pattern=%q reason=no pattern could be read\n' "$REPO_SCOPE_INCLUDE" >&2
+    return 2
+  fi
+  return 0
+}
+
+# repo_scope_allowed <name>: the caller validates first (the filters do).
+repo_scope_allowed() {
+  local -r name="${1,,}"
+  local -a includes=() excludes=()
+  local pattern
+  _repo_scope_split "${REPO_SCOPE_INCLUDE:-}" includes
+  _repo_scope_split "${REPO_SCOPE_EXCLUDE:-}" excludes
+  for pattern in "${excludes[@]}"; do
+    # shellcheck disable=SC2053  # the pattern is a glob on purpose
+    if [[ "$name" == ${pattern,,} ]]; then
+      return 1
+    fi
+  done
+  [[ ${#includes[@]} -gt 0 ]] || return 0
+  for pattern in "${includes[@]}"; do
+    # shellcheck disable=SC2053  # the pattern is a glob on purpose
+    if [[ "$name" == ${pattern,,} ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# _repo_scope_filter <names|tsv>: shared body of the two filters.
+_repo_scope_filter() {
+  local -r mode="$1"
+  local line name kept=0 dropped=0
+
+  repo_scope_validate || return 2
+  if ! repo_scope_active; then
+    cat
+    return 0
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    name="$line"
+    if [[ "$mode" == tsv ]]; then
+      name="${line%%$'\t'*}"
+    fi
+    if repo_scope_allowed "$name"; then
+      printf '%s\n' "$line"
+      kept=$((kept + 1))
+    else
+      dropped=$((dropped + 1))
+    fi
+  done
+  printf 'NOTE: REPO_SCOPE kept=%s dropped=%s include=%q exclude=%q\n' \
+    "$kept" "$dropped" "${REPO_SCOPE_INCLUDE:-}" "${REPO_SCOPE_EXCLUDE:-}" >&2
+}
+
+repo_scope_filter_names() {
+  _repo_scope_filter names
+}
+
+repo_scope_filter_tsv() {
+  _repo_scope_filter tsv
+}
+
+# _repo_scope_fold_case <pattern>: every letter becomes [xX], because TruffleHog's globs are case-sensitive and
+# the scope is not. The validator allows only letters, digits, . _ - * ?, so no bracket is ever in the input.
+_repo_scope_fold_case() {
+  local -r pattern="$1"
+  local out='' ch i
+  for ((i = 0; i < ${#pattern}; i++)); do
+    ch="${pattern:i:1}"
+    if [[ "$ch" =~ [A-Za-z] ]]; then
+      out+="[${ch,,}${ch^^}]"
+    else
+      out+="$ch"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+# repo_scope_trufflehog_flags <org> <array-name>: TruffleHog matches OWNER/NAME globs in an org sweep.
+repo_scope_trufflehog_flags() {
+  local -r org="$1"
+  local -n flags_ref="$2"
+  local -a includes=() excludes=()
+  local pattern
+
+  repo_scope_validate || return 2
+  _repo_scope_split "${REPO_SCOPE_INCLUDE:-}" includes
+  _repo_scope_split "${REPO_SCOPE_EXCLUDE:-}" excludes
+  for pattern in "${includes[@]}"; do
+    flags_ref+=("--include-repos=$(_repo_scope_fold_case "$org")/$(_repo_scope_fold_case "$pattern")")
+  done
+  for pattern in "${excludes[@]}"; do
+    flags_ref+=("--exclude-repos=$(_repo_scope_fold_case "$org")/$(_repo_scope_fold_case "$pattern")")
+  done
+}

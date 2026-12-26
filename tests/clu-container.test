@@ -1,0 +1,454 @@
+#!/usr/bin/env bash
+# Tests for the clu container packaging (repository-helpers#958): container/entrypoint, container/Dockerfile,
+# scripts/setup-clu-podman, scripts/clu-azure-deploy, scripts/clu-doctor and deploy/azure/main.bicep.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+
+entrypoint="${repo_dir}/container/entrypoint"
+setup_podman="${repo_dir}/scripts/setup-clu-podman"
+azure_deploy="${repo_dir}/scripts/clu-azure-deploy"
+
+printf '=== entrypoint: job dispatch and refusals ===\n'
+
+out="$(HOME="${tmp}/home" "$entrypoint" version 2>&1)"
+assert_contains 'version prints the image name and the build revision' "$out" 'clu '
+
+rc=0
+out="$(HOME="${tmp}/home" "$entrypoint" bogus 2>&1)" || rc=$?
+assert_exit_nonzero 'an unknown job' "$out" "$rc"
+assert_contains 'an unknown job is named in a machine-parseable line' "$out" 'ERROR: CLU_UNKNOWN_JOB job=bogus'
+
+rc=0
+out="$(HOME="${tmp}/home" DEP_UPDATER_SMTP_HOST=localhost "$entrypoint" github-repo-lint 2>&1)" || rc=$?
+assert_exit_nonzero 'a job with only localhost as the mail relay' "$out" "$rc"
+assert_contains 'a missing relay is refused before the job starts' "$out" 'ERROR: CLU_SMTP_NOT_CONFIGURED'
+
+rc=0
+out="$(HOME="${tmp}/home" env --unset=DEP_UPDATER_SMTP_HOST "$entrypoint" audit-log-digest 2>&1)" || rc=$?
+assert_exit_nonzero 'a job with no mail relay at all' "$out" "$rc"
+
+# The relay is resolved the way the tool resolves it, so a per-tool host or a mounted env file is accepted.
+mkdir -p "${tmp}/relay-home/.config" "${tmp}/relay-app/scripts"
+ln -s "${repo_dir}/scripts/lib" "${tmp}/relay-app/scripts/lib"
+printf '#!/usr/bin/env bash\necho relay-ok\n' >"${tmp}/relay-app/scripts/github-repo-lint"
+chmod +x "${tmp}/relay-app/scripts/github-repo-lint"
+out="$(HOME="${tmp}/relay-home" CLU_APP_DIR="${tmp}/relay-app" CLU_ORG=demo GITHUB_REPO_LINT_SMTP_HOST=smtp.example.com \
+  env --unset=DEP_UPDATER_SMTP_HOST "$entrypoint" github-repo-lint 2>&1)" || true
+assert_contains 'a relay set only through the tool variable is accepted' "$out" 'relay-ok'
+printf 'DEP_UPDATER_SMTP_HOST=smtp.example.com\n' >"${tmp}/relay-home/.config/dep-updater.env"
+out="$(HOME="${tmp}/relay-home" CLU_APP_DIR="${tmp}/relay-app" CLU_ORG=demo env --unset=DEP_UPDATER_SMTP_HOST --unset=GITHUB_REPO_LINT_SMTP_HOST \
+  "$entrypoint" github-repo-lint 2>&1)" || true
+assert_contains 'a relay set only in the mounted env file is accepted' "$out" 'relay-ok'
+printf 'DEP_UPDATER_SMTP_HOST=localhost\n' >"${tmp}/relay-home/.config/dep-updater.env"
+out="$(HOME="${tmp}/relay-home" CLU_APP_DIR="${tmp}/relay-app" CLU_ORG=demo env --unset=DEP_UPDATER_SMTP_HOST --unset=GITHUB_REPO_LINT_SMTP_HOST \
+  "$entrypoint" github-repo-lint 2>&1)" || true
+assert_contains 'an effective localhost relay is still refused' "$out" 'CLU_SMTP_NOT_CONFIGURED'
+
+mkdir -p "${tmp}/app/scripts"
+ln -s "${repo_dir}/scripts/lib" "${tmp}/app/scripts/lib"
+cat >"${tmp}/app/scripts/audit-log-digest" <<'STUB'
+#!/usr/bin/env bash
+printf 'ran audit-log-digest org=%s\n' "${AUDIT_LOG_DIGEST_ORG:-}"
+STUB
+cat >"${tmp}/app/scripts/github-repo-lint" <<'STUB'
+#!/usr/bin/env bash
+printf 'org=%s private=%s include=%s exclude=%s\n' "${GITHUB_REPO_LINT_ORG:-}" "${GITHUB_REPO_LINT_INCLUDE_PRIVATE:-unset}" \
+  "${REPO_SCOPE_INCLUDE:-}" "${REPO_SCOPE_EXCLUDE:-}"
+STUB
+cat >"${tmp}/app/scripts/secret-audit-batch-run" <<'STUB'
+#!/usr/bin/env bash
+printf 'secret-audit org=%s\n' "${SECRET_AUDIT_ORG:-}"
+STUB
+chmod +x "${tmp}/app/scripts/"*
+run_job() {
+  HOME="${tmp}/home2" CLU_APP_DIR="${tmp}/app" DEP_UPDATER_SMTP_HOST=smtp.example.invalid "$@"
+}
+out="$(run_job env CLU_ORG=demo-org "$entrypoint" audit-log-digest 2>&1)"
+assert_contains 'a configured job is executed with the org it was given' "$out" 'ran audit-log-digest org=demo-org'
+
+printf '\n=== entrypoint: org and repository scope ===\n'
+rc=0
+out="$(run_job env --unset=CLU_ORG --unset=GITHUB_REPO_LINT_ORG "$entrypoint" github-repo-lint 2>&1)" || rc=$?
+assert_exit_nonzero 'a job with no org configured' "$out" "$rc"
+assert_contains 'a missing org is named, never defaulted' "$out" 'ERROR: CLU_ORG_NOT_CONFIGURED job=github-repo-lint'
+
+out="$(run_job env CLU_ORG=demo-org CLU_INCLUDE_PRIVATE=1 CLU_INCLUDE_REPOS='app-*' CLU_EXCLUDE_REPOS=sandbox "$entrypoint" github-repo-lint 2>&1)"
+assert_contains 'CLU_ORG reaches the tool variable' "$out" 'org=demo-org'
+assert_contains 'CLU_INCLUDE_PRIVATE reaches the tool variable' "$out" 'private=1'
+assert_contains 'CLU_INCLUDE_REPOS reaches the scope library' "$out" 'include=app-*'
+assert_contains 'CLU_EXCLUDE_REPOS reaches the scope library' "$out" 'exclude=sandbox'
+
+out="$(run_job env CLU_ORG=demo-org "$entrypoint" github-repo-lint 2>&1)"
+assert_contains 'private repositories stay out unless asked for' "$out" 'private=unset'
+
+out="$(run_job env CLU_ORG=demo-org SECRET_AUDIT_ORG=other-org "$entrypoint" secret-audit 2>&1)"
+assert_contains 'a per-tool org wins over the shared one' "$out" 'secret-audit org=other-org'
+
+rc=0
+out="$(run_job env CLU_ORG=demo-org CLU_INCLUDE_REPOS='bad/name' "$entrypoint" github-repo-lint 2>&1)" || rc=$?
+assert_exit_nonzero 'a malformed repository pattern' "$out" "$rc"
+assert_contains 'a malformed pattern stops the job before it starts' "$out" 'ERROR: REPO_SCOPE_INVALID'
+assert_not_contains 'the job did not run' "$out" 'org=demo-org'
+
+rc=0
+out="$(run_job env CLU_ORG=demo-org CLU_INCLUDE_PRIVATE=yes "$entrypoint" github-repo-lint 2>&1)" || rc=$?
+assert_exit_nonzero 'an include-private value that is not 0 or 1' "$out" "$rc"
+assert_contains 'the bad include-private value is named' "$out" 'ERROR: CLU_INCLUDE_PRIVATE_INVALID'
+
+if [[ -f "${tmp}/home2/.config/dep-updater.env" && ! -s "${tmp}/home2/.config/dep-updater.env" ]]; then
+  pass_case 'the entrypoint leaves an empty fallback env file so the jobs find one'
+else
+  fail_case 'the entrypoint leaves an empty fallback env file so the jobs find one'
+fi
+printf 'KEEP=me\n' >"${tmp}/home3.env"
+mkdir -p "${tmp}/home3/.config"
+cp "${tmp}/home3.env" "${tmp}/home3/.config/dep-updater.env"
+HOME="${tmp}/home3" CLU_APP_DIR="${tmp}/app" CLU_ORG=demo-org DEP_UPDATER_SMTP_HOST=smtp.example.invalid "$entrypoint" audit-log-digest >/dev/null 2>&1
+if [[ "$(cat "${tmp}/home3/.config/dep-updater.env")" == 'KEEP=me' ]]; then
+  pass_case 'a mounted env file is never overwritten'
+else
+  fail_case 'a mounted env file is never overwritten'
+fi
+
+printf '\n=== setup-clu-podman: podman units ===\n'
+
+hostcfg="${tmp}/hostcfg"
+mkdir -p "$hostcfg"
+printf 'svc-host-a\n' >"${hostcfg}/user-services-host"
+printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' >"${hostcfg}/user-services-machine-id"
+
+out="$(CLU_HOST_CONFIG_DIR="$hostcfg" "$setup_podman" --print --jobs github-repo-lint,audit-log-digest \
+  --image example.invalid/clu:test --env-file /etc/clu.env --state-dir /var/lib/clu --app-key-file /var/lib/key.pem 2>&1)"
+assert_contains 'the unit is pinned to the service host by machine id' "$out" 'ConditionHost=|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+assert_contains 'the unit is pinned to the service host by hostname' "$out" 'ConditionHost=|svc-host-a'
+assert_contains 'the unit runs the requested image and job' "$out" 'example.invalid/clu:test github-repo-lint'
+assert_contains 'the container runs once and is removed' "$out" '--rm --replace --name clu-github-repo-lint'
+assert_contains 'the host user maps to the image uid so the state directory stays owned by it' "$out" '--userns=keep-id:uid=10001,gid=10001'
+assert_contains 'every capability is dropped' "$out" '--cap-drop=all --security-opt=no-new-privileges'
+assert_contains 'the state directory is a host-local bind mount' "$out" '--volume /var/lib/clu:/home/clu/scratch/repository-helpers'
+assert_contains 'the App key is mounted read-only' "$out" '--volume /var/lib/key.pem:/run/secrets/github-app-key.pem:ro'
+assert_contains 'the in-container key path is set for the job' "$out" '--env GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/github-app-key.pem'
+assert_not_contains 'the key bytes are never part of a unit' "$out" 'BEGIN'
+assert_contains 'a timer is generated per job' "$out" 'Unit=clu-audit-log-digest.service'
+
+# The podman timers must fire when the bare-metal timers do, so moving a job between flavours keeps its schedule.
+for job in audit-log-digest dep-updater github-repo-lint secret-audit; do
+  bare="$(grep -E '^OnCalendar=' "${repo_dir}/etc/systemd/${job}.timer")"
+  out="$(CLU_HOST_CONFIG_DIR="$hostcfg" "$setup_podman" --print --jobs "$job" 2>&1)"
+  assert_contains "the ${job} podman timer keeps the bare-metal schedule" "$out" "$bare"
+  bare_timeout="$(grep -E '^TimeoutStartSec=' "${repo_dir}/etc/systemd/${job}.service")"
+  assert_contains "the ${job} podman unit keeps the bare-metal time budget" "$out" "$bare_timeout"
+done
+
+out="$(CLU_HOST_CONFIG_DIR="$hostcfg" "$setup_podman" --print --jobs audit-log-digest \
+  --service-host other-host --service-machine-id bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 2>&1)"
+assert_contains 'an explicit service host wins over the recorded one' "$out" 'ConditionHost=|other-host'
+assert_contains 'an explicit machine id is used as given' "$out" 'ConditionHost=|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+assert_not_contains 'the recorded host is not used when one is given' "$out" 'svc-host-a'
+
+out="$(CLU_HOST_CONFIG_DIR="${tmp}/empty" "$setup_podman" --print --jobs audit-log-digest --no-host-guard 2>&1)"
+assert_not_contains 'no host guard is written when it is turned off' "$out" 'ConditionHost='
+assert_contains 'the unit is still generated without a guard' "$out" 'clu audit-log-digest (podman, one run then exit)'
+
+rc=0
+out="$(CLU_HOST_CONFIG_DIR="${tmp}/empty" "$setup_podman" --print --jobs audit-log-digest --service-host some-other-machine 2>&1)" || rc=$?
+assert_exit_nonzero 'a named host that is not this machine, with no machine id, is refused' "$out" "$rc"
+assert_contains 'the refusal asks for the machine id' "$out" '--service-machine-id'
+
+rc=0
+out="$(CLU_HOST_CONFIG_DIR="$hostcfg" "$setup_podman" --print --jobs audit-log-digest \
+  --service-host other-host --service-machine-id not-hex 2>&1)" || rc=$?
+assert_exit_nonzero 'a malformed machine id' "$out" "$rc"
+assert_contains 'a malformed machine id is named' "$out" 'is not 32 lowercase hex characters'
+
+out="$(CLU_HOST_CONFIG_DIR="$hostcfg" "$setup_podman" --print --jobs github-repo-lint --instance other-org \
+  --env-file /etc/clu-other.env --state-dir /var/lib/clu-other 2>&1)"
+assert_contains 'an instance names its units' "$out" 'clu-other-org-github-repo-lint.service'
+assert_contains 'an instance names its container' "$out" '--name clu-other-org-github-repo-lint'
+assert_contains 'an instance uses its own env file' "$out" '--env-file /etc/clu-other.env'
+assert_contains 'an instance uses its own state directory' "$out" '--volume /var/lib/clu-other:'
+rc=0
+path_out="$(CLU_HOST_CONFIG_DIR="$hostcfg" "$setup_podman" --print --jobs audit-log-digest --env-file relative.env 2>&1)" || rc=$?
+assert_exit_nonzero 'a relative env file path' "$path_out" "$rc"
+assert_contains 'a relative path is named' "$path_out" 'path must be absolute'
+rc=0
+path_out="$(CLU_HOST_CONFIG_DIR="$hostcfg" "$setup_podman" --print --jobs audit-log-digest --env-file '/srv/clu/my file.env' 2>&1)" || rc=$?
+assert_exit_nonzero 'a path with a space' "$path_out" "$rc"
+assert_contains 'a path systemd would split is refused' "$path_out" 'cannot carry'
+dockerfile_text="$(<"${repo_dir}/container/Dockerfile")"
+assert_contains 'the last stage is the light image so a build with no target is light' "$dockerfile_text" $'FROM light AS default'
+doctor_text="$(<"${repo_dir}/scripts/clu-doctor")"
+assert_contains 'doctor checks administration through branch protection, not rulesets' "$doctor_text" '/protection'
+assert_not_contains 'doctor does not use the rulesets listing as the administration probe' "$doctor_text" '/rulesets"'
+assert_contains 'azure follow-up commands keep the selected stack' "$(<"${repo_dir}/scripts/clu-azure-deploy")" '--name %s --prefix %s github-app-private-key'
+assert_contains 'a malformed scope is reported by the secret-audit batch email, not by a silent exit' "$(<"${repo_dir}/scripts/secret-audit-batch-run")" 'REPO_SCOPE_INVALID the sweep did not start'
+assert_contains 'doctor probes issues read' "$doctor_text" 'issues:read'
+assert_contains 'doctor probes checks read' "$doctor_text" 'checks:read'
+assert_contains 'doctor probes statuses read' "$doctor_text" 'statuses:read'
+assert_contains 'an instance prints its own unit header' "$out" '# ===== clu-other-org-github-repo-lint.service ====='
+assert_not_contains 'an instance prints no bare clu unit header' "$out" '# ===== clu-github-repo-lint.service ====='
+setup_podman_text="$(<"$setup_podman")"
+assert_not_contains 'the next-step hint does not hard-code the clu prefix' "$setup_podman_text" 'start clu-%s.service'
+gh_lint_text="$(<"${repo_dir}/scripts/github-repo-lint")"
+gh_lint_org_line="enforcer_org=\"\${GITHUB_REPO_LINT_ORG,,}\""
+assert_contains 'a run with no arguments is the enforcer, which reads the org from GITHUB_REPO_LINT_ORG' "$gh_lint_text" "$gh_lint_org_line"
+rc=0
+out="$(CLU_HOST_CONFIG_DIR="$hostcfg" "$setup_podman" --print --instance 'Bad Name' 2>&1)" || rc=$?
+assert_exit_nonzero 'an instance name with capitals and spaces' "$out" "$rc"
+
+rc=0
+out="$(CLU_HOST_CONFIG_DIR="$hostcfg" "$setup_podman" --print --jobs nope 2>&1)" || rc=$?
+assert_exit_nonzero 'an unknown job' "$out" "$rc"
+assert_contains 'an unknown job names the valid ones' "$out" "unknown job 'nope'"
+
+out="$(CLU_HOST_CONFIG_DIR="${tmp}/empty" "$setup_podman" --print --jobs audit-log-digest --service-machine-id cccccccccccccccccccccccccccccccc 2>&1)"
+assert_contains 'with no recorded host the units are pinned to this machine and say so' "$out" 'NOTE: no service host configured; pinning the units to this machine'
+assert_contains 'the fallback keeps the machine id it was given' "$out" 'ConditionHost=|cccccccccccccccccccccccccccccccc'
+
+standby_cfg="${tmp}/standby-cfg"
+mkdir -p "$standby_cfg"
+printf 'host-a\n' >"${standby_cfg}/user-services-host"
+rc=0
+path_out="$(CLU_HOST_CONFIG_DIR="$standby_cfg" "$setup_podman" --print --jobs audit-log-digest 2>&1)" || rc=$?
+assert_exit_nonzero 'a recorded service host with no machine id is not completed from this machine' "$path_out" "$rc"
+assert_contains 'the missing machine id is named' "$path_out" 'has no machine id'
+
+printf '\n=== setup-clu-podman: install mode (stubbed systemctl and podman) ===\n'
+
+stubs="${tmp}/stubs"
+mkdir -p "$stubs"
+cat >"${stubs}/systemctl" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${tmp}/systemctl.calls"
+if [[ "\$*" == *is-enabled* ]]; then [[ "\${STUB_ENABLED:-0}" == 1 ]] && exit 0; exit 1; fi
+if [[ "\$*" == *is-active* ]]; then
+  state=inactive
+  [[ "\$*" == *.service* ]] && state="\${STUB_SERVICE_STATE:-inactive}"
+  [[ "\$*" == *.timer* ]] && state="\${STUB_TIMER_STATE:-inactive}"
+  echo "\$state"
+  [[ "\$state" == active ]] && exit 0
+  exit 3
+fi
+exit 0
+STUB
+printf '#!/usr/bin/env bash\nexit 0\n' >"${stubs}/podman"
+cat >"${stubs}/loginctl" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${tmp}/loginctl.calls"
+if [[ "\$1" == show-user ]]; then echo "\${STUB_LINGER:-no}"; fi
+exit 0
+STUB
+chmod +x "${stubs}/systemctl" "${stubs}/podman" "${stubs}/loginctl"
+
+units="${tmp}/units"
+statedir="${tmp}/state"
+mkdir -p "$statedir"
+envfile="${tmp}/clu.env"
+printf 'CLU_ORG=demo\n' >"$envfile"
+chmod 600 "$envfile"
+keyfile="${tmp}/key.pem"
+: >"$keyfile"
+chmod 600 "$keyfile"
+install_clu() {
+  CLU_UNIT_DIR="$units" CLU_HOST_CONFIG_DIR="${tmp}/empty" PATH="${stubs}:${PATH}" \
+    "$setup_podman" --jobs audit-log-digest --env-file "$envfile" --state-dir "$statedir" \
+    --service-host svc --service-machine-id dddddddddddddddddddddddddddddddd "$@"
+}
+
+: >"${tmp}/systemctl.calls"
+rc=0
+out="$(install_clu --app-key-file "$keyfile" 2>&1)" || rc=$?
+assert_exit_0 'a valid install' "$out" "$rc"
+if [[ -f "${units}/clu-audit-log-digest.service" && -f "${units}/clu-audit-log-digest.timer" ]]; then
+  pass_case 'the install writes the service and the timer'
+else
+  fail_case 'the install writes the service and the timer'
+fi
+calls="$(cat "${tmp}/systemctl.calls")"
+installed_unit="$(cat "${units}/clu-audit-log-digest.service")"
+assert_contains 'the state mount is relabeled for SELinux with a shared label' "$installed_unit" '/home/clu/scratch/repository-helpers:z'
+assert_contains 'the key mount is relabeled for SELinux with a shared label' "$installed_unit" ':ro,z'
+assert_not_contains 'no exclusive label that would lock another job out' "$installed_unit" ':Z'
+rc=0
+path_out="$(CLU_HOST_CONFIG_DIR="$hostcfg" "$setup_podman" --print --jobs audit-log-digest --state-dir '/srv/clu:prod' 2>&1)" || rc=$?
+assert_exit_nonzero 'a state directory with a colon' "$path_out" "$rc"
+assert_contains 'a colon in a bind-mount path is named' "$path_out" 'must not contain a colon'
+assert_contains 'the installed unit runs podman by the path the install found' "$installed_unit" "ExecStart=${stubs}/podman run"
+assert_contains 'the installed unit stops podman by the same path' "$installed_unit" "ExecStop=-${stubs}/podman stop"
+assert_contains 'the install reloads systemd' "$calls" '--user daemon-reload'
+assert_contains 'the install enables lingering when it is off' "$(cat "${tmp}/loginctl.calls")" 'enable-linger'
+assert_contains 'the install enables and starts the timer' "$calls" '--user enable --now clu-audit-log-digest.timer'
+
+rm -f "${tmp}/loginctl.calls"
+out="$(STUB_LINGER=yes install_clu 2>&1)" || true
+assert_not_contains 'lingering that is already on is left alone' "$(cat "${tmp}/loginctl.calls" 2>/dev/null || true)" 'enable-linger'
+rc=0
+out="$(STUB_ENABLED=1 install_clu 2>&1)" || rc=$?
+assert_exit_nonzero 'an install beside an enabled bare-metal timer' "$out" "$rc"
+assert_contains 'the refusal tells the operator to disable the timer, not merely stop it' "$out" 'systemctl --user disable --now audit-log-digest.timer'
+rc=0
+out="$(STUB_SERVICE_STATE=active install_clu 2>&1)" || rc=$?
+assert_exit_nonzero 'an install while the bare-metal service is still running' "$out" "$rc"
+assert_contains 'the refusal names the running service' "$out" 'audit-log-digest.service is active'
+rc=0
+out="$(STUB_SERVICE_STATE=activating install_clu 2>&1)" || rc=$?
+assert_exit_nonzero 'an install while a oneshot bare-metal service is still activating' "$out" "$rc"
+assert_contains 'the refusal names the activating state' "$out" 'audit-log-digest.service is activating'
+rc=0
+out="$(STUB_TIMER_STATE=active install_clu 2>&1)" || rc=$?
+assert_exit_nonzero 'an install beside a bare-metal timer that is active but not enabled' "$out" "$rc"
+assert_contains 'the refusal names the active timer' "$out" 'audit-log-digest.timer is active'
+
+chmod 644 "$envfile"
+rc=0
+out="$(install_clu 2>&1)" || rc=$?
+assert_exit_nonzero 'an env file that others can read' "$out" "$rc"
+assert_contains 'the env file mode is named' "$out" 'must be mode 600'
+chmod 600 "$envfile"
+
+chmod 644 "$keyfile"
+rc=0
+out="$(install_clu --app-key-file "$keyfile" 2>&1)" || rc=$?
+assert_exit_nonzero 'an App key file that others can read' "$out" "$rc"
+assert_contains 'the key file mode is named' "$out" 'must be mode 600'
+chmod 600 "$keyfile"
+
+rc=0
+out="$(install_clu --state-dir "${tmp}/missing" 2>&1)" || rc=$?
+assert_exit_nonzero 'a state directory that does not exist' "$out" "$rc"
+assert_contains 'the state directory requirement is named' "$out" 'must exist and be writable'
+
+out="$(install_clu --uninstall 2>&1)"
+if [[ ! -e "${units}/clu-audit-log-digest.service" && ! -e "${units}/clu-audit-log-digest.timer" ]]; then
+  pass_case 'uninstall removes the units'
+else
+  fail_case 'uninstall removes the units'
+fi
+
+printf '\n=== clu-azure-deploy: az calls ===\n'
+
+mkdir -p "${tmp}/bin"
+cat >"${tmp}/bin/az" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${tmp}/az.calls"
+if [[ "\$*" == *"outputs.keyVaultName.value"* ]]; then printf 'clu-kv-test\n'; fi
+exit 0
+STUB
+chmod +x "${tmp}/bin/az"
+: >"${tmp}/app-key.pem"
+printf 'param org = "x"\n' >"${tmp}/params.bicepparam"
+
+PATH="${tmp}/bin:${PATH}" "$azure_deploy" what-if -g rg-test -p "${tmp}/params.bicepparam" >/dev/null 2>&1
+calls="$(cat "${tmp}/az.calls")"
+assert_contains 'what-if is the default preview' "$calls" 'deployment group what-if --resource-group rg-test'
+assert_not_contains 'what-if creates nothing' "$calls" 'deployment group create'
+
+: >"${tmp}/az.calls"
+PATH="${tmp}/bin:${PATH}" "$azure_deploy" apply -g rg-test -p "${tmp}/params.bicepparam" >/dev/null 2>&1
+calls="$(cat "${tmp}/az.calls")"
+assert_contains 'apply previews first' "$calls" 'deployment group what-if'
+assert_contains 'apply then deploys' "$calls" 'deployment group create --resource-group rg-test'
+
+: >"${tmp}/az.calls"
+out="$(PATH="${tmp}/bin:${PATH}" "$azure_deploy" put-secret -g rg-test github-app-private-key "${tmp}/app-key.pem" 2>&1)"
+calls="$(cat "${tmp}/az.calls")"
+assert_contains 'put-secret reads the key from a file' "$calls" "keyvault secret set --vault-name clu-kv-test --name github-app-private-key --file ${tmp}/app-key.pem"
+assert_contains 'put-secret suppresses the echo of the stored value' "$calls" '--output none'
+assert_not_contains 'put-secret never passes the value on argv' "$calls" '--value'
+assert_contains 'put-secret says the value is not shown' "$out" 'value not shown'
+
+: >"${tmp}/az.calls"
+PATH="${tmp}/bin:${PATH}" "$azure_deploy" doctor -g rg-test >/dev/null 2>&1
+calls="$(cat "${tmp}/az.calls")"
+assert_contains 'doctor starts the manual doctor job' "$calls" 'containerapp job start --resource-group rg-test --name clu-doctor'
+assert_not_contains 'doctor does not override a scheduled job container' "$calls" '--args'
+
+rc=0
+out="$(PATH="${tmp}/bin:${PATH}" "$azure_deploy" what-if 2>&1)" || rc=$?
+assert_exit_nonzero 'a run without a resource group' "$out" "$rc"
+assert_contains 'a missing resource group is named' "$out" 'a resource group is required'
+
+printf '\n=== clu-doctor: probes against a stubbed API ===\n'
+doctor_stub="${tmp}/doctor-gh-api"
+cat >"$doctor_stub" <<'STUB'
+#!/usr/bin/env bash
+# Stub of scripts/gh-api: prints canned JSON-derived text, fails a path listed in STUB_FAIL, and answers the branch
+# protection probe the way STUB_PROTECTION says (ok | unprotected | denied).
+path="$2"
+for bad in ${STUB_FAIL:-}; do
+  [[ "$path" == *"$bad"* ]] && { echo 'HTTP 403: Resource not accessible' >&2; exit 1; }
+done
+case "$path" in
+  rate_limit) echo 'limit=5000 remaining=4999' ;;
+  installation/repositories?per_page=100) printf 'app/empty\ttrue\t0\napp/one\ttrue\t10\n' ;;
+  installation/repositories*) echo 'app/one' ;;
+  orgs/*/repos*) printf 'one\ntwo\n' ;;
+  repos/*/branches/*/protection)
+    case "${STUB_PROTECTION:-ok}" in
+      ok) echo 'protection readable' ;;
+      unprotected) echo 'HTTP 404: Branch not protected' >&2; exit 1 ;;
+      *) echo 'HTTP 403: Resource not accessible by integration' >&2; exit 1 ;;
+    esac ;;
+  repos/app/one) echo main ;;
+  repos/app/empty*) echo 'HTTP 409: Git Repository is empty' >&2; exit 1 ;;
+  *) echo 1 ;;
+esac
+STUB
+chmod +x "$doctor_stub"
+doctor_run() {
+  REPO_HELPERS_TEST_MODE=1 CLU_DOCTOR_TEST_GH_API="$doctor_stub" GITHUB_APP_SECRET_SOURCE=local \
+    "${repo_dir}/scripts/clu-doctor" --org demo 2>&1
+}
+rc=0
+out="$(doctor_run)" || rc=$?
+assert_exit_0 'a healthy installation' "$out" "$rc"
+assert_contains 'a healthy run says every probe passed' "$out" 'every required probe passed'
+assert_contains 'the repositories in scope are listed' "$out" '2 repositories'
+rc=0
+out="$(STUB_PROTECTION=unprotected doctor_run)" || rc=$?
+assert_exit_0 'an unprotected branch still proves administration access' "$out" "$rc"
+rc=0
+out="$(STUB_PROTECTION=denied doctor_run)" || rc=$?
+assert_exit_nonzero 'a denied branch protection read' "$out" "$rc"
+assert_contains 'the missing administration permission is named' "$out" 'FAIL  administration:read'
+assert_contains 'the probe repository is the first populated one, not an empty one' "$out" 'contents:read (app/one)'
+assert_contains 'actions is probed on a populated private repository' "$out" 'actions:read (app/one)'
+rc=0
+out="$(env --unset=GITHUB_APP_SECRET_SOURCE REPO_HELPERS_TEST_MODE=1 CLU_DOCTOR_TEST_GH_API="$doctor_stub" GITHUB_APP_SECRET_SOURCE_GITHUB_REPO_LINT=local \
+  "${repo_dir}/scripts/clu-doctor" --org demo 2>&1)" || rc=$?
+assert_exit_0 'a per-job key source alone is enough' "$out" "$rc"
+rc=0
+out="$(GITHUB_APP_SECRET_SOURCE_GITHUB_REPO_LINT='' doctor_run)" || rc=$?
+assert_exit_nonzero 'an empty per-job source disables App authentication' "$out" "$rc"
+rc=0
+out="$(STUB_FAIL=issues doctor_run)" || rc=$?
+assert_exit_nonzero 'a missing issues permission' "$out" "$rc"
+assert_contains 'the failed probe is counted' "$out" 'CLU_DOCTOR_FAILED failures=1'
+rc=0
+out="$(STUB_FAIL=audit-log doctor_run)" || rc=$?
+assert_exit_0 'the audit log probe is informational' "$out" "$rc"
+assert_contains 'an unavailable audit log is shown as INFO' "$out" 'INFO  org audit log'
+
+printf '\n=== clu-doctor: refusals ===\n'
+
+rc=0
+out="$(env --unset=GITHUB_APP_SECRET_SOURCE "${repo_dir}/scripts/clu-doctor" --org demo 2>&1)" || rc=$?
+assert_exit_nonzero 'doctor without an App source' "$out" "$rc"
+assert_contains 'doctor explains that there is nothing to check' "$out" 'no GitHub App key source is set'
+rc=0
+out="$(env --unset=GITHUB_REPO_LINT_ORG --unset=AUDIT_LOG_DIGEST_ORG --unset=DEP_UPDATER_ORG "${repo_dir}/scripts/clu-doctor" 2>&1)" || rc=$?
+assert_exit_nonzero 'doctor without an org' "$out" "$rc"
+
+test_summary
