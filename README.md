@@ -19,6 +19,7 @@ Run scripts from a clone of this repo (paths below are relative to the repo root
 | [`secret-scan`](#secret-scanning) | Local + CI gitleaks scan for leaked credentials (canonical org helper) |
 | [`secret-audit`](#secret-audit-deep-scan) | TruffleHog deep scan (full git history); intake marker + periodic org sweep |
 | [`audit-log-digest`](#audit-log-digest) | Daily email of org audit-log changes (rulesets, deploy keys, environments, secrets) and workflow-file commits |
+| [`clu` container](#clu-container) | The timer fleet as one image: podman on a service host (home-warden first), Azure Container Apps Jobs later (billed only while running): `setup-clu-podman`, `clu-azure-deploy`, `clu-doctor` |
 | [`setup-service` / systemd](#systemd--services) | Install and inspect optional daily user services |
 | [`ship-and-review`](#wait-for-agent-review--ship-and-review) | Submit stack → wait for CI → agent review loop |
 | [`start-development` / ship helpers](#development-workflow) | Worktrees, local CI gates, stack submit, CI wait |
@@ -231,6 +232,35 @@ scripts/setup-service --status
 scripts/setup-github-repo-lint --status
 scripts/show-services
 ```
+
+### `clu` container
+
+clu (after the Tron program that keeps the Grid in order) is the timer fleet in one container image: `audit-log-digest`, `github-repo-lint`, `secret-audit` and `dep-updater`. The image runs one job and exits, so the scheduler is the only thing awake between runs: systemd timers on a podman host, Container Apps Jobs on the Consumption plan in Azure (billed only while a job runs). Both authenticate as an org GitHub App installation, so no personal token is needed for the jobs themselves (the one exception is the audit-log digest's org audit-log section, which still needs an org owner's `read:audit_log` token and is omitted without it) ([docs/github-app-auth.md](docs/github-app-auth.md), #958).
+
+Where it runs:
+
+- **home-warden** ([the-hcma/home-warden](https://github.com/the-hcma/home-warden)) is the first service host. home-warden installs clu there with `scripts/setup-clu-podman` and owns the host side (the App key file, the env file, the state directory, the SMTP relay and the service-host guard). This repository owns the image, the installers and the docs.
+- **Azure** is the next target, with the same image and configuration: `scripts/clu-azure-deploy` and `deploy/azure/main.bicep`. Nothing has been deployed there yet.
+
+| Piece | What it is |
+| --- | --- |
+| `container/Dockerfile` | Two targets: `light` (default; the three report jobs) and `full` (adds node, corepack, uv, rust and the `gh stack` extension for `dep-updater`) |
+| `scripts/clu-entrypoint` | Runs one job (`audit-log-digest`, `github-repo-lint`, `secret-audit`, `dep-updater`) or `doctor`, `version`, `shell` |
+| `scripts/setup-clu-podman` | Host-generic podman installer: one service and one timer per job, `--instance` for a second org or scope, a service-host guard, `--print` to preview, `--uninstall`, `--status` |
+| `scripts/clu-azure-deploy` | Deploys the Bicep stack (Container Apps Jobs, user-assigned identity, Key Vault, Azure Files) and stores the App key in the vault |
+| `scripts/clu-doctor` | Probes the App's permissions and lists the repositories in scope (`clu doctor`) |
+| `etc/clu.env.example` | The configuration template for podman (`CLU_ORG`, `CLU_INCLUDE_PRIVATE`, `CLU_INCLUDE_REPOS`, `CLU_EXCLUDE_REPOS`, SMTP) |
+
+Quick start on a podman host (the full walkthrough, the App creation steps and the cutover from the bare-metal timers are in [docs/clu.md](docs/clu.md)):
+
+```bash
+install -m 600 etc/clu.env.example ~/.config/clu.env   # then edit CLU_ORG and the SMTP relay
+scripts/setup-clu-podman --app-key-file /var/lib/repository-helpers/app-key.pem --print
+scripts/setup-clu-podman --app-key-file /var/lib/repository-helpers/app-key.pem
+scripts/setup-clu-podman --status
+```
+
+The image is published to GHCR by `.github/workflows/container.yml` as `ghcr.io/the-hcma/repository-helpers/clu` and `.../clu-full`. GitHub creates a new package as private, so make both packages public once after the first publish from `main`; until then a host needs `podman login ghcr.io`.
 
 ### Upcoming
 
