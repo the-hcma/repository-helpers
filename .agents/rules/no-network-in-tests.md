@@ -14,6 +14,8 @@ A test must give the same result with the network cable pulled. It never calls G
 
 The block covers programs that honor proxy variables (`gh`, `curl`, `uv`, `npm`, `pnpm`, `cargo`, Python). A raw socket would get past it, so do not write one.
 
+The refusal has one answer built in: `gh stack --help` succeeds without running the real `gh`, because with `CI` set `gh` downloads and installs a missing official extension just to show its help.
+
 ## Do
 
 - Fake `gh` in the case that needs an answer: a script put first on `PATH`, or an override of the function that makes the call.
