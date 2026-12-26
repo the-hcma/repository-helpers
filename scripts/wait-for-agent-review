@@ -277,6 +277,39 @@ cmd_loop_ci_pending_names() {
   printf '%s' "${names:-unknown}"
 }
 
+# agent_review_note_optional_failures <repo> <pr>: one `NOTE: OPTIONAL_CHECK_FAILED` line per optional check (the macOS
+# suite by default, CI_ROLLUP_OPTIONAL_CHECKS, #1062) whose newest run is red. Optional checks never gate the loop, so
+# without this line a red macOS run would pass unseen at every completion. Reporting only: an unreadable rollup prints
+# nothing and the caller carries on.
+agent_review_note_optional_failures() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local rollup failures name conclusion
+
+  agent_review_load_ci_rollup_lib
+  # One try on a rate limit, like the other optional reads, and a 20 second budget for each wait in the shared pace
+  # gate (the default is an hour): this note only reports, so a host-wide block set by another process should not hold
+  # up the operator email or the loop's return. It is a budget per gate wait, not a cap on the whole read: a
+  # transient-network retry goes through the gate again with a fresh budget, and past the budget the read goes ahead
+  # and fails on its own. Its pacing notices stay visible on stderr.
+  # The wait budget is a global the rate-limit library reads once when it is sourced, so an environment prefix would
+  # change nothing: set the global itself, inside the substitution's subshell, where it dies with the read.
+  rollup="$(
+    # shellcheck disable=SC2034  # read by github_api_pace_gate in scripts/lib/github-api-rate-limit
+    github_api_rate_limit_max_wait_s=20
+    GITHUB_API_RATE_LIMIT_MAX_RETRIES=1 ci_rollup_json_for_pr "${pr}" "${repo}"
+  )" || return 0
+  failures="$(ci_rollup_optional_failures "${rollup}" 2>/dev/null)" || return 0
+  while IFS=$'\t' read -r name conclusion; do
+    if [[ -n "${name}" ]]; then
+      # A closed stderr must not end a caller that runs under errexit: this line only reports.
+      printf 'NOTE: OPTIONAL_CHECK_FAILED pr=#%s check="%s" conclusion=%s reason=not-a-merge-gate\n' \
+        "${pr}" "${name}" "${conclusion}" >&2 || true
+    fi
+  done <<<"${failures}"
+  return 0
+}
+
 # cmd_loop_ci_head_unchanged <repo> <pr>: true while the PR head is still the one the pending clock belongs to. A push
 # during the reads of a stall check moves the head; that restarts the clock and the check ends without a stop. A head
 # that cannot be read is not known to be unchanged: the check ends without a stop and the clock is kept for a later
@@ -1271,6 +1304,8 @@ cmd_complete() {
   if ! agent_review_email_complete "${repo}" "${pr}"; then
     agent_review_die "could not notify the operator that PR #${pr} is complete; not completing silently"
   fi
+  # After the email: the note only reports, so it never delays or replaces the notification.
+  agent_review_note_optional_failures "${repo}" "${pr}"
   # Keep the status line wording when a custom email stub is in use or SMTP is configured; only switch
   # when agent_review_email_send_plain actually routed to terminal output.
   if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
@@ -2300,7 +2335,8 @@ cmd_loop_watchdog_report_unposted() {
 
 # Said on each heartbeat of a head the loop could not ask a fallback reviewer about. Judged after the nudge was
 # skipped, since a review asked by then is pending and quota may have changed, and re-judged at most every
-# cmd_loop_no_fallback_refresh_s seconds, since judging reads GitHub (#1045).
+# cmd_loop_no_fallback_refresh_s seconds, since judging reads GitHub (#1045). When the request state cannot be read,
+# nothing is offered and the next pass judges again (#1056).
 cmd_loop_heartbeat_no_fallback() {
   local -r pr="$1" head="$2" repo="$3"
   local agent rc=0 now owner name snapshot
@@ -2309,9 +2345,10 @@ cmd_loop_heartbeat_no_fallback() {
   if [[ "${cmd_loop_no_fallback_judged_head:-}" != "${head}" ]] \
     || (( now - ${cmd_loop_no_fallback_judged_at:-0} >= ${cmd_loop_no_fallback_refresh_s:-300} )); then
     read -r owner name < <(agent_review_repo_parts "${repo}")
-    snapshot="$(agent_review_graphql_pr_snapshot "${owner}" "${name}" "${pr}" 2>/dev/null || true)"
-    agent="$(agent_review_quota_manual_request_agent "${repo}" "${pr}" "${snapshot}")" || rc=$?
     cmd_loop_no_fallback_line=''
+    snapshot="$(agent_review_graphql_pr_snapshot "${owner}" "${name}" "${pr}" 2>/dev/null)" || return 0
+    agent="$(agent_review_quota_manual_request_agent "${repo}" "${pr}" "${snapshot}")" || rc=$?
+    (( rc != 3 )) || return 0
     if (( rc == 0 )); then
       printf -v cmd_loop_no_fallback_line \
         'no fallback review will be asked automatically — ask by hand: AGENT_REVIEW_AGENT=%s %q request --pr %s --repo %s' \
@@ -3135,6 +3172,7 @@ cmd_complete_idle() {
   if ! agent_review_email_idle_complete "${repo}" "${pr}" "${idle_s}" "${mode}"; then
     agent_review_die "could not notify the operator that the review cycle on PR #${pr} is complete; not completing silently"
   fi
+  agent_review_note_optional_failures "${repo}" "${pr}"
   if [[ "${mode}" == 'early' ]]; then
     if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
       printf 'PR #%s review cycle complete (nothing outstanding; printed summary to terminal, no self-approve)\n' \
@@ -3179,6 +3217,7 @@ cmd_complete_max_rounds() {
   if ! agent_review_email_max_rounds_complete "${repo}" "${pr}" "${rounds}" "${max_rounds}" "${signed_off}" "${pending_reviewers}"; then
     agent_review_die "could not email the operator about the round cap on PR #${pr}; not completing silently"
   fi
+  agent_review_note_optional_failures "${repo}" "${pr}"
   if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
     printf 'PR #%s review loop complete at the round cap (%s of %s rounds; printed summary to terminal, no self-approve)\n' \
       "${pr}" "${rounds}" "${max_rounds}" >&2
@@ -3346,6 +3385,7 @@ cmd_loop_complete_on_silent_reviewer() {
   fi
   printf 'NOTE: AGENT_REVIEW_SILENT_SIGNOFF pr=#%s repo=%s head=%s waited_s=%s limit_s=%s reason=silent-signoff\n' \
     "${pr}" "${repo}" "${head:0:7}" "${waited}" "${limit}" >&2
+  agent_review_note_optional_failures "${repo}" "${pr}"
   if [[ "${agent_review_email_last_transport:-email}" == 'terminal' ]]; then
     printf 'PR #%s review loop complete: reviewer silent for %ss (printed summary to terminal, no self-approve)\n' \
       "${pr}" "${waited}" >&2
