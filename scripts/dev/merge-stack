@@ -471,6 +471,31 @@ merge_stack_enabled_reviewer_outstanding() {
   return 0
 }
 
+# merge_stack_enabled_head_check_findings <head> <slug> — prints "bad" when an enabled head-check reviewer (Bugbot)
+# reported findings or an error on HEAD, "ok" otherwise; returns non-zero when a check state cannot be read.
+merge_stack_enabled_head_check_findings() {
+  local -r head="$1"
+  local -r slug="$2"
+  local saved_agent="${AGENT_REVIEW_AGENT:-copilot}"
+  local agent run_json bad=0
+
+  for agent in copilot bugbot; do
+    agent_review_reviewers_is_enabled "$agent" "$slug" || continue
+    agent_review_use_agent "$agent"
+    [[ "${agent_review_profile_uses_head_check:-false}" == 'true' ]] || continue
+    if ! run_json="$(agent_review_head_check_run_json_for_head_strict "$slug" "$head" 2>/dev/null)"; then
+      agent_review_use_agent "$saved_agent"
+      return 1
+    fi
+    [[ -n "$run_json" && "$run_json" != 'null' ]] || continue
+    if agent_review_profile_head_check_has_findings "$run_json" || agent_review_profile_head_check_is_error "$run_json"; then
+      bad=1
+    fi
+  done
+  agent_review_use_agent "$saved_agent"
+  if (( bad == 1 )); then printf 'bad'; else printf 'ok'; fi
+}
+
 # require_agent_review_on_head <pr> — refuse (exit 2) when no enabled agent reviewer has delivered a clean review
 # of the PR's current headRefOid (repository-helpers#967), unless:
 #   - --allow-pending-agent-review was passed (prints one NOTE: MERGE_STACK_AGENT_REVIEW_ALLOWED line),
@@ -577,20 +602,33 @@ require_agent_review_on_head() {
 
   # The review loop's silent sign-off (a reviewer reviewed HEAD and stayed silent) is the loop's own merge signal and
   # leaves a host-local record of the exact head (#1059): accept it here too, with no open thread, so the two agree.
-  local newest_review_epoch silent_outstanding_rc silent_comments_json
+  local newest_review_epoch silent_outstanding_rc silent_comments_json silent_hold_line silent_head_check_bad
   # shellcheck disable=SC2016  # $head is a jq variable bound by --arg, not a shell expansion
   newest_review_epoch="$(ar_runner_jq_file "merge-stack jq snapshot newest review on head" "${snapshot}" -r --arg head "$head" '[.data.repository.pullRequest.reviews.nodes[]? | select(.commit.oid == $head) | (.submittedAt | fromdateiso8601? // 0)] | (max // 0)' 2>/dev/null)" || newest_review_epoch=''
   if agent_review_silent_signoff_recorded "$slug" "$target" "$head" "${gate_host:-github.com}" "$newest_review_epoch"; then
     open_threads="$(ar_runner_jq_file "merge-stack jq snapshot silent-signoff threads" "${snapshot}" -r '[.data.repository.pullRequest.reviewThreads.nodes[]? | select(.isResolved | not)] | length' 2>/dev/null)" || open_threads=''
     # The record only covers what the loop read: an enabled reviewer that is pending on HEAD now, or whose state
     # cannot be read, refuses it (the checks below name that reason), never merges on it.
-    # The comment-based request state is read strictly once and handed down: the best-effort reader would turn a
-    # failed read into "no comments" and let the record through.
+    # The comment-based request state is read strictly once and handed down in an unexported variable (an exported
+    # comment history could exceed the per-string environment limit of every child process): the best-effort reader
+    # would turn a failed read into "no comments" and let the record through.
     silent_outstanding_rc=2
     if silent_comments_json="$(agent_review_pr_issue_comments_json_strict "$slug" "$target" 2>/dev/null)"; then
       silent_outstanding_rc=0
-      AGENT_REVIEW_ISSUE_COMMENTS_PREFETCH="$silent_comments_json" \
-        merge_stack_enabled_reviewer_outstanding "$snapshot" "$head" "$slug" "$target" >/dev/null 2>&1 || silent_outstanding_rc=$?
+      # shellcheck disable=SC2034  # read by agent_review_pr_issue_comments_json in the sourced libraries
+      AGENT_REVIEW_ISSUE_COMMENTS_PREFETCH="$silent_comments_json"
+      merge_stack_enabled_reviewer_outstanding "$snapshot" "$head" "$slug" "$target" >/dev/null 2>&1 || silent_outstanding_rc=$?
+      unset AGENT_REVIEW_ISSUE_COMMENTS_PREFETCH
+      # A pause or a hold the loop would stop at (exit 14), and a head check that reported findings or an error
+      # after the record, are not silence either.
+      if (( silent_outstanding_rc == 1 )); then
+        silent_hold_line="$(agent_review_coderabbit_hold_from_comments "$silent_comments_json" 2>/dev/null)" || silent_hold_line='unknown'
+        case "$silent_hold_line" in held*) silent_outstanding_rc=3 ;; none | released*) : ;; *) silent_outstanding_rc=2 ;; esac
+      fi
+      if (( silent_outstanding_rc == 1 )); then
+        silent_head_check_bad="$(merge_stack_enabled_head_check_findings "$head" "$slug")" || silent_outstanding_rc=2
+        [[ "$silent_head_check_bad" != 'bad' ]] || silent_outstanding_rc=3
+      fi
     fi
     if { [[ "$open_threads" == '0' ]] || (( allow_unresolved_threads == 1 )); } && (( silent_outstanding_rc == 1 )); then
       printf 'NOTE: MERGE_STACK_SILENT_SIGNOFF pr=#%s repo=%s head=%s reason=review-loop-silent-signoff\n' \
