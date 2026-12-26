@@ -174,6 +174,10 @@ bash -c 'set -a; source ~/.config/dep-updater.env; set +a; source scripts/lib/gi
 - **Azure path.** `tests/github-app-auth.test` exercises the Key Vault path against stubbed identity and vault endpoints (success, base64 secret, wrong vault URI, 403, 404, 5xx). In an Azure container, set the `azure-keyvault` variables and run one real job, then look for `source=azure-keyvault` in its output (`--print` modes skip authentication, so they prove nothing here).
 - **Mis-configuration fails clearly.** A wrong `GITHUB_APP_SECRET_SOURCE`, a missing key file, a key file readable by others, a vault the identity cannot read, or an unreachable identity endpoint each ends the job with an `ERROR: GITHUB_APP_AUTH_FAILED ... reason=...` line before any GitHub call is made as the operator.
 
+## Container image
+
+The four jobs are also packaged as one image that runs one job and exits (podman units for tron, Azure Container Apps Jobs for Azure), with `scripts/clu-doctor` to check the App connection and permissions. Install steps, the cost model and the Azure template are in [clu.md](./clu.md).
+
 ## Out of scope
 
 The Conveyor webhook and event layer for interactive review loops, the house apps' backend migration, the trusted signed-commit gate App (#932) and the full production Azure hosting topology are separate work; this change is the nightly timer fleet and the shared App-auth helper only.

@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Tests for scripts/clu-doctor (repository-helpers#958): probes against a stubbed GitHub API, error classification and
+# refusals. Split from tests/clu-container.test to keep each file small and under a minute.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+
+printf '\n=== clu-doctor: probes against a stubbed API ===\n'
+doctor_stub="${tmp}/doctor-gh-api"
+cat >"$doctor_stub" <<'STUB'
+#!/usr/bin/env bash
+# Stub of scripts/gh-api: prints canned JSON-derived text, fails a path listed in STUB_FAIL, and answers the branch
+# protection probe the way STUB_PROTECTION says (ok | unprotected | denied).
+path="$2"
+for bad in ${STUB_FAIL:-}; do
+  [[ "$path" == *"$bad"* ]] && { echo 'HTTP 403: Resource not accessible' >&2; exit 1; }
+done
+for bad in ${STUB_OUTAGE:-}; do
+  [[ "$path" == *"$bad"* ]] && { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }
+done
+case "$path" in
+  rate_limit) echo 'limit=5000 remaining=4999' ;;
+  installation/repositories?per_page=100) printf 'app/empty\ttrue\t0\napp/one\ttrue\t10\n' ;;
+  installation/repositories*) echo 'app/one' ;;
+  orgs/*/repos*) printf 'one\ntwo\n' ;;
+  repos/*/branches/*/protection)
+    case "${STUB_PROTECTION:-ok}" in
+      ok) echo 'protection readable' ;;
+      unprotected) echo 'HTTP 404: Branch not protected' >&2; exit 1 ;;
+      *) echo 'HTTP 403: Resource not accessible by integration' >&2; exit 1 ;;
+    esac ;;
+  repos/app/one) echo main ;;
+  repos/app/empty*) echo 'HTTP 409: Git Repository is empty' >&2; exit 1 ;;
+  *) echo 1 ;;
+esac
+STUB
+chmod +x "$doctor_stub"
+unset GITHUB_APP_SECRET_SOURCE_GITHUB_REPO_LINT REPO_SCOPE_INCLUDE REPO_SCOPE_EXCLUDE
+doctor_run() {
+  REPO_HELPERS_TEST_MODE=1 CLU_DOCTOR_TEST_GH_API="$doctor_stub" GITHUB_APP_SECRET_SOURCE=local \
+    "${repo_dir}/scripts/clu-doctor" --org demo 2>&1
+}
+rc=0
+out="$(doctor_run)" || rc=$?
+assert_exit_0 'a healthy installation' "$out" "$rc"
+assert_contains 'a healthy run says every probe passed' "$out" 'every required probe passed'
+assert_contains 'the repositories in scope are listed' "$out" '2 repositories'
+rc=0
+out="$(STUB_PROTECTION=unprotected doctor_run)" || rc=$?
+assert_exit_0 'an unprotected branch still proves administration access' "$out" "$rc"
+rc=0
+out="$(STUB_OUTAGE=pulls doctor_run)" || rc=$?
+assert_exit_nonzero 'a doctor run during a GitHub outage' "$out" "$rc"
+assert_contains 'an outage is reported as an API error' "$out" 'API error, not a permission denial: HTTP 502'
+assert_contains 'the final hint says it is not a permission problem' "$out" 'not permission denials'
+assert_not_contains 'an outage does not send anyone to widen grants' "$out" 'widen the App permissions'
+rc=0
+out="$(STUB_FAIL=pulls doctor_run)" || rc=$?
+assert_contains 'a real denial still names the permission' "$out" 'lacks this permission or repository access'
+assert_contains 'a real denial keeps the widen-permissions hint' "$out" 'widen the App permissions'
+rc=0
+out="$(STUB_PROTECTION=denied doctor_run)" || rc=$?
+assert_exit_nonzero 'a denied branch protection read' "$out" "$rc"
+assert_contains 'the missing administration permission is named' "$out" 'FAIL  administration:read'
+assert_contains 'the probe repository is the first populated one, not an empty one' "$out" 'contents:read (app/one)'
+assert_contains 'actions is probed on a populated private repository' "$out" 'actions:read (app/one)'
+rc=0
+out="$(env --unset=GITHUB_APP_SECRET_SOURCE REPO_HELPERS_TEST_MODE=1 CLU_DOCTOR_TEST_GH_API="$doctor_stub" GITHUB_APP_SECRET_SOURCE_GITHUB_REPO_LINT=local \
+  "${repo_dir}/scripts/clu-doctor" --org demo 2>&1)" || rc=$?
+assert_exit_0 'a per-job key source alone is enough' "$out" "$rc"
+rc=0
+out="$(GITHUB_APP_SECRET_SOURCE_GITHUB_REPO_LINT='' doctor_run)" || rc=$?
+assert_exit_nonzero 'an empty per-job source disables App authentication' "$out" "$rc"
+rc=0
+out="$(STUB_FAIL=issues doctor_run)" || rc=$?
+assert_exit_nonzero 'a missing issues permission' "$out" "$rc"
+assert_contains 'the failed probe is counted' "$out" 'CLU_DOCTOR_FAILED failures=1'
+rc=0
+out="$(STUB_FAIL=audit-log doctor_run)" || rc=$?
+assert_exit_0 'the audit log probe is informational' "$out" "$rc"
+assert_contains 'an unavailable audit log is shown as INFO' "$out" 'INFO  org audit log'
+
+printf '\n=== clu-doctor: refusals ===\n'
+
+rc=0
+out="$(env --unset=GITHUB_APP_SECRET_SOURCE --unset=GITHUB_APP_SECRET_SOURCE_GITHUB_REPO_LINT "${repo_dir}/scripts/clu-doctor" --org demo 2>&1)" || rc=$?
+assert_exit_nonzero 'doctor without an App source' "$out" "$rc"
+assert_contains 'doctor explains that there is nothing to check' "$out" 'no GitHub App key source is set'
+rc=0
+out="$(env --unset=GITHUB_REPO_LINT_ORG --unset=AUDIT_LOG_DIGEST_ORG --unset=DEP_UPDATER_ORG "${repo_dir}/scripts/clu-doctor" 2>&1)" || rc=$?
+assert_exit_nonzero 'doctor without an org' "$out" "$rc"
+
+test_summary
