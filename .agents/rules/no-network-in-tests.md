@@ -19,6 +19,7 @@ The block covers programs that honor proxy variables (`gh`, `curl`, `uv`, `npm`,
 - Fake `gh` in the case that needs an answer: a script put first on `PATH`, or an override of the function that makes the call.
 - When the code under test only has to cope without GitHub, list the calls with `test_gh_unavailable '<glob>' …`, as narrowly as the file allows.
 - Give package managers and `curl` local fixtures (`file://` URLs, loopback servers) or a fake.
+- Pass `"${no_network_env[@]}"` to any `env -i`, which would otherwise drop the block and the record of refused calls.
 
 ## Do not
 
