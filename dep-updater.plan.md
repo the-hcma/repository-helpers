@@ -11,7 +11,7 @@ A single, portable Bash script (`scripts/dep-updater`) that:
 3. **Creates** a stacked Graphite PR stack — one PR per grouped or individual outdated dependency — inside a dedicated git worktree
 4. **Cleans up** the worktree after the full stack is merged
 
-**Tooling:** The script is implemented using **bash + git + gt + gh + jq + rg** — plus the ecosystem tools it invokes (`pnpm`, `pip`, `uv`, `poetry`) as external commands. No Node.js helpers, no Python scripting.
+**Tooling:** The script is implemented using **bash + git + gh (with the `gh stack` extension) + jq + rg** — plus the ecosystem tools it invokes (`pnpm`, `pip`, `uv`, `poetry`) as external commands. No Node.js helpers. dep-updater itself stays Bash; a Python helper for structured data is allowed under the language rule in `AGENTS.md`.
 
 ---
 

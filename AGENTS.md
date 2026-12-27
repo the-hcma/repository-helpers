@@ -92,7 +92,7 @@ Mail-sending tools pass their own display name to `repo_helpers_email_from_heade
 
 - Scripts live in `scripts/` (e.g. `scripts/dep-updater`, `scripts/setup-service`). Sub-directories are allowed (e.g. `scripts/dev/start-development`).
 - Tests live in `tests/` and mirror the script name (e.g. `tests/dep-updater.test`).
-- Target **bash ≥ 5.x** (every script declares `#!/usr/bin/env bash` and uses `set -euo pipefail`).
+- Target **bash ≥ 5.x** (every Bash script declares `#!/usr/bin/env bash` and uses `set -euo pipefail`; a Python CLI is the exception below).
 - External runtime dependencies: `git`, `gh` (GitHub CLI, with the `gh stack` extension), `jq`, `rg` (ripgrep), `timeout` (GNU coreutils; `gtimeout` also satisfies it — the shared GitHub API executor caps every `gh` attempt with it and refuses to run uncapped without it), `actionlint`, the optional CodeRabbit CLI (`coderabbit` / `cr`, see `scripts/dev/coderabbit-cli-review`), plus the ecosystem tools being managed (`pnpm`, `pip`, `uv`, `poetry`, `cargo` + `cargo-outdated` + the `clippy` component) as optional callees. Rust is required for any repo dep-updater detects as a Cargo project — it shells out to `cargo outdated` and `cargo add`, and the Rust post-bump clippy recovery invariant below assumes a toolchain.
 
  ```bash
@@ -105,7 +105,7 @@ Mail-sending tools pass their own display name to `repo_helpers_email_from_heade
  - `~/.cargo/bin` is not on a systemd/cron `PATH` by default, so a timer-run batch can still report the tool missing after a successful interactive install (see `tooling_path_ensure_gnu_userland` / the cron bootstraps).
 
  A host missing one of these no longer fails the whole run: `--batch --all` skips those repos and reports them under **Skipped (missing tooling)** in the email (see the batch-all invariant below).
-- No Node.js helpers, and no Python as a general scripting language: scripts under `scripts/` stay pure Bash. Python is allowed only for embedded evaluators and CI helpers, where parsing or evaluating structured data is poor in Bash (today `scripts/lib/ci-desloppify` and `scripts/lib/ci-desloppify-policy`, which embed Python evaluators run through `python3`, and the `assert-uv-lock-version` workflow snippet, which runs its Python with `uv run --no-project`). Such a helper still follows the Bash conventions below (`set -euo pipefail`, quoting, `shellcheck`), keeps to standard-library imports, and has its behaviour tested from a `tests/*.test` Bash harness.
+- No Node.js helpers. Scripts under `scripts/` are Bash by default, and a command line tool may be written in Python when parsing, validating or evaluating structured data (JSON, JSON Schema, YAML, a registry response) is poor in Bash. For clu (the container timer fleet, `scripts/clu-*`, `scripts/lib/repo-scope`, `docs/clu.md`), prefer Python for new tooling whenever possible and keep Bash to thin glue such as the container entrypoint and the systemd unit text; an already merged Bash clu script is not rewritten for its own sake. A Python CLI is an extensionless executable under `scripts/` (or `scripts/lib/` when it is a helper) that starts with `#!/usr/bin/env python3`, targets Python 3.11 or newer, and keeps to the standard library: a third-party package needs the owner's approval in the PR and is declared with PEP 723 inline script metadata (a pinned `# /// script` block) and run through `uv run --script`, so nothing is installed into the host or the image by hand. It is typed (annotations on every function), takes its input from arguments and standard input, exits 0 on success and, on failure, non-zero with a one-line `ERROR: ...` on stderr, and never builds a shell command from its input. Its behaviour is tested from a `tests/*.test` Bash harness like any other tool (a unit test may import its functions, run with `python3 -I`), and the Bash tools that call it check for `python3` first and say what is missing, the way they do for `jq`. Embedded Python evaluators inside a Bash script stay allowed (today `scripts/lib/ci-desloppify` and `scripts/lib/ci-desloppify-policy`, run through `python3`, and the `assert-uv-lock-version` workflow snippet, run with `uv run --no-project`). The shell lint globs already skip a file whose shebang is not a shell, so a Python CLI is not run through `shellcheck`; a repository-wide Python lint gate is not part of this rule yet.
 - Test harnesses are plain Bash — no test framework installs required.
 
 ---
@@ -113,13 +113,15 @@ Mail-sending tools pass their own display name to `repo_helpers_email_from_heade
 ## Formatting & Style
 
 - **No automated formatter.** Consistency is enforced by the conventions below and by `shellcheck`.
-- Indentation: **2 spaces**. Never tabs.
+- Indentation: **2 spaces** in Bash and in Markdown, YAML and JSON. Never tabs.
 - Line length: soft limit of **100 characters**; hard limit of **120**. Comments may exceed only when a long URL would otherwise be broken.
+- The rules below this line up to the Python bullet apply to **Bash**; a Python CLI follows PEP 8 and the Python bullet instead.
 - Function definitions use the `name() {` form (no `function` keyword).
 - Opening `{` stays on the same line as the function name or control keyword.
 - Always quote variable expansions: `"$var"`, `"${array[@]}"`.
 - Prefer `[[` over `[` for conditionals.
 - Use `$(...)` for command substitution, never backticks.
+- **Python CLIs** (see the language rule above): 4-space indentation (PEP 8), `snake_case` names, `from __future__ import annotations` and annotations on every function, and line length within the same 100-character soft and 120-character hard limits. There is no automated Python formatter or linter gate yet.
 
 ---
 
