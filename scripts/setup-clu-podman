@@ -11,6 +11,7 @@
 # Usage:
 #   setup-clu-podman [--image REF] [--jobs a,b] [--env-file PATH] [--state-dir DIR] [--app-key-file PATH]
 #                    [--signing-key-file PATH]
+#                    [--config FILE]
 #                    [--instance NAME] [--service-host NAME [--service-machine-id ID] | --no-host-guard]
 #                    [--print | --uninstall | --status]
 #
@@ -24,6 +25,12 @@
 #   --app-key-file PATH GitHub App PEM on a local disk, mode 600; mounted read-only into the container.
 #   --signing-key-file PATH  dep-updater commit-signing key (SSH private key) on a local disk, mode 600; mounted
 #                       read-only into the dep-updater job only and passed as CLU_GIT_SIGNING_KEY_FILE.
+#   --config FILE       Install from a clu JSON configuration (schemas/clu.schema.json, #1081) instead of the
+#                       flags above: the instance, jobs, schedules and state dir come from FILE, the env file is
+#                       rendered from it by scripts/clu-config (once now, then as ExecStartPre= of every run, so a
+#                       pulled change applies on the next run and an invalid one keeps the last good file), and each
+#                       secret is a systemd credential (LoadCredentialEncrypted=) mounted read-only. Needs python3.
+#                       --env-file / --state-dir / --app-key-file / --jobs / --instance are then not allowed.
 #   --instance NAME     Name this install (units clu-NAME-<job>) so one host can serve several orgs or repository
 #                       scopes, each with its own --env-file and --state-dir. Default: no instance (units clu-<job>).
 #   --service-host NAME The host that may run the timers (short hostname). Without --service-machine-id its
@@ -56,6 +63,13 @@ readonly key_mount='/run/secrets/github-app-key.pem'
 readonly signing_key_mount='/run/secrets/clu-signing-key'
 # Unit and container name prefix: clu, or clu-<instance> so one host can serve several orgs or scopes.
 unit_prefix='clu'
+# Filled from a --config plan: per-job OnCalendar values, the credential lines and the secret mounts for the unit.
+declare -A job_calendar=()
+config_file=''
+config_creds=''
+config_secret_args=''
+config_creds_digest=''
+config_secret_args_digest=''
 # The units name podman by absolute path (systemd does not search PATH the way a shell does); install resolves it.
 podman_bin='/usr/bin/podman'
 
@@ -70,6 +84,10 @@ usage() {
 
 # job_schedule <job>: OnCalendar value (same times as the bare-metal timers in etc/systemd).
 job_schedule() {
+  if [[ -n "${job_calendar[$1]:-}" ]]; then
+    printf '%s' "${job_calendar[$1]}"
+    return 0
+  fi
   case "$1" in
     audit-log-digest) printf '*-*-* 11:00:00 UTC' ;;
     dep-updater) printf '*-*-* 03:00:00' ;;
@@ -103,6 +121,18 @@ render_service() {
   if [[ -n "$signing_key_file" && "$job" == dep-updater ]]; then
     key_args+=" --volume ${signing_key_file}:${signing_key_mount}:ro,z --env CLU_GIT_SIGNING_KEY_FILE=${signing_key_mount}"
   fi
+  local extra_lines=''
+  if [[ -n "$config_file" ]]; then
+    # The env file is re-rendered before every run; a failure (invalid file) stops the run and keeps the last good file.
+    extra_lines="ExecStartPre=/usr/bin/env python3 -I ${script_dir}/clu-config render ${config_file} --out ${env_file}"$'\n'
+    extra_lines+="${config_creds}"$'\n'
+    key_args+="$config_secret_args"
+    # The audit-log token is the org owner's: only the digest gets it, in its own credential and mount.
+    if [[ "$job" == audit-log-digest && -n "$config_creds_digest" ]]; then
+      extra_lines+="${config_creds_digest}"$'\n'
+      key_args+="$config_secret_args_digest"
+    fi
+  fi
   cat <<EOF
 [Unit]
 Description=clu ${job} (podman, one run then exit)
@@ -113,7 +143,7 @@ Wants=network-online.target
 Type=oneshot
 TimeoutStartSec=${timeout_value}
 TimeoutStopSec=2min
-# keep-id maps the service user to the image's uid 10001, so the state directory stays owned by the service user.
+${extra_lines}# keep-id maps the service user to the image's uid 10001, so the state directory stays owned by the service user.
 ExecStart=${podman_bin} run --rm --replace --name ${unit_prefix}-${job} --pull=newer --userns=keep-id:uid=10001,gid=10001 \\
   --cap-drop=all --security-opt=no-new-privileges \\
   --env-file ${env_file} --volume ${state_dir}:/home/clu/scratch/repository-helpers:z${key_args} \\
@@ -129,7 +159,7 @@ render_timer() {
   schedule="$(job_schedule "$job")"
   cat <<EOF
 [Unit]
-Description=clu ${job} - daily schedule
+Description=clu ${job} - scheduled run
 
 [Timer]
 OnCalendar=${schedule}
@@ -193,16 +223,20 @@ main() {
   local -a jobs=()
   local -a guard=()
   local job unit state unit_text timer_text timer_print mode_bits path_value linger
+  local plan_json record_kind plan_a plan_b plan_c plan_d plan_e
+  local -a stale_jobs=()
+  local supplied_options=''
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --image) image="${2:?--image needs a value}"; shift 2 ;;
-      --jobs) jobs_csv="${2:?--jobs needs a value}"; shift 2 ;;
-      --env-file) env_file="${2:?--env-file needs a value}"; shift 2 ;;
-      --state-dir) state_dir="${2:?--state-dir needs a value}"; shift 2 ;;
-      --app-key-file) app_key_file="${2:?--app-key-file needs a value}"; shift 2 ;;
+      --jobs) jobs_csv="${2:?--jobs needs a value}"; supplied_options+=" --jobs"; shift 2 ;;
+      --env-file) env_file="${2:?--env-file needs a value}"; supplied_options+=" --env-file"; shift 2 ;;
+      --state-dir) state_dir="${2:?--state-dir needs a value}"; supplied_options+=" --state-dir"; shift 2 ;;
+      --app-key-file) app_key_file="${2:?--app-key-file needs a value}"; supplied_options+=" --app-key-file"; shift 2 ;;
       --signing-key-file) signing_key_file="${2:?--signing-key-file needs a value}"; shift 2 ;;
-      --instance) instance="${2:?--instance needs a value}"; shift 2 ;;
+      --config) config_file="${2:?--config needs a value}"; shift 2 ;;
+      --instance) instance="${2:?--instance needs a value}"; supplied_options+=" --instance"; shift 2 ;;
       --service-host) service_host="${2:?--service-host needs a value}"; shift 2 ;;
       --service-machine-id) service_machine_id="${2:?--service-machine-id needs a value}"; shift 2 ;;
       --no-host-guard) host_guard=0; shift ;;
@@ -213,6 +247,51 @@ main() {
       *) die "unknown argument: $1 (see --help)" ;;
     esac
   done
+
+
+  if [[ -n "$config_file" ]]; then
+    # Flags the configuration replaces are refused, so two sources never disagree about one setting.
+    [[ -z "$supplied_options" ]] \
+      || die "--config replaces --jobs, --instance, --app-key-file, --state-dir and --env-file: remove${supplied_options}"
+    [[ "$config_file" == /* && "$config_file" =~ ^[A-Za-z0-9._/+@,=-]+$ ]] \
+      || die "--config must be an absolute path of letters, digits and . _ / + @ , = - (got '${config_file}')"
+    [[ "$script_dir" =~ ^[A-Za-z0-9._/+@,=-]+$ ]] \
+      || die "the checkout path has characters a systemd command line cannot carry (use letters, digits and . _ / + @ , = -): ${script_dir}"
+    [[ -f "$config_file" ]] || die "configuration file not found: ${config_file}"
+    command -v python3 >/dev/null 2>&1 || die 'python3 is required for --config (it validates the configuration)'
+    plan_json="$(runner_exec_stdout "clu-config plan" -- python3 -I "${script_dir}/clu-config" plan "$config_file" --lines)" \
+      || die "the configuration is not valid for podman (run: ${script_dir}/clu-config check ${config_file})"
+    jobs_csv=''
+    while IFS=$'\t' read -r record_kind plan_a plan_b plan_c plan_d plan_e; do
+      case "$record_kind" in
+        I) instance="$plan_a" ;;
+        S) state_dir="$plan_a" ;;
+        J)
+          jobs_csv+="${jobs_csv:+,}${plan_a}"
+          [[ "$plan_b" == '~' ]] || job_calendar["$plan_a"]="$plan_b"
+          ;;
+        D) stale_jobs+=("$plan_a") ;;
+        C)
+          [[ "$plan_b" != '~' ]] || plan_b=''
+          [[ "$plan_e" == systemd-creds ]] || die "a ${plan_e} secret source is not supported with --config yet: use systemd-creds (${plan_a})"
+          [[ "$plan_b" =~ ^[A-Za-z0-9._-]{1,64}$ && "$plan_b" != . && "$plan_b" != .. && "$plan_c" =~ ^/[A-Za-z0-9._/+@,=-]*$ ]] || die "unsafe credential in the configuration: ${plan_a}"
+          if [[ "$plan_a" == AUDIT_LOG_DIGEST_TOKEN_FILE ]]; then
+            config_creds_digest+="LoadCredentialEncrypted=${plan_b}:${plan_c}"$'\n'
+            config_secret_args_digest+=" --volume %d/${plan_b}:${plan_d}:ro"
+            continue
+          fi
+          config_creds+="LoadCredentialEncrypted=${plan_b}:${plan_c}"$'\n'
+          # No :z here: a systemd credential is read-only and is not relabelled by podman.
+          config_secret_args+=" --volume %d/${plan_b}:${plan_d}:ro"
+          ;;
+        *) ;;
+      esac
+    done <<<"$plan_json"
+    [[ -n "$jobs_csv" || "$mode" == 'uninstall' ]] || die 'the configuration enables no job'
+    env_file="${HOME}/.config/clu-${instance}.env"
+    config_creds="${config_creds%$'\n'}"
+    config_creds_digest="${config_creds_digest%$'\n'}"
+  fi
 
   # The image goes into ExecStart verbatim: one reference, never an option, and none of the characters systemd splits
   # or expands (white space, % and $), so a value cannot add podman arguments such as --privileged.
@@ -251,7 +330,7 @@ main() {
   done
 
   if [[ "$mode" == 'uninstall' ]]; then
-    for job in "${jobs[@]}"; do
+    for job in "${jobs[@]}" "${stale_jobs[@]}"; do
       runner_exec "systemctl disable ${unit_prefix}-${job}.timer" --probe -- \
         systemctl --user disable --now "${unit_prefix}-${job}.timer" || true
       runner_exec "systemctl stop ${unit_prefix}-${job}.service" --probe -- \
@@ -266,6 +345,11 @@ main() {
   if [[ "$mode" == 'install' ]]; then
     podman_bin="$(command -v podman 2>/dev/null || true)"
     [[ "$podman_bin" == /* ]] || die 'podman is not installed (no absolute path found on PATH)'
+    if [[ -n "$config_file" ]]; then
+      # Render once now so the first run, and the checks below, see the file; every run re-renders it.
+      run_command_or_die "create the env file directory" mkdir -p "$(dirname "$env_file")"
+      run_command_or_die "clu-config render" python3 -I "${script_dir}/clu-config" render "$config_file" --out "$env_file"
+    fi
     [[ -f "$env_file" ]] || die "env file not found: ${env_file} (copy etc/clu.env.example, mode 600)"
     mode_bits="$(stat --format '%a' "$env_file")"
     [[ "$mode_bits" == 600 ]] || die "env file ${env_file} must be mode 600 (is ${mode_bits})"
@@ -341,6 +425,15 @@ main() {
       run_command "loginctl enable-linger" loginctl enable-linger "$(id -un)" || die "could not enable lingering: run 'sudo loginctl enable-linger $(id -un)' and re-run"
     fi
   fi
+  # A job the configuration does not enable keeps no timer: stop and remove what an earlier install left for it. This
+  # runs only after every check above has passed, so a failed install removes nothing.
+  for job in "${stale_jobs[@]}"; do
+    runner_exec "systemctl disable ${unit_prefix}-${job}.timer" --probe -- \
+      systemctl --user disable --now "${unit_prefix}-${job}.timer" || true
+    runner_exec "systemctl stop ${unit_prefix}-${job}.service" --probe -- \
+      systemctl --user stop "${unit_prefix}-${job}.service" || true
+    rm -f "${unit_dir}/${unit_prefix}-${job}.service" "${unit_dir}/${unit_prefix}-${job}.timer"
+  done
   run_command_or_die "systemctl daemon-reload" systemctl --user daemon-reload
   for job in "${jobs[@]}"; do
     run_command_or_die "systemctl enable ${unit_prefix}-${job}.timer" \

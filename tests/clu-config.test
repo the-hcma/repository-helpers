@@ -1,0 +1,366 @@
+#!/usr/bin/env bash
+# Tests for scripts/clu-config (repository-helpers#1081): the schema check, the rules beyond the schema (sorted keys,
+# argument allowlist) and the rendering of the podman env file. The CLI is Python, so the cases go through its command line.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+
+readonly cli="${repo_dir}/scripts/clu-config"
+readonly tron="${repo_dir}/etc/clu/the-hcma.example.json"
+readonly azure="${repo_dir}/etc/clu/brk-labs.example.json"
+
+# mutate <out> <jq filter>: write a changed copy of the tron sample (jq -S keeps the keys sorted).
+mutate() {
+  jq --sort-keys "$2" "$tron" >"$1"
+}
+
+# expect_ok <label>: pass when the last run_cli exited 0, otherwise fail with its output.
+expect_ok() {
+  if [[ "$rc" -eq 0 ]]; then
+    pass_case "$1"
+  else
+    fail_case "$1: ${out}"
+  fi
+}
+
+# run_cli <args...>: set rc and out (stdout and stderr).
+run_cli() {
+  rc=0
+  out="$(python3 -I "$cli" "$@" 2>&1)" || rc=$?
+}
+
+printf '\n=== clu-config: the two samples are valid ===\n'
+run_cli check "$tron"
+expect_ok 'the tron (podman) sample passes check'
+run_cli check "$azure"
+expect_ok 'the Azure sample passes check'
+
+printf '\n=== clu-config: the schema rejects bad files ===\n'
+mutate "${tmp}/unknown-key.json" '. + {"surprise": 1}'
+run_cli check "${tmp}/unknown-key.json"
+assert_exit_nonzero 'an unknown top-level key' "$out" "$rc"
+assert_contains 'the unknown key is named' "$out" "unknown key 'surprise'"
+
+mutate "${tmp}/no-instance.json" 'del(.instance)'
+run_cli check "${tmp}/no-instance.json"
+assert_contains 'a missing instance is named' "$out" "missing required key 'instance'"
+
+mutate "${tmp}/bad-org.json" '.org = ""'
+run_cli check "${tmp}/bad-org.json"
+assert_exit_nonzero 'an empty org' "$out" "$rc"
+
+mutate "${tmp}/localhost.json" '.mail.smtp_host = "localhost"'
+run_cli check "${tmp}/localhost.json"
+assert_contains 'a localhost relay is refused (the image has no mail agent)' "$out" 'value is not allowed'
+for variant in LOCALHOST localhost. 127.0.0.2 localhost.localdomain mail.localhost; do
+  mutate "${tmp}/loop-${variant}.json" ".mail.smtp_host = \"${variant}\""
+  run_cli check "${tmp}/loop-${variant}.json"
+  assert_contains "the loopback relay ${variant} is refused" "$out" 'a loopback relay cannot deliver'
+done
+
+mutate "${tmp}/pw-no-user.json" 'del(.mail.smtp_user)'
+run_cli check "${tmp}/pw-no-user.json"
+assert_contains 'a password without a user is refused' "$out" "'smtp_password' needs 'smtp_user'"
+
+mutate "${tmp}/inline-secret.json" '.mail.smtp_password = "hunter2"'
+run_cli check "${tmp}/inline-secret.json"
+assert_exit_nonzero 'a secret written inline instead of a reference' "$out" "$rc"
+if grep -qF 'hunter2' <<<"$out"; then fail_case 'the error output repeats the inline secret'; else pass_case 'the error output never repeats the inline secret'; fi
+
+mutate "${tmp}/bad-cron.json" '.jobs["audit-log-digest"].schedule = "every day"'
+run_cli check "${tmp}/bad-cron.json"
+assert_exit_nonzero 'a schedule that is not five-field cron' "$out" "$rc"
+
+mutate "${tmp}/azure-state.json" '.target = {"type":"azure","resource_group":"rg","location":"eastus2"}'
+run_cli check "${tmp}/azure-state.json"
+assert_exit_nonzero 'an Azure target that keeps a state_dir and a local key' "$out" "$rc"
+
+mutate "${tmp}/dep-needs-key.json" '.jobs["dep-updater"].enabled = true | .jobs["dep-updater"].image = "full"'
+run_cli check "${tmp}/dep-needs-key.json"
+assert_exit_nonzero 'dep-updater enabled without its signing key and git identity' "$out" "$rc"
+
+printf '{not json' >"${tmp}/broken.json"
+run_cli check "${tmp}/broken.json"
+assert_contains 'invalid JSON is reported with a line' "$out" 'is not valid JSON'
+run_cli check "${tmp}/does-not-exist.json"
+assert_contains 'a missing file is reported' "$out" 'cannot read'
+
+printf '\n=== clu-config: rules beyond the schema ===\n'
+jq '.' "$tron" >"${tmp}/unsorted.json"
+run_cli check "${tmp}/unsorted.json"
+# jq without --sort-keys keeps the file order, which is already sorted; build an unsorted one explicitly.
+python3 -I - "$tron" "${tmp}/unsorted.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+data = {"org": data.pop("org"), **data}
+json.dump(data, open(sys.argv[2], "w"))
+PY
+run_cli check "${tmp}/unsorted.json"
+assert_exit_nonzero 'a file whose keys are not sorted' "$out" "$rc"
+assert_contains 'the unsorted object is named' "$out" 'keys are not sorted'
+
+mutate "${tmp}/unsorted-list.json" '.exclude_repos = ["sandbox","*-archive"]'
+run_cli check "${tmp}/unsorted-list.json"
+assert_contains 'an unsorted repository list is refused' "$out" 'exclude_repos: list is not sorted'
+
+mutate "${tmp}/bad-arg.json" '.jobs["github-repo-lint"].args = [{"flag":"--jobs","value":"2"}]'
+run_cli check "${tmp}/bad-arg.json"
+assert_contains 'a flag that is not on the job allowlist' "$out" "'--jobs' is not an allowed flag"
+
+# shellcheck disable=SC2016  # the jq filter carries a literal $( ) on purpose: the value must be refused, never run
+mutate "${tmp}/meta-arg.json" '.jobs["audit-log-digest"].args = [{"flag":"--window-hours","value":"$(id)"}]'
+run_cli check "${tmp}/meta-arg.json"
+assert_exit_nonzero 'an argument with shell metacharacters' "$out" "$rc"
+
+mutate "${tmp}/good-arg.json" '.jobs["audit-log-digest"].args = [{"flag":"--window-hours","value":"24"}]'
+run_cli check "${tmp}/good-arg.json"
+expect_ok 'an allowlisted flag is accepted'
+
+mutate "${tmp}/arg-no-value.json" '.jobs["audit-log-digest"].args = [{"flag":"--window-hours"}]'
+run_cli check "${tmp}/arg-no-value.json"
+assert_contains 'a flag that needs a value and has none' "$out" "'--window-hours' needs a value"
+
+mutate "${tmp}/arg-dash-value.json" '.jobs["audit-log-digest"].args = [{"flag":"--window-hours","value":"--print"}]'
+run_cli check "${tmp}/arg-dash-value.json"
+assert_contains 'a value that looks like another flag' "$out" "'--window-hours' needs a value"
+
+for bad in 0 0001 10000; do
+  mutate "${tmp}/win-${bad}.json" ".jobs[\"audit-log-digest\"].args = [{\"flag\":\"--window-hours\",\"value\":\"${bad}\"}]"
+  run_cli check "${tmp}/win-${bad}.json"
+  assert_contains "the window value ${bad} is refused like the digest refuses it" "$out" "'--window-hours' needs a value"
+done
+
+mutate "${tmp}/arg-twice.json" '.jobs["audit-log-digest"].args = [{"flag":"--window-hours","value":"1"},{"flag":"--window-hours","value":"2"}]'
+run_cli check "${tmp}/arg-twice.json"
+assert_contains 'a flag given twice' "$out" "'--window-hours' is given twice"
+
+mutate "${tmp}/job-image.json" '.jobs["secret-audit"].image = "full"'
+run_cli check "${tmp}/job-image.json"
+assert_contains 'a per-job image on a podman target' "$out" 'image: not supported on a podman target'
+
+mutate "${tmp}/bool-number.json" '.schema = true'
+run_cli check "${tmp}/bool-number.json"
+assert_exit_nonzero 'a boolean where the schema requires the number 1' "$out" "$rc"
+
+mutate "${tmp}/state-newline.json" '.state_dir = "/srv/clu\nstate"'
+run_cli check "${tmp}/state-newline.json"
+assert_exit_nonzero 'a state directory with a newline' "$out" "$rc"
+
+mutate "${tmp}/dup-cred.json" '.mail.smtp_password.name = .app.key.name'
+run_cli check "${tmp}/dup-cred.json"
+assert_contains 'two secrets with one credential name are refused' "$out" 'is already used by'
+
+printf '\n=== clu-config: render ===\n'
+run_cli render "$tron" --out "${tmp}/tron.env" --secrets-out "${tmp}/tron.secrets"
+expect_ok 'render succeeds for the tron sample'
+env_text="$(<"${tmp}/tron.env")"
+assert_contains 'the env file names the org' "$env_text" 'CLU_ORG=the-hcma'
+assert_contains 'the env file sets the mail display label' "$env_text" 'REPOSITORY_HELPERS_EMAIL_HOST=tron'
+assert_contains 'the env file lists the excluded repositories' "$env_text" 'CLU_EXCLUDE_REPOS=*-archive,sandbox'
+assert_contains 'an enabled job that uses the App gets its own App source' "$env_text" 'GITHUB_APP_SECRET_SOURCE_AUDIT_LOG_DIGEST=local'
+assert_not_contains 'a disabled job gets no App source' "$env_text" 'GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT'
+mutate "${tmp}/float-port.json" '.mail.smtp_port = 587.0'
+run_cli render "${tmp}/float-port.json" --out "${tmp}/float-port.env"
+expect_ok 'render succeeds for a whole-number float port'
+float_env="$(<"${tmp}/float-port.env")"
+assert_contains 'a whole-number float port is written as an integer' "$float_env" 'DEP_UPDATER_SMTP_PORT=587'
+assert_not_contains 'no float form reaches the env file' "$float_env" '587.0'
+
+mutate "${tmp}/no-app.json" '.jobs["audit-log-digest"].use_app = false'
+run_cli check "${tmp}/no-app.json"
+assert_contains 'an enabled job that opts out of the App is refused on podman' "$out" 'use_app: must be true for an enabled job'
+
+mutate "${tmp}/audit-default.json" '.jobs["secret-audit"].enabled = true | del(.jobs["secret-audit"].use_app)'
+run_cli check "${tmp}/audit-default.json"
+assert_contains 'an enabled secret-audit must ask for the App by name' "$out" 'jobs.secret-audit.use_app: must be true'
+
+mutate "${tmp}/audit-app.json" '.jobs["secret-audit"].enabled = true | .jobs["secret-audit"].use_app = true'
+run_cli render "${tmp}/audit-app.json" --out "${tmp}/audit-app.env"
+assert_contains 'secret-audit under the App gets its own source' "$(<"${tmp}/audit-app.env")" 'GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT=local'
+
+mutate "${tmp}/bad-cron-range.json" '.jobs["audit-log-digest"].schedule = "99 25 * * 8"'
+run_cli check "${tmp}/bad-cron-range.json"
+assert_contains 'a cron with out-of-range fields is refused by check' "$out" 'a field is out of range or malformed'
+
+for bad_cron in "0 4 * * 1/" "0 4 */ * *"; do
+  mutate "${tmp}/slash-cron.json" ".jobs[\"github-repo-lint\"].schedule = \"${bad_cron}\""
+  run_cli check "${tmp}/slash-cron.json"
+  assert_contains "the cron '${bad_cron}' with a slash and no step is refused" "$out" 'a field is out of range or malformed'
+done
+
+printf '\377\n' >"${tmp}/binary.json"
+run_cli check "${tmp}/binary.json"
+assert_contains 'a file that is not UTF-8 gets a one-line error, not a traceback' "$out" 'is not valid UTF-8'
+assert_not_contains 'no traceback is printed' "$out" 'Traceback'
+
+python3 -c 'print("{\"schema\": " + "9" * 5000 + "}")' >"${tmp}/huge.json"
+run_cli check "${tmp}/huge.json"
+assert_contains 'an oversized number gets a one-line error' "$out" 'a number is too large'
+assert_not_contains 'no traceback for an oversized number' "$out" 'Traceback'
+
+mutate "${tmp}/huge-cron.json" ".jobs[\"github-repo-lint\"].schedule = \"$(printf '9%.0s' {1..5000}) 4 * * *\""
+run_cli check "${tmp}/huge-cron.json"
+assert_contains 'an oversized cron number is refused, not a crash' "$out" 'a field is out of range or malformed'
+
+python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); c["mail"]["smtp_user"]="\ud800"; open(sys.argv[2],"w").write(json.dumps(c))' "$tron" "${tmp}/surrogate.json"
+run_cli check "${tmp}/surrogate.json"
+assert_contains 'an unpaired surrogate is refused by check' "$out" 'unpaired surrogate'
+
+python3 -I - "$repo_dir" <<'PY' >"${tmp}/source-check.out" 2>&1 || true
+import importlib.machinery, importlib.util, json, sys
+sys.dont_write_bytecode = True
+root = sys.argv[1]
+loader = importlib.machinery.SourceFileLoader("v", root + "/scripts/lib/clu-jsonschema")
+spec = importlib.util.spec_from_loader("v", loader)
+module = importlib.util.module_from_spec(spec)
+loader.exec_module(module)
+schema = json.load(open(root + "/schemas/clu-source.schema.json"))
+for file in ("/etc/clu.json", "clu/the-hcma.json", "../x.json"):
+    doc = {"schema": 1, "config": {"type": "repo", "dir": "/srv/home", "file": file}}
+    print(file, "ok" if not module.validate(doc, schema, schema) else "refused")
+PY
+source_out="$(<"${tmp}/source-check.out")"
+assert_contains 'a repo source takes a checkout-relative file' "$source_out" 'clu/the-hcma.json ok'
+assert_contains 'a repo source refuses an absolute file' "$source_out" '/etc/clu.json refused'
+assert_contains 'a repo source refuses a parent-directory file' "$source_out" '../x.json refused'
+
+mutate "${tmp}/comma-email.json" '.mail.to = ["\"reports,nightly\"@example.com"]'
+run_cli check "${tmp}/comma-email.json"
+assert_exit_nonzero 'an address with a quoted comma' "$out" "$rc"
+
+mutate "${tmp}/ctl-email.json" '.mail.from = "a\u0001b@example.com"'
+run_cli check "${tmp}/ctl-email.json"
+assert_exit_nonzero 'an email address with a control character' "$out" "$rc"
+assert_contains 'the env file carries the SMTP user' "$env_text" 'DEP_UPDATER_SMTP_USER=reports@example.com'
+assert_not_contains 'the env file holds no secret value or password line' "$env_text" 'SMTP_PASSWORD='
+secrets_text="$(<"${tmp}/tron.secrets")"
+assert_contains 'the secret list names the App key file' "$secrets_text" 'GITHUB_APP_PRIVATE_KEY_FILE /var/lib/repository-helpers/creds/app-key.cred'
+assert_contains 'the env file points the job at the mounted secret, not the host path' "$env_text" 'GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/github-app-private-key'
+mode="$(stat -c %a "${tmp}/tron.env")"
+if [[ "$mode" == 600 ]]; then
+  pass_case 'the env file is mode 600'
+else
+  fail_case "env file mode is ${mode}"
+fi
+
+mutate "${tmp}/args.json" '.jobs["audit-log-digest"].args = [{"flag":"--window-hours","value":"24"}]'
+run_cli render "${tmp}/args.json" --out "${tmp}/args.env"
+assert_contains 'job arguments reach the env file for the entrypoint' "$(<"${tmp}/args.env")" 'CLU_ARGS_AUDIT_LOG_DIGEST=--window-hours 24'
+
+run_cli render "$azure" --out "${tmp}/azure.env"
+assert_exit_nonzero 'render of the Azure sample for podman' "$out" "$rc"
+assert_contains 'an Azure target is not rendered as a podman env file' "$out" 'is not podman'
+if [[ -e "${tmp}/azure.env" ]]; then fail_case 'a refused render still wrote an env file'; else pass_case 'a refused render writes no env file'; fi
+
+printf '\n=== clu-config: plan (the podman installer input) ===\n'
+run_cli plan "$tron"
+expect_ok 'plan succeeds for the tron sample'
+plan_out="$out"
+assert_contains 'the plan keeps the instance' "$plan_out" '"instance": "the-hcma"'
+assert_contains 'the plan converts the digest cron to OnCalendar' "$plan_out" '"on_calendar": "*-*-* 11:00:00 UTC"'
+assert_contains 'the plan names the container mount of the App key' "$plan_out" '/run/secrets/github-app-private-key'
+assert_contains 'a disabled job is listed only as disabled, with no timer' "$plan_out" '"disabled": [' && assert_not_contains 'a disabled job has no entry among the jobs' "$plan_out" '"name": "secret-audit"'
+run_cli plan "$azure"
+assert_contains 'an Azure configuration is refused by the podman plan' "$out" 'is not podman'
+
+mutate "${tmp}/weekday.json" '.jobs["github-repo-lint"].schedule = "30 6 * * 1-5"'
+run_cli plan "${tmp}/weekday.json"
+assert_contains 'a weekday cron becomes Mon..Fri' "$out" '"on_calendar": "Mon..Fri *-*-* 06:30:00 UTC"'
+
+mutate "${tmp}/step.json" '.jobs["github-repo-lint"].schedule = "*/5 * * * *"'
+run_cli plan "${tmp}/step.json"
+assert_contains 'a cron the installer cannot express exactly is refused, not approximated' "$out" 'fixed minute and hour'
+
+mutate "${tmp}/dom.json" '.jobs["github-repo-lint"].schedule = "0 4 1 * *"'
+run_cli plan "${tmp}/dom.json"
+assert_contains 'a day-of-month cron is refused on podman' "$out" 'day-of-week only'
+
+mutate "${tmp}/dep.json" '.jobs["dep-updater"] |= (.enabled = true | .image = "full" | .git_user_name = "n" | .git_user_email = "a@b.co" | .signing_key = {"source":"systemd-creds","name":"sig","file":"/var/lib/x/sig.cred"})'
+run_cli plan "${tmp}/dep.json"
+assert_contains 'dep-updater is not installable from a config yet' "$out" 'dep-updater is not supported'
+
+printf '\n=== clu-config: review findings ===\n'
+mutate "${tmp}/no-state.json" 'del(.state_dir)'
+run_cli check "${tmp}/no-state.json"
+assert_exit_nonzero 'a podman configuration without a state_dir' "$out" "$rc"
+assert_contains 'the missing state_dir is named, with no traceback' "$out" "missing required key 'state_dir'"
+assert_not_contains 'no Python traceback is ever shown' "$out" 'Traceback'
+
+mutate "${tmp}/nl-host.json" '.mail.smtp_host = "smtp.example.com\nGITHUB_APP_SECRET_SOURCE=azure-keyvault"'
+run_cli check "${tmp}/nl-host.json"
+assert_exit_nonzero 'a newline inside the relay host (env file injection)' "$out" "$rc"
+mutate "${tmp}/nl-user.json" '.mail.smtp_user = "a\nB=1"'
+run_cli check "${tmp}/nl-user.json"
+assert_exit_nonzero 'a newline inside the SMTP user' "$out" "$rc"
+
+mutate "${tmp}/trail-instance.json" '.instance = "the-hcma\n"'
+run_cli check "${tmp}/trail-instance.json"
+assert_exit_nonzero 'a trailing newline after the instance name' "$out" "$rc"
+mutate "${tmp}/trail-org.json" '.org = "the-hcma\n"'
+run_cli check "${tmp}/trail-org.json"
+assert_exit_nonzero 'a trailing newline after the org' "$out" "$rc"
+
+mutate "${tmp}/kv-on-podman.json" '.app.key = {"source":"azure-keyvault","vault_uri":"https://clu-kv-example.vault.azure.net/","secret_name":"k"}'
+run_cli check "${tmp}/kv-on-podman.json"
+assert_contains 'a Key Vault secret on a podman target is refused' "$out" "source 'azure-keyvault' is not available on a podman target"
+
+mutate "${tmp}/sun-range.json" '.jobs["github-repo-lint"].schedule = "0 4 * * 0-3"'
+run_cli plan "${tmp}/sun-range.json"
+assert_contains 'a Sunday-start weekday range is written Monday first' "$out" '"on_calendar": "Mon..Wed,Sun *-*-* 04:00:00 UTC"'
+mutate "${tmp}/weekend.json" '.jobs["github-repo-lint"].schedule = "0 4 * * 6,0"'
+run_cli plan "${tmp}/weekend.json"
+assert_contains 'Saturday and Sunday stay both days' "$out" '"on_calendar": "Sat,Sun *-*-* 04:00:00 UTC"'
+mutate "${tmp}/every.json" '.jobs["github-repo-lint"].schedule = "0 4 * * 0-6"'
+run_cli plan "${tmp}/every.json"
+assert_contains 'a range of all seven days is every day' "$out" '"on_calendar": "*-*-* 04:00:00 UTC"'
+
+run_cli plan "$tron" --lines
+assert_contains 'the line form carries the instance' "$out" "$(printf 'I\tthe-hcma')"
+assert_contains 'the line form carries a job and its time' "$out" "$(printf 'J\taudit-log-digest\t*-*-* 11:00:00 UTC')"
+
+printf '\n=== clu-config: a bad file keeps the last good env file ===\n'
+printf 'KEEP=me\n' >"${tmp}/last-good.env"
+run_cli render "${tmp}/unknown-key.json" --out "${tmp}/last-good.env"
+assert_exit_nonzero 'render of an invalid file' "$out" "$rc"
+assert_contains 'the previous env file is unchanged' "$(<"${tmp}/last-good.env")" 'KEEP=me'
+
+run_cli
+assert_exit_nonzero 'no arguments is a usage error' "$out" "$rc"
+
+printf '\n=== static: clu-config ===\n'
+if [[ "$(head -1 "$cli")" == '#!/usr/bin/env python3' && -x "$cli" ]]; then
+  pass_case 'clu-config is an executable python3 script'
+else
+  fail_case 'clu-config lacks the python3 shebang or the executable bit'
+fi
+if python3 -I - "$repo_dir" <<'PY'
+import json, sys
+def sorted_keys(o):
+    if isinstance(o, dict):
+        return list(o) == sorted(o) and all(sorted_keys(v) for v in o.values())
+    if isinstance(o, list):
+        return all(sorted_keys(v) for v in o)
+    return True
+root = sys.argv[1]
+for name in ("schemas/clu.schema.json", "schemas/clu-source.schema.json", "etc/clu/the-hcma.example.json", "etc/clu/brk-labs.example.json"):
+    if not sorted_keys(json.load(open(f"{root}/{name}"))):
+        sys.exit(1)
+PY
+then
+  pass_case 'the schemas and the samples keep their keys sorted'
+else
+  fail_case 'a schema or sample has unsorted keys'
+fi
+
+test_summary
