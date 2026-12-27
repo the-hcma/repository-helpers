@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Tests for the clu configuration wiring (repository-helpers#1081): the entrypoint's secret files, configured job
+# arguments and mail display label, and `setup-clu-podman --config`. Split from tests/clu-container.test and
+# tests/clu-config.test to keep every file small and under a minute.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+
+readonly entrypoint="${repo_dir}/scripts/clu-entrypoint"
+readonly setup_podman="${repo_dir}/scripts/setup-clu-podman"
+readonly tron="${repo_dir}/etc/clu/the-hcma.example.json"
+
+printf '\n=== entrypoint: secret files, job arguments, display label ===\n'
+mkdir -p "${tmp}/app/scripts" "${tmp}/home"
+ln -s "${repo_dir}/scripts/lib" "${tmp}/app/scripts/lib"
+cat >"${tmp}/app/scripts/audit-log-digest" <<'STUB'
+#!/usr/bin/env bash
+printf 'argc=%s args=[%s] smtp_pw_set=%s token_set=%s host=%s\n' "$#" "$*" "${DEP_UPDATER_SMTP_PASSWORD:+yes}" "${AUDIT_LOG_DIGEST_TOKEN:+yes}" "${REPOSITORY_HELPERS_EMAIL_HOST:-}"
+STUB
+chmod +x "${tmp}/app/scripts/audit-log-digest"
+printf 'not-a-real-password' >"${tmp}/pw"
+printf 'not-a-real-token' >"${tmp}/tok"
+run_job() {
+  HOME="${tmp}/home" CLU_APP_DIR="${tmp}/app" CLU_ORG=demo DEP_UPDATER_SMTP_HOST=smtp.example.invalid "$@"
+}
+out="$(run_job env DEP_UPDATER_SMTP_PASSWORD_FILE="${tmp}/pw" AUDIT_LOG_DIGEST_TOKEN_FILE="${tmp}/tok" "$entrypoint" audit-log-digest 2>&1)"
+assert_contains 'a mounted SMTP password file becomes the password variable' "$out" 'smtp_pw_set=yes'
+assert_contains 'a mounted audit-log token file becomes the token variable' "$out" 'token_set=yes'
+assert_not_contains 'the job output never carries a secret value' "$out" 'not-a-real'
+
+rc=0
+out="$(run_job env DEP_UPDATER_SMTP_PASSWORD_FILE="${tmp}/missing" "$entrypoint" audit-log-digest 2>&1)" || rc=$?
+assert_exit_nonzero 'an unreadable secret file' "$out" "$rc"
+assert_contains 'the unreadable secret is named' "$out" 'ERROR: CLU_SECRET_UNREADABLE name=DEP_UPDATER_SMTP_PASSWORD'
+
+out="$(run_job env CLU_ARGS_AUDIT_LOG_DIGEST='--window-hours 24' "$entrypoint" audit-log-digest 2>&1)"
+assert_contains 'configured job arguments reach the job as separate arguments' "$out" 'argc=2 args=[--window-hours 24]'
+out="$(run_job env CLU_ARGS_AUDIT_LOG_DIGEST='--window-hours 24' "$entrypoint" audit-log-digest --org x 2>&1)"
+assert_contains 'command line arguments follow the configured ones' "$out" 'argc=4 args=[--window-hours 24 --org x]'
+# shellcheck disable=SC2016  # the literal $( ) is the point: the argument must be passed as text, never run
+out="$(run_job env CLU_ARGS_AUDIT_LOG_DIGEST='--window-hours=$(id)' "$entrypoint" audit-log-digest 2>&1)"
+assert_not_contains 'an argument is never run through a shell' "$out" 'uid='
+out="$(run_job env REPOSITORY_HELPERS_EMAIL_HOST=tron "$entrypoint" audit-log-digest 2>&1)"
+assert_contains 'the configured display label reaches the job' "$out" 'host=tron'
+
+printf '\n=== email host: a configured label wins over the hostname ===\n'
+label="$(REPOSITORY_HELPERS_EMAIL_HOST=tron bash -c 'source "$1/scripts/lib/runner-bootstrap"; source "$1/scripts/lib/email-multipart"; repo_helpers_email_from_header ops@example.com audit-log-digest' _ "$repo_dir")"
+assert_contains 'the From display name uses the configured label' "$label" '"audit-log-digest (tron)" <ops@example.com>'
+
+printf '\n=== setup-clu-podman --config ===\n'
+rc=0
+out="$("$setup_podman" --config "$tron" --no-host-guard --print 2>&1)" || rc=$?
+if [[ "$rc" -eq 0 ]]; then
+  pass_case 'print from the tron configuration succeeds'
+else
+  fail_case "print: ${out}"
+fi
+assert_contains 'units are named for the instance' "$out" 'clu-the-hcma-audit-log-digest.service'
+assert_contains 'every run re-renders the env file first' "$out" "ExecStartPre=/usr/bin/env python3 -I ${repo_dir}/scripts/clu-config render ${tron} --out"
+assert_contains 'secrets are systemd credentials' "$out" 'LoadCredentialEncrypted=app-key:/var/lib/repository-helpers/creds/app-key.cred'
+assert_contains 'a credential is mounted read-only from the credentials directory' "$out" '--volume %d/app-key:/run/secrets/github-app-private-key:ro'
+assert_not_contains 'a credential is not relabelled (:z)' "$out" 'github-app-private-key:ro,z'
+assert_contains 'the schedule comes from the configuration' "$out" 'OnCalendar=*-*-* 11:00:00 UTC'
+assert_not_contains 'a disabled job gets no unit' "$out" 'clu-the-hcma-secret-audit'
+assert_not_contains 'no secret value is in the units' "$out" 'BEGIN'
+
+rc=0
+out="$("$setup_podman" --config "$tron" --jobs secret-audit --print 2>&1)" || rc=$?
+assert_exit_nonzero 'a flag the configuration replaces' "$out" "$rc"
+assert_contains 'the refused flags are named' "$out" '--config replaces --jobs'
+
+rc=0
+out="$("$setup_podman" --config "${repo_dir}/etc/clu/brk-labs.example.json" --print 2>&1)" || rc=$?
+assert_exit_nonzero 'an Azure configuration' "$out" "$rc"
+assert_contains 'the installer points at the check command' "$out" 'is not valid for podman'
+
+rc=0
+out="$("$setup_podman" --config relative.json --print 2>&1)" || rc=$?
+assert_exit_nonzero 'a relative configuration path' "$out" "$rc"
+assert_contains 'the relative path is named' "$out" '--config must be an absolute path'
+
+jq --sort-keys '.jobs["audit-log-digest"].schedule = "30 9 * * *"' "$tron" >"${tmp}/sched.json"
+out="$("$setup_podman" --config "${tmp}/sched.json" --no-host-guard --print 2>&1)"
+assert_contains 'a configured schedule that differs from the default reaches the timer' "$out" 'OnCalendar=*-*-* 09:30:00 UTC'
+
+jq --sort-keys '.app.key = {"source":"local","path":"/tmp/not-a-real-key.pem"}' "$tron" >"${tmp}/local-key.json"
+rc=0
+out="$("$setup_podman" --config "${tmp}/local-key.json" --no-host-guard --print 2>&1)" || rc=$?
+assert_exit_nonzero 'a local secret source under --config' "$out" "$rc"
+assert_contains 'the refused source is named' "$out" 'a local secret source is not supported with --config yet'
+
+out="$(python3 -I "${repo_dir}/scripts/clu-config" plan "$tron" --lines)"
+jq --sort-keys 'del(.jobs["dep-updater"])' "$tron" >"${tmp}/nodep.json"
+out="$(python3 -I "${repo_dir}/scripts/clu-config" plan "${tmp}/nodep.json" --lines)"
+assert_contains 'a job left out of the configuration is also listed for removal' "$out" $'\nD\tdep-updater'
+out="$(python3 -I "${repo_dir}/scripts/clu-config" plan "$tron" --lines)"
+assert_contains 'the plan lists a job the configuration does not enable' "$out" $'\nD\tdep-updater'
+assert_contains 'a job with no schedule override keeps a placeholder, not an empty field' "$(jq --sort-keys 'del(.jobs["audit-log-digest"].schedule)' "$tron" >"${tmp}/nosched.json"; python3 -I "${repo_dir}/scripts/clu-config" plan "${tmp}/nosched.json" --lines)" $'J\taudit-log-digest\t~'
+
+printf '\n=== setup-clu-podman --config: units of a job the configuration does not enable ===\n'
+mkdir -p "${tmp}/bin" "${tmp}/units"
+cat >"${tmp}/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${SYSTEMCTL_LOG}"
+STUB
+chmod +x "${tmp}/bin/systemctl"
+: >"${tmp}/units/clu-the-hcma-dep-updater.timer"
+: >"${tmp}/units/clu-the-hcma-dep-updater.service"
+rc=0
+out="$(PATH="${tmp}/bin:${PATH}" SYSTEMCTL_LOG="${tmp}/systemctl.log" CLU_UNIT_DIR="${tmp}/units" "$setup_podman" --config "$tron" --no-host-guard --uninstall 2>&1)" || rc=$?
+if [[ "$rc" -eq 0 ]]; then
+  pass_case 'uninstall from the configuration succeeds'
+else
+  fail_case "uninstall: ${out}"
+fi
+assert_contains 'uninstall stops the timer of a job the configuration does not enable' "$(<"${tmp}/systemctl.log")" 'disable --now clu-the-hcma-dep-updater.timer'
+if [[ -e "${tmp}/units/clu-the-hcma-dep-updater.timer" || -e "${tmp}/units/clu-the-hcma-dep-updater.service" ]]; then
+  fail_case 'the unit files of a job the configuration does not enable were left behind'
+else
+  pass_case 'the unit files of a job the configuration does not enable are removed'
+fi
+
+printf '\n=== static: clu-config wiring ===\n'
+if grep -qF 'LoadCredentialEncrypted=' "$setup_podman" && grep -qF 'ExecStartPre=' "$setup_podman"; then
+  pass_case 'the installer renders credential and pre-start lines'
+else
+  fail_case 'the installer lacks the credential or pre-start lines'
+fi
+
+test_summary

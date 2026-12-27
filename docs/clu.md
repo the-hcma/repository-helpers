@@ -121,6 +121,31 @@ journalctl --user -u clu-github-repo-lint.service -n 50
 
 Moving the service host from one machine to another (meerkat to tron) (re-pinning, stopping the old host, copying `~/scratch/repository-helpers`) is the checklist in [github-app-auth.md](./github-app-auth.md#moving-the-timers-to-tron). With the podman flavour the state directory is `--state-dir` instead of `~/scratch/repository-helpers`, so copy the intake ledger there.
 
+## Install on a podman host from a JSON configuration (tron)
+
+This is the configured way to run one instance, and the one home-warden manages on tron (#1081). The configuration is a JSON file that holds no secret, only references to secrets, and `scripts/clu-config` validates it against `schemas/clu.schema.json`: unknown keys, a missing instance, a password written inline, a `localhost` relay, unsorted keys or lists, and a job argument that is not on that job's allowlist (the digest's `--window-hours` is a one-off look-back that skips the saved checkpoint, so leave it out of a scheduled run unless that is what you want) are all refused, with one `ERROR: CLU_CONFIG_INVALID` line each. A sample for each target is in `etc/clu/` (`the-hcma.example.json` for podman, `brk-labs.example.json` for Azure); every value in them is a placeholder.
+
+```bash
+# 1. Check your copy of the sample (no network, no secrets read).
+scripts/clu-config check ~/home/hosts/tron/clu/the-hcma.json
+
+# 2. Secrets: one systemd credential per secret, from a file or standard input (never an argument). The units
+#    are user units, so encrypt with --user (systemd 256 or newer: confirm `systemd-creds --version` first).
+#    The names must match the "name" of each reference in the configuration.
+sudo install -d -o "$USER" -m 700 /var/lib/repository-helpers/creds /var/lib/repository-helpers/clu-state
+systemd-creds encrypt --user --name=app-key /path/to/app-key.pem /var/lib/repository-helpers/creds/app-key.cred
+shred --remove /path/to/app-key.pem   # then repeat for smtp-password and audit-log-token
+
+# 3. Preview first (it refuses a schedule it cannot express), then turn off the bare-metal timers of the jobs you are
+#    moving, then install.
+scripts/setup-clu-podman --config ~/home/hosts/tron/clu/the-hcma.json --print
+scripts/setup-clu-podman --config ~/home/hosts/tron/clu/the-hcma.json
+```
+
+What the install does: it names the units for the instance (`clu-the-hcma-<job>`), takes each job's schedule from `jobs.<name>.schedule` (a UTC cron that the installer turns into `OnCalendar`; a job with no `schedule` keeps the installer's built-in time, which is 11:00 UTC for the digest but the host's local time for the other jobs, so set one explicitly; a step, a day of the month or a month is refused on podman instead of being approximated, and weekdays are written Monday first, so `0-3` becomes `Mon..Wed,Sun`), loads each `systemd-creds` secret with `LoadCredentialEncrypted=` and mounts it read-only into the container, and runs `scripts/clu-config render` as `ExecStartPre=` of every run. The render writes the `podman --env-file` atomically with mode 600, so a pulled change to the scope, the mail settings, the schedule-independent values or a job's arguments reaches the next run without reinstalling, and a configuration that fails validation stops that run and leaves the last good file in place. What is written into the unit at install time does not follow a pull: the instance, the jobs, the schedules, the state directory and the secret references (which credential file is loaded). Credential mounts carry no SELinux relabel (`:z`); on an enforcing host, confirm the first run can read them before relying on it. After changing one of those, run `scripts/setup-clu-podman --config FILE` again. The container reads each secret from its mounted file (`*_FILE`), never from the environment, and `mail.display_host` sets the label in the sender name (`audit-log-digest (tron)`).
+
+Limits for now: `--config` was written against the systemd manual and has not been run on a host yet; only the `systemd-creds` secret source is installed by `--config` (a `local` source is refused), `dep-updater` is not installable from a configuration yet (it needs the signing key and the full image), and an Azure configuration is refused by the podman installer: Azure is configured through its own parameters until `clu-azure-deploy apply --config` lands.
+
 ## Install in Azure
 
 Prerequisites: the Azure CLI logged into the target subscription, a resource group, and the App ID and installation ID from above.
