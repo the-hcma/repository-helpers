@@ -21,6 +21,8 @@ Pin a full commit SHA that is on `main`, like [`setup-tmp-layout`](../setup-tmp-
 
 The files-only set is the checks that read repository files: workflow checks (tmp layout, `uses:` pinning, signed-commits job, cleanup workflows, CVE check, pnpm and Python jobs, `ci.yml` triggers), `.agents/rules` and the Cursor shims, the `AGENTS.md` bootstrap, `dependabot.yml` cooldown, `.gitignore` trackability, CODEOWNERS and the licence. Checks of settings, rulesets, classic protection, labels, org properties and the host-local secret-audit ledger are left to the full audit.
 
+The action runs with `--strict-onboarding`, so the `ci.yml` `merge_group` wiring is required too. A repository on a plan without rulesets (where the full audit skips that check) records an exception for `graphite-merge-queue`.
+
 ## Exceptions
 
 A reviewed deviation is recorded in `.github/repo-lint-exceptions.yml`, one entry per check:
