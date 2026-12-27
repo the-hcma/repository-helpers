@@ -13,9 +13,28 @@ FROM ubuntu:26.04 AS light
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install --yes --no-install-recommends \
-      bash ca-certificates coreutils curl file findutils gawk gh git jq openssh-client openssl python3 \
+      bash ca-certificates coreutils curl file findutils gawk git jq openssh-client openssl python3 \
       ripgrep sed tzdata util-linux grep \
  && rm -rf /var/lib/apt/lists/*
+
+# gh is a pinned release, not Ubuntu's package: the repo-practices labels check uses `gh api --paginate --slurp`, which the
+# distribution's 2.46 does not have, so every repository failed that check (#1096). Checksums are per architecture.
+ARG GH_VERSION=2.108.0
+ARG GH_SHA256_AMD64=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
+ARG GH_SHA256_ARM64=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02
+RUN set -eu; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) arch=amd64; sum="$GH_SHA256_AMD64" ;; \
+      arm64) arch=arm64; sum="$GH_SHA256_ARM64" ;; \
+      *) echo "unsupported architecture for gh" >&2; exit 1 ;; \
+    esac; \
+    curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --max-time 120 --retry 3 \
+      --output /tmp/gh.tar.gz "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz"; \
+    echo "${sum}  /tmp/gh.tar.gz" | sha256sum --check --status; \
+    tar --extract --gzip --file /tmp/gh.tar.gz --directory /tmp --strip-components=1 "gh_${GH_VERSION}_linux_${arch}/bin/gh"; \
+    install --mode=0755 /tmp/bin/gh /usr/local/bin/gh; \
+    rm -rf /tmp/gh.tar.gz /tmp/bin; \
+    gh --version
 
 # 10001 is a fixed non-root uid, so a mounted state directory can be chowned to it.
 RUN useradd --uid 10001 --create-home --home-dir /home/clu --shell /bin/bash clu \
