@@ -13,7 +13,7 @@ GitHub has no numeric property type, which is why the round cap is a single-sele
 
 ## `agent-review-order`
 
-Which agent reviewers watch a repository's pull requests, and in what order they are asked: the first one listed is asked first, and the next one is used when an earlier one cannot be asked (not enabled, quota exhausted, or asked today without a confirmed review). It is a single-select whose choices are written-out orders, because a single value keeps its order. When set it decides both the set and the order, and `agent-reviewers` is not used. `scripts/github-repo-lint` FAILS a repository whose value is not one of the choices.
+Which agent reviewers watch a repository's pull requests, and in what order they are asked: the first one listed is asked first, and the next one is used when an earlier one cannot be asked (not enabled, quota exhausted, or asked today without a confirmed review). It is a single-select whose choices are written-out orders, because a single value keeps its order. When set it decides both the set and the order, and `agent-reviewers` is not used. `scripts/github-repo-lint` FAILS a repository whose value is not one of the choices, and the loop warns and uses the default for one, so only `agent-review-enabled` can turn review off.
 
 ## `agent-reviewers`
 
