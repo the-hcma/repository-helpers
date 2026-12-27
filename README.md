@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/the-hcma/repository-helpers/actions/workflows/ci.yml/badge.svg)](https://github.com/the-hcma/repository-helpers/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) ![Bash 5.x](https://img.shields.io/badge/bash-5.x-4EAA25?logo=gnu-bash&logoColor=white)
 
-Pure Bash helpers for keeping repositories maintained: dependency update PRs, repository practice audits, agent review automation, systemd user services, and stacked PR workflow support (`gh-stack`; Graphite is retired).
+Bash helpers (and, for structured data, Python command line tools; see the language rule in `AGENTS.md`) for keeping repositories maintained: dependency update PRs, repository practice audits, agent review automation, systemd user services, and stacked PR workflow support (`gh-stack`; Graphite is retired).
 
 Headline tools: **`dep-updater`** (one combined dependency PR), **`github-repo-lint`** (org repo practices audit), **secret scanning** (gitleaks via `scripts/dev/secret-scan` / CI), and **secret audit** (TruffleHog deep history via `scripts/secret-audit` — see [docs/secret-audit-trufflehog.md](docs/secret-audit-trufflehog.md)).
 

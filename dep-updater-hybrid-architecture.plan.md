@@ -23,7 +23,7 @@ Keep **repository-helpers** dependable for daily/cron batch dependency updates w
 | **Orchestration** | Bash (`scripts/dep-updater`, `dep-updater-notifier`, `setup-service`) | Appropriate |
 | **Policy** | Bash + `jq` + `awk` + temp files | Growing: registry closure, lockfile dry-runs, batch JSON reports, ecosystem failure files |
 | **Tests** | Bash static tests + selective integration stubs | Hard to cover registry/install edge cases without live network |
-| **AGENTS.md** | “Pure Bash”, no Python scripting | Intentional for deploy simplicity; should evolve to “Bash driver + optional Python planner” |
+| **AGENTS.md** | Bash by default; Python CLIs allowed for structured data (stdlib, typed, tested from a Bash harness) | Widened from “pure Bash”; the “Bash driver + optional Python planner” direction is now permitted |
 
 The script is ~5k+ lines. Recent fixes (#112–#115) are correct but illustrate the trend: each new rule adds shell complexity, shellcheck footguns, and long CI-only test gaps.
 
