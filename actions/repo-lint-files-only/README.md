@@ -39,4 +39,4 @@ exceptions:
 - `review-by` (`YYYY-MM-DD`) is optional. From the day after it, the entry reports `EXCEPTED (expired)` as a failure and the check runs again.
 - An excepted check prints `EXCEPTED: <repo>: <check>: <reason>` and is not run, so `--apply-fix` never changes what it would have changed and `--dry-run` never plans it. The same file applies to the full audit, to `--apply-fix` and to `scripts/dev/pre-pr-checks` (which reads the committed branch copy).
 
-An exception covers a whole check for the repository. A narrower one (one file or one line) is not supported yet.
+In this mode only exceptions for the file checks are looked at; one for a settings check applies to the full audit. An exception covers a whole check for the repository. A narrower one (one file or one line) is not supported yet.
