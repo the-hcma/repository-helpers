@@ -1,18 +1,23 @@
 # GitHub custom properties
 
-repository-helpers reads three GitHub custom properties to configure agent review per repository. They are org-level properties: the schema is defined once per organization, and each repository sets its own value. Every one is optional, an unset property means the default, and an unreadable or invalid value falls back to the default with a warning, so a repository with none of them behaves as it always did. These are the only custom properties the tooling relies on.
+repository-helpers reads four GitHub custom properties to configure agent review per repository. They are org-level properties: the schema is defined once per organization, and each repository sets its own value. Every one is optional, an unset property means the default, and an unreadable or invalid value falls back to the default with a warning, so a repository with none of them behaves as it always did. These are the only custom properties the tooling relies on.
 
 | Property | Type | Allowed values | When unset | Environment override | Read by |
 | --- | --- | --- | --- | --- | --- |
+| `agent-review-order` | single-select | every ordering of one or more of `copilot`, `coderabbit`, `bugbot`, such as `coderabbit,copilot` | `agent-reviewers` decides | `AGENT_REVIEW_QUOTA_FALLBACK_CHAIN` | `scripts/lib/agent-review-reviewers` |
 | `agent-reviewers` | multi-select | `coderabbit`, `copilot`, `bugbot` | `copilot`, then `coderabbit` | `AGENT_REVIEW_QUOTA_FALLBACK_CHAIN` (comma-separated; `none` turns agent review off) | `scripts/lib/agent-review-reviewers` |
 | `agent-review-enabled` | true/false | `true`, `false` | on | `AGENT_REVIEW_QUOTA_FALLBACK_CHAIN=none` | `scripts/lib/agent-review-reviewers` |
 | `agent-review-max-rounds` | single-select | `0`, `1`, `2`, `3`, `4`, `5` | `5` | `AGENT_REVIEW_MAX_ROUNDS` (a non-negative integer of at most six digits, no leading zeros) | `scripts/lib/agent-review-max-rounds` |
 
 GitHub has no numeric property type, which is why the round cap is a single-select of digit strings.
 
+## `agent-review-order`
+
+Which agent reviewers watch a repository's pull requests, and in what order they are asked: the first one listed is asked first, and the next one is used when an earlier one cannot be asked (not enabled, quota exhausted, or asked today without a confirmed review). It is a single-select whose choices are written-out orders, because a single value keeps its order. When set it decides both the set and the order, and `agent-reviewers` is not used. `scripts/github-repo-lint` FAILS a repository whose value is not one of the choices.
+
 ## `agent-reviewers`
 
-Which agent reviewers watch a repository's pull requests: `coderabbit`, `copilot`, `bugbot`. The property picks the set and the order: the first reviewer listed is asked first, and the next one is used when an earlier one cannot be asked (not enabled, quota exhausted, or asked today without a confirmed review). A clean review from any enabled reviewer is the merge signal, whatever its place in the list (repository-helpers#1045). Check the stored value after setting it, because the order GitHub returns is the order used. Unset means `copilot` first with `coderabbit` second. The operator's `AGENT_REVIEW_AGENT` (the value the run started with) moves that reviewer to the front of the order but never adds one the property or `AGENT_REVIEW_QUOTA_FALLBACK_CHAIN` turned off; precedence is the chain override, then the property, then this default (repository-helpers#946). A value with no known reviewer, or `none` mixed into the list, warns and uses the default. `scripts/github-repo-lint` FAILS a repository whose value is not one of the allowed reviewers (`rp_check_agent_reviewers_property`).
+Which agent reviewers watch a repository's pull requests when `agent-review-order` is unset: `coderabbit`, `copilot`, `bugbot`. The property picks the set only. They are asked in a fixed order (`copilot`, `coderabbit`, `bugbot`), because GitHub does not keep the order of a multi-select value; use `agent-review-order` for another one. A clean review from any enabled reviewer is the merge signal, whatever its place in the order (repository-helpers#1045). Unset means `copilot` first with `coderabbit` second. The operator's `AGENT_REVIEW_AGENT` (the value the run started with) moves that reviewer to the front of the order but never adds one the property or `AGENT_REVIEW_QUOTA_FALLBACK_CHAIN` turned off; precedence is the chain override, then the properties, then this default (repository-helpers#946). A value with no known reviewer, or `none` mixed into the list, warns and uses the default. `scripts/github-repo-lint` FAILS a repository whose value is not one of the allowed reviewers (`rp_check_agent_reviewers_property`).
 
 Precedence, highest first: `AGENT_REVIEW_QUOTA_FALLBACK_CHAIN` (an explicit operator override; the property is not read, but it still cannot make the loop request a reviewer the repository's property turns off), then the property, then the default.
 
@@ -53,7 +58,7 @@ The loop notices it from the PR timeline: when a pass finds CI still pending and
 
 ## Defining the org schema
 
-`scripts/github-repo-lint --repo OWNER/NAME --apply-fix` defines all three org properties (each is an upsert, so running it again is harmless). The audit checks the round cap schema itself, not only its name: it must be a single-select of exactly `0` to `5`, so a property that merely shares the name (a text field, a select limited to `3`, or one that also offers `7`, which the loop would reject) is reported and redefined. It needs a `gh` token with the `admin:org` scope; without it the audit prints a SUGGEST to define them in the org settings instead. GitHub rejects a `default_value` on an optional property, so the defaults live in code and an unset property is the default.
+`scripts/github-repo-lint --repo OWNER/NAME --apply-fix` defines all four org properties (each is an upsert, so running it again is harmless). The audit checks the round cap schema itself, not only its name: it must be a single-select of exactly `0` to `5`, so a property that merely shares the name (a text field, a select limited to `3`, or one that also offers `7`, which the loop would reject) is reported and redefined. It needs a `gh` token with the `admin:org` scope; without it the audit prints a SUGGEST to define them in the org settings instead. GitHub rejects a `default_value` on an optional property, so the defaults live in code and an unset property is the default.
 
 Without `--apply-fix`, `--suggest` reports a repository whose org schema lacks a property (`define org custom properties ...`), and a repository that sets an invalid value FAILS the audit under every mode.
 
