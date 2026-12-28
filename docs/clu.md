@@ -90,6 +90,10 @@ The first service host is [home-warden](https://github.com/the-hcma/home-warden)
 
 Prerequisites: podman (rootless) and systemd user units on the host that will run the timers. Nothing here is specific to one machine. The units carry a `ConditionHost=` guard so a standby host that shares the same home directory (NFS) never fires them, and the host it pins to is, in order: `--service-host NAME` (with `--service-machine-id ID`, or the machine-id read from `/etc/machine-id` when you run it on that host), the host `setup-service` recorded in `~/.config/user-services-*` (see [SYSTEMD.md](./SYSTEMD.md#service-host-single-machine-guard)), or else the machine you run it on (it says so). `--no-host-guard` writes units with no guard, for a home directory that is not shared.
 
+The units carry a `# managed-by: setup-clu-podman` line. `scripts/setup-service` (which `start-development --refresh` runs) skips any unit whose first line it is, or a `clu-` unit written before the marker existed (recognised by the installer's own `Description=` line). While an enabled clu timer runs exactly that job on this host (its `Description=` names the job and its host guard names this machine), `setup-service` leaves the bare-metal timer of that job off (and `--status` calls it disabled on purpose), so a refresh does not start a second schedule and a second report; so a refresh of the checkout never removes them. Only `setup-clu-podman` removes its own units: `--uninstall` removes the units of the selected jobs, and a `--config` install deletes the service and timer of a job the configuration now disables (#1103).
+
+Under the GitHub App, a ruleset response has no `bypass_actors` field (GitHub shows it only to an administrator of the repository), so `github-repo-lint` warns that the `OrganizationAdmin` bypass of `protect-main` was not checked and does not fail it; a personal login still judges it (#1105).
+
 ```bash
 # 1. Host-local state and key, on the host's own disk (not a shared home).
 sudo install -d -o "$USER" -m 755 /var/lib/repository-helpers

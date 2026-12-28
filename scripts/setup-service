@@ -804,6 +804,83 @@ unit_is_repo_managed() {
     [[ -f "$unit_path" ]] && grep -qF "$repo_dir" "$unit_path"
 }
 
+# unit_is_clu_managed <unit_path>
+# True for a unit that scripts/setup-clu-podman installed. Those units carry this checkout's path in ExecStartPre, so
+# unit_is_repo_managed matches them, but they are not shipped under etc/systemd and are not setup-service's to delete
+# (#1103). Two signs count, and a name prefix alone does not (it would also protect a stale unit of another repository
+# that happens to start with "clu-"): the marker as the first line, and, for a unit installed before the marker
+# existed, a clu- name together with the installer's own Description line.
+unit_is_clu_managed() {
+    local -r unit_path="$1"
+    local line='' line_number=0
+
+    [[ -f "$unit_path" ]] || return 1
+    while IFS= read -r line && (( line_number < 8 )); do
+        line_number=$(( line_number + 1 ))
+        if (( line_number == 1 )) && [[ "$line" == '# managed-by: setup-clu-podman' ]]; then
+            return 0
+        fi
+        if [[ "${unit_path##*/}" == clu-* && "$line" == Description=clu\ * ]] \
+            && [[ "$line" == *'(podman, one run then exit)' || "$line" == *' - scheduled run' ]]; then
+            return 0
+        fi
+    done <"$unit_path"
+    return 1
+}
+
+# unit_condition_host_matches_here <unit_path>
+# True when the unit's ConditionHost= guard (setup-clu-podman writes one per host name and machine id, either may match)
+# names this machine the way systemd reads it, or when the unit has no guard. systemd compares the value with the full
+# kernel hostname (a shell-style glob is allowed) or with the machine id, never with a short form of the name. A clu timer
+# on a shared home that is guarded to another host does not run here, so it must not count as running a job here.
+unit_condition_host_matches_here() {
+    local -r unit_path="$1"
+    local line value local_id kernel_host
+    local guarded=0
+
+    kernel_host="$(hostname 2>/dev/null || true)"
+    local_id="$(read_local_machine_id 2>/dev/null || true)"
+    while IFS= read -r line; do
+        [[ "$line" == ConditionHost=* ]] || continue
+        guarded=1
+        value="${line#ConditionHost=}"
+        value="${value#|}"
+        # shellcheck disable=SC2053  # the unquoted right side is the point: systemd reads the value as a glob
+        if [[ -n "$kernel_host" && "$kernel_host" == $value ]] || [[ -n "$local_id" && "$value" == "$local_id" ]]; then
+            return 0
+        fi
+    done <"$unit_path"
+    (( guarded == 0 ))
+}
+
+# clu_timer_owns_job <job>
+# True when an enabled clu timer runs exactly <job> on this host: a timer setup-clu-podman installed (its Description
+# names the job, whatever the instance is called), linked into timers.target.wants and guarded for this host. The
+# bare-metal unit of the same job must then stay off, or both schedules run it and send two reports. Any instance counts;
+# the unit does not record which organisation it covers.
+clu_timer_owns_job() {
+    local -r job="$1"
+    local timer_path line timer_job
+
+    for timer_path in "${target_dir}/clu-"*.timer; do
+        [[ -f "$timer_path" ]] || continue
+        unit_is_clu_managed "$timer_path" || continue
+        timer_job=''
+        while IFS= read -r line; do
+            if [[ "$line" == Description=clu\ *' - scheduled run' ]]; then
+                timer_job="${line#Description=clu }"
+                timer_job="${timer_job% - scheduled run}"
+                break
+            fi
+        done <"$timer_path"
+        [[ "$timer_job" == "$job" ]] || continue
+        [[ -L "${target_dir}/timers.target.wants/${timer_path##*/}" ]] || continue
+        unit_condition_host_matches_here "$timer_path" || continue
+        return 0
+    done
+    return 1
+}
+
 # unit_timer_activation_service_basename <timer_path>
 # Prints the service basename (no .service) from Unit=, or empty.
 unit_timer_activation_service_basename() {
@@ -909,6 +986,9 @@ remove_stale_managed_units() {
         if ! unit_is_repo_managed "$unit_path"; then
             continue
         fi
+        if unit_is_clu_managed "$unit_path"; then
+            continue
+        fi
         unit="$(basename "$unit_path")"
         base="${unit%.*}"
         if unit_pair_masked_filename "$base" >/dev/null; then
@@ -925,6 +1005,9 @@ remove_stale_managed_units() {
 
     for unit_path in "${target_dir}/"*.timer; do
         if [[ ! -f "$unit_path" ]]; then
+            continue
+        fi
+        if unit_is_clu_managed "$unit_path"; then
             continue
         fi
         unit="$(basename "$unit_path")"
@@ -1539,6 +1622,8 @@ check_status() {
             fi
             if systemctl --user is-enabled "${timer_filename}" > /dev/null 2>&1; then
                 echo "✅ Timer:    Enabled"
+            elif clu_timer_owns_job "$unit_basename"; then
+                echo "⏭️  Timer:    Disabled on purpose (a clu timer runs ${unit_basename})"
             else
                 echo "❌ Timer:    Disabled"
                 all_good=false
@@ -1944,6 +2029,16 @@ while IFS= read -r unit_basename; do
 
     # A masked unit is never enabled, started or restarted (repository-helpers#1004).
     if unit_masked_filename "$unit_basename" >/dev/null; then
+        continue
+    fi
+
+    # A job that an enabled clu timer already runs stays off here (two schedules would send two reports).
+    if host_runs_units && clu_timer_owns_job "$unit_basename"; then
+        # An older install may still link the service into default.target, which would start it again at the next login.
+        if timer_only_drop_stale_default_target_link "$service_filename"; then
+            any_runtime_action=true
+        fi
+        echo "⏭️  ${timer_filename}: a clu timer runs ${unit_basename}; the bare-metal timer is left as it is (not enabled)."
         continue
     fi
 
