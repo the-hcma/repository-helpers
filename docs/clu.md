@@ -152,7 +152,7 @@ Mail TLS: `mail.smtp_tls` is `starttls` (the default, certificate verified), `ss
 
 What the install does: it names the units for the instance (`clu-the-hcma-<job>`), takes each job's schedule from `jobs.<name>.schedule` (a UTC cron that the installer turns into `OnCalendar`; a job with no `schedule` keeps the installer's built-in time, which is 11:00 UTC for the digest but the host's local time for the other jobs, so set one explicitly; a step, a day of the month or a month is refused on podman instead of being approximated, and weekdays are written Monday first, so `0-3` becomes `Mon..Wed,Sun`), loads each `systemd-creds` secret with `LoadCredentialEncrypted=` and mounts it read-only into the container, and runs `scripts/clu-config render` as `ExecStartPre=` of every run. The render writes the `podman --env-file` atomically with mode 600, so a pulled change to the scope, the mail settings, the schedule-independent values or a job's arguments reaches the next run without reinstalling, and a configuration that fails validation stops that run and leaves the last good file in place. What is written into the unit at install time does not follow a pull: the instance, the jobs, the schedules, the state directory and the secret references (which credential file is loaded). Credential mounts carry no SELinux relabel (`:z`); on an enforcing host, confirm the first run can read them before relying on it. After changing one of those, run `scripts/setup-clu-podman --config FILE` again. Renaming the `instance` is the exception: the installer cleans up only the units of the instance in the file, so uninstall with the old file first (`--config OLD.json --uninstall`), then install with the new one, or both instances keep running. Disabling every job is the other exception: the install refuses a configuration that enables nothing, so run `scripts/setup-clu-podman --config FILE --uninstall`, which removes the units of the disabled jobs. The container reads each secret from its mounted file (`*_FILE`), never from the environment, and `mail.display_host` sets the label in the sender name (`audit-log-digest (tron)`).
 
-Limits for now: `--config` has run `github-repo-lint` on tron but not yet every job; only the `systemd-creds` secret source is installed by `--config` (a `local` source is refused), `dep-updater` is installed from a configuration with `enabled: true`, `image: "full"`, `signing_key` (a `systemd-creds` credential mounted into that unit only), `git_user_name` and `git_user_email`; its unit runs the `full` variant of the image (the image repository with `-full` appended, for example `.../clu-full:latest`, the tag unchanged; a digest reference is refused) and keeps the 4.5 hour budget, and an Azure configuration is refused by the podman installer: Azure is configured through its own parameters until `clu-azure-deploy apply --config` lands.
+Limits for now: `--config` has run `github-repo-lint` on tron but not yet every job; only the `systemd-creds` secret source is installed by `--config` (a `local` source is refused), `dep-updater` is installed from a configuration with `enabled: true`, `image: "full"`, `signing_key` (a `systemd-creds` credential mounted into that unit only), `git_user_name` and `git_user_email`; its unit runs the `full` variant of the image (the image repository with `-full` appended, for example `.../clu-full:latest`, the tag unchanged; a digest reference is refused) and keeps the 4.5 hour budget, and an Azure configuration is refused by the podman installer: Azure is deployed with `clu-azure-deploy ... --config FILE` (below) or through its own parameters file.
 
 ## Install in Azure
 
@@ -167,10 +167,27 @@ az group create --name rg-clu --location eastus
 cp deploy/azure/main.example.bicepparam deploy/azure/main.bicepparam
 "${EDITOR:-vi}" deploy/azure/main.bicepparam
 
-# 2. Preview, then deploy. A second stack in the same resource group needs its own namePrefix and --prefix; the deployment
+# 2. Preview, then deploy. The JSON configuration must set `target.name_prefix` (3 to 10 lowercase letters or digits). A second stack in the same resource group needs its own namePrefix and --prefix; the deployment
 #    name follows the prefix, so put-secret always finds the right vault.
 #    Preview, then deploy. The vault is created by this deploy, so a secret that a parameter names (smtpPasswordSecretName,
 #    auditLogTokenSecretName) cannot exist yet: leave those names empty now.
+# 2b. Or deploy from the same JSON configuration as podman (target.type "azure", for example etc/clu/brk-labs.example.json).
+#    `clu-config bicepparam` turns it into the Bicep parameters (a private temporary directory, removed afterwards): the
+#    resource group, name prefix, schedules, repository scope, mail relay (host, port, TLS mode, user, the From label) and
+#    jobs all come from the file, and a -g, -p or --prefix that disagrees with it is refused. What the template cannot
+#    express is refused too: job args, a secret that is not in Key Vault, secret-audit off the App, and audit-log-digest or
+#    github-repo-lint set to enabled false (the template always deploys those two). The vault is the one this deploy
+#    creates: the template reads every secret from it and ignores the vault_uri of a reference, so keep that field equal to
+#    the keyVaultUri output of the deploy. The images are the template's defaults until a parameters file pins them. The first deploy needs --bootstrap, because the secrets
+#    the file names cannot exist before the vault does, and --operator with your object id, because Owner and Contributor
+#    have no Key Vault data access under RBAC. Then put the secrets and deploy again without --bootstrap.
+scripts/clu-azure-deploy what-if -c etc/clu/brk-labs.json --bootstrap --operator "$(az ad signed-in-user show --query id -o tsv)"
+scripts/clu-azure-deploy apply   -c etc/clu/brk-labs.json --bootstrap --operator "$(az ad signed-in-user show --query id -o tsv)"
+scripts/clu-azure-deploy put-secret -g rg-clu-brk-labs --prefix clulabs github-app-private-key /path/to/downloaded-app-key.pem
+scripts/clu-azure-deploy put-secret -g rg-clu-brk-labs --prefix clulabs smtp-password /path/to/smtp-password.txt
+scripts/clu-azure-deploy put-secret -g rg-clu-brk-labs --prefix clulabs audit-log-token /path/to/audit-log-token.txt
+scripts/clu-azure-deploy apply   -c etc/clu/brk-labs.json --operator "$(az ad signed-in-user show --query id -o tsv)"
+
 scripts/clu-azure-deploy what-if -g rg-clu -p deploy/azure/main.bicepparam
 scripts/clu-azure-deploy apply   -g rg-clu -p deploy/azure/main.bicepparam
 

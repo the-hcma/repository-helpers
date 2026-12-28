@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# Tests for the Azure side of clu-config and clu-azure-deploy (repository-helpers#1099): the Bicep parameters generated
+# from an azure configuration (`clu-config bicepparam`) and `clu-azure-deploy --config`, with a stubbed az.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+
+readonly cli="${repo_dir}/scripts/clu-config"
+readonly tron="${repo_dir}/etc/clu/the-hcma.example.json"
+readonly azure="${repo_dir}/etc/clu/brk-labs.example.json"
+
+# run_cli <args...>: set rc and out (stdout and stderr).
+run_cli() {
+  rc=0
+  out="$(python3 -I "$cli" "$@" 2>&1)" || rc=$?
+}
+
+# count_entries <dir>: how many entries (hidden ones included) the directory holds.
+count_entries() {
+  local -a entries=()
+  shopt -s nullglob dotglob
+  entries=("$1"/*)
+  shopt -u nullglob dotglob
+  printf '%s\n' "${#entries[@]}"
+}
+
+expect_ok() {
+  if [[ "$rc" -eq 0 ]]; then
+    pass_case "$1"
+  else
+    fail_case "$1: exit ${rc}: ${out}"
+  fi
+}
+
+printf '\n=== clu-config bicepparam: the Azure deployment parameters ===\n'
+run_cli bicepparam "$azure" --out "${tmp}/brk.bicepparam"
+expect_ok 'the azure sample renders its Bicep parameters'
+bicep_text="$(<"${tmp}/brk.bicepparam")"
+for line in "param namePrefix = 'clulabs'" "param location = 'eastus2'" "param org = 'brk-labs'" "param includeRepos = 'engage,warren'" \
+  "param excludeRepos = '*-archive'" "param smtpHost = 'smtp.example.com'" "param smtpPort = '587'" "param smtpUser = 'reports@example.com'" \
+  "param smtpPasswordSecretName = 'smtp-password'" "param reportTo = 'ops@example.com'" "param emailHost = 'azure-brk-labs'" \
+  "param enableSecretAudit = true" "param enableDepUpdater = false" "param auditSweepCron = '0 5 * * *'"; do
+  assert_contains "the parameters hold: ${line}" "$bicep_text" "$line"
+done
+assert_not_contains 'the parameters carry no password value' "$bicep_text" 'PASSWORD'
+if [[ "$(python3 -I -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "${tmp}/brk.bicepparam")" == 0o600 ]]; then
+  pass_case 'the parameters file is private (mode 600)'
+else
+  fail_case 'the parameters file is not mode 600'
+fi
+run_cli bicepparam "$tron" --out "${tmp}/podman.bicepparam"
+assert_exit_nonzero 'a podman configuration has no Bicep parameters' "$out" "$rc"
+assert_contains 'the refusal names the target' "$out" 'not azure'
+jq --sort-keys '.mail.smtp_tls = "ssl" | .mail.smtp_port = 465 | .mail.display_host = "azure-x"' "$azure" >"${tmp}/azure-ssl.json"
+run_cli bicepparam "${tmp}/azure-ssl.json" --out "${tmp}/ssl.bicepparam"
+expect_ok 'an implicit-TLS relay renders'
+assert_contains 'the TLS mode reaches the parameters' "$(<"${tmp}/ssl.bicepparam")" "param smtpTls = 'ssl'"
+jq --sort-keys '.jobs["audit-log-digest"].args = [{"flag":"--window-hours","value":"24"}]' "$azure" >"${tmp}/azure-args.json"
+run_cli bicepparam "${tmp}/azure-args.json" --out "${tmp}/args.bicepparam"
+assert_exit_nonzero 'job args are refused, not silently dropped' "$out" "$rc"
+assert_contains 'the refusal names the args' "$out" 'CLU_CONFIG_BICEP job audit-log-digest has args'
+jq --sort-keys '.jobs["github-repo-lint"].image = "full"' "$azure" >"${tmp}/azure-full.json"
+run_cli bicepparam "${tmp}/azure-full.json" --out "${tmp}/full.bicepparam"
+assert_exit_nonzero 'the full image on another job than dep-updater is refused' "$out" "$rc"
+assert_contains 'the refusal names the job and the image' "$out" 'job github-repo-lint sets image full'
+for always_on in audit-log-digest github-repo-lint; do
+  jq --sort-keys --arg j "$always_on" '.jobs[$j].enabled = false' "$azure" >"${tmp}/azure-off.json"
+  run_cli bicepparam "${tmp}/azure-off.json" --out "${tmp}/off.bicepparam"
+  assert_exit_nonzero "a disabled ${always_on} is refused: the template always deploys it" "$out" "$rc"
+done
+mkdir -p "${tmp}/rel"
+run_cli bicepparam "$azure" --out "${tmp}/rel/params.bicepparam" --template "${repo_dir}/deploy/azure/main.bicep"
+expect_ok 'the template path option is accepted'
+using_line="$(sed -n 1p "${tmp}/rel/params.bicepparam")"
+assert_contains 'the template is written as a relative path (Bicep refuses an absolute one)' "$using_line" "using '../"
+assert_not_contains 'the template path is not absolute' "$using_line" "using '/"
+jq --sort-keys '.jobs["secret-audit"].use_app = false' "$azure" >"${tmp}/azure-noapp.json"
+run_cli bicepparam "${tmp}/azure-noapp.json" --out "${tmp}/noapp.bicepparam"
+assert_exit_nonzero 'secret-audit off the App is refused on Azure' "$out" "$rc"
+jq --sort-keys '.mail.to = ["o'"'"'brien@example.com"]' "$azure" >"${tmp}/azure-quote.json"
+run_cli bicepparam "${tmp}/azure-quote.json" --out "${tmp}/quote.bicepparam"
+quote_text="$(<"${tmp}/quote.bicepparam")"
+assert_contains 'a quote in a value is escaped in the Bicep string' "$quote_text" "o\\'brien@example.com"
+for ref in '.app.key' '.mail.smtp_password' '.audit_log_token'; do
+  jq --sort-keys "${ref} = {\"source\":\"systemd-creds\",\"name\":\"cred\",\"file\":\"/var/lib/clu/x.cred\"}" "$azure" >"${tmp}/azure-cred.json"
+  run_cli bicepparam "${tmp}/azure-cred.json" --out "${tmp}/cred.bicepparam"
+  assert_exit_nonzero "${ref} outside Key Vault is refused" "$out" "$rc"
+done
+for sel in '.app.key.secret_version = "abc"' '.app.key.client_id = "00000000-0000-0000-0000-000000000000"'; do
+  jq --sort-keys "$sel" "$azure" >"${tmp}/azure-sel.json"
+  run_cli bicepparam "${tmp}/azure-sel.json" --out "${tmp}/sel.bicepparam"
+  assert_exit_nonzero "a Key Vault selector the template ignores is refused (${sel%% =*})" "$out" "$rc"
+done
+for pfx in ab abcdefghijk clu-labs; do
+  jq --sort-keys ".target.name_prefix = \"${pfx}\"" "$azure" >"${tmp}/azure-pfx.json"
+  run_cli bicepparam "${tmp}/azure-pfx.json" --out "${tmp}/pfx.bicepparam"
+  assert_exit_nonzero "name_prefix ${pfx} is refused" "$out" "$rc"
+done
+for pfx in ab abcdefghijk clu-labs; do
+  jq --sort-keys ".target.name_prefix = \"${pfx}\"" "$azure" >"${tmp}/azure-schema-pfx.json"
+  run_cli check "${tmp}/azure-schema-pfx.json"
+  assert_exit_nonzero "clu-config check refuses name_prefix ${pfx}" "$out" "$rc"
+done
+jq --sort-keys 'del(.target.name_prefix)' "$azure" >"${tmp}/azure-schema-nopfx.json"
+run_cli check "${tmp}/azure-schema-nopfx.json"
+assert_exit_nonzero 'clu-config check requires name_prefix on an Azure target' "$out" "$rc"
+jq --sort-keys 'del(.target.name_prefix)' "$azure" >"${tmp}/azure-nopfx.json"
+run_cli bicepparam "${tmp}/azure-nopfx.json" --out "${tmp}/nopfx.bicepparam"
+assert_exit_nonzero 'a missing name_prefix is refused on Azure' "$out" "$rc"
+jq --sort-keys '.app.app_id = 234567.0 | .app.installation_id = 987654.0 | .mail.smtp_port = 587.0' "$azure" >"${tmp}/azure-float.json"
+run_cli bicepparam "${tmp}/azure-float.json" --out "${tmp}/float.bicepparam"
+float_text="$(<"${tmp}/float.bicepparam")"
+assert_contains 'a whole-number float app id is written as an integer' "$float_text" "githubAppId = '234567'"
+assert_contains 'a whole-number float port is written as an integer' "$float_text" "smtpPort = '587'"
+run_cli bicepparam "$azure"
+assert_exit_nonzero 'bicepparam without --out is a usage error' "$out" "$rc"
+
+printf '\n=== clu-config: options are read by name, in any order ===\n'
+mkdir -p "${tmp}/order"
+printf 'sentinel\n' >"${tmp}/order/main.bicep"
+run_cli bicepparam "$azure" --template "${tmp}/order/main.bicep" --out "${tmp}/order/params.bicepparam"
+expect_ok 'bicepparam takes --template before --out'
+if [[ "$(<"${tmp}/order/main.bicep")" == sentinel ]]; then pass_case 'the template file is left alone'; else fail_case 'the template file was overwritten'; fi
+assert_contains 'the parameters are written to the --out file' "$(<"${tmp}/order/params.bicepparam")" "using 'main.bicep'"
+run_cli render "$tron" --secrets-out "${tmp}/order/secrets" --out "${tmp}/order/env"
+expect_ok 'render takes --secrets-out before --out'
+assert_contains 'the env file holds the env lines' "$(<"${tmp}/order/env")" 'GITHUB_APP_ID='
+assert_contains 'the secrets file lists the secret files' "$(<"${tmp}/order/secrets")" 'GITHUB_APP_PRIVATE_KEY_FILE'
+run_cli bicepparam "$azure" --out "${tmp}/a.bp" --out "${tmp}/b.bp"
+assert_exit_nonzero 'a repeated option is a usage error' "$out" "$rc"
+
+printf '\n=== clu-azure-deploy --config: the deployment from the configuration ===\n'
+mkdir -p "${tmp}/bin"
+cat >"${tmp}/bin/az" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$AZ_LOG"
+if [[ " $* " == *' --parameters '* ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == *.bicepparam ]]; then cp "$arg" "$AZ_PARAMS"; printf 'params-file %s\n' "$arg" >>"$AZ_LOG"; fi
+  done
+fi
+exit 0
+STUB
+chmod +x "${tmp}/bin/az"
+export AZ_LOG="${tmp}/az.log" AZ_PARAMS="${tmp}/az-params.copy"
+deploy_cli() {
+  rc=0
+  out="$(PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" "$@" 2>&1)" || rc=$?
+}
+: >"$AZ_LOG"
+deploy_cli what-if --config "$azure"
+expect_ok 'what-if from the azure sample runs'
+az_calls="$(<"$AZ_LOG")"
+assert_contains 'the resource group comes from the configuration' "$az_calls" '--resource-group rg-clu-brk-labs'
+assert_contains 'the name prefix comes from the configuration' "$az_calls" 'namePrefix=clulabs'
+assert_contains 'the generated parameters reached az' "$(<"$AZ_PARAMS")" "param org = 'brk-labs'"
+assert_contains 'az gets a file with the .bicepparam extension' "$az_calls" '/params.bicepparam'
+if compgen -G "${tmp}/clu-azure-params.*" >/dev/null; then fail_case 'the temporary parameters directory was left behind'; else pass_case 'the temporary parameters directory is removed on exit'; fi
+deploy_cli apply --config "$azure" --bootstrap
+expect_ok 'a bootstrap apply from the azure sample runs'
+boot_params="$(<"$AZ_PARAMS")"
+assert_contains 'a bootstrap leaves the SMTP password secret name empty' "$boot_params" "param smtpPasswordSecretName = ''"
+assert_contains 'a bootstrap leaves the audit-log token secret name empty' "$boot_params" "param auditLogTokenSecretName = ''"
+assert_contains 'a bootstrap keeps the other parameters' "$boot_params" "param smtpHost = 'smtp.example.com'"
+jq --sort-keys '.jobs["dep-updater"] |= (.enabled = true | .image = "full" | .git_user_name = "Clu Bot" | .git_user_email = "clu@example.com" | .signing_key = {"source":"azure-keyvault","vault_uri":"https://clu-labs-kv-example.vault.azure.net/","secret_name":"git-signing-key"})' "$azure" >"${tmp}/azure-updater.json"
+deploy_cli apply --config "${tmp}/azure-updater.json" --bootstrap
+expect_ok 'a bootstrap apply with dep-updater runs'
+assert_contains 'a bootstrap leaves the signing key secret name empty' "$(<"$AZ_PARAMS")" "param depUpdaterSigningKeySecretName = ''"
+assert_contains 'a bootstrap keeps the committer identity' "$(<"$AZ_PARAMS")" "param gitUserEmail = 'clu@example.com'"
+deploy_cli apply --config "${tmp}/azure-updater.json"
+assert_contains 'a normal deploy names the signing key secret' "$(<"$AZ_PARAMS")" "param depUpdaterSigningKeySecretName = 'git-signing-key'"
+deploy_cli what-if -g rg -p "${tmp}/brk.bicepparam" --bootstrap
+assert_exit_nonzero '--bootstrap without --config is refused' "$out" "$rc"
+deploy_cli what-if --config "$azure" -g other-rg
+assert_exit_nonzero 'a different resource group on the command line is refused' "$out" "$rc"
+deploy_cli what-if --config "$azure" --prefix other
+assert_exit_nonzero 'a different prefix on the command line is refused' "$out" "$rc"
+deploy_cli what-if --config "$azure" --prefix clu
+assert_exit_nonzero 'an explicit --prefix clu is refused too, not taken for the default' "$out" "$rc"
+deploy_cli what-if --config "$azure" --prefix clulabs -g rg-clu-brk-labs
+expect_ok 'a prefix and resource group that match the configuration are accepted'
+deploy_cli apply --config "$azure" --operator 11111111-2222-3333-4444-555555555555
+expect_ok 'an operator object id is accepted'
+assert_contains 'the operator reaches the parameters' "$(<"$AZ_PARAMS")" "param operatorObjectId = '11111111-2222-3333-4444-555555555555'"
+deploy_cli apply --config "$azure" --operator not-a-uuid
+assert_exit_nonzero 'an operator that is not an object id is refused' "$out" "$rc"
+deploy_cli apply -g rg -p "${tmp}/brk.bicepparam" --operator 11111111-2222-3333-4444-555555555555
+assert_exit_nonzero '--operator without --config is refused' "$out" "$rc"
+deploy_cli what-if --config "$azure" -p "${tmp}/brk.bicepparam"
+assert_exit_nonzero '--config and --params together are refused' "$out" "$rc"
+deploy_cli what-if --config "$tron"
+assert_exit_nonzero 'a podman configuration is refused by the Azure deploy' "$out" "$rc"
+cat >"${tmp}/bin/az-fails" <<'STUB'
+#!/usr/bin/env bash
+exit 3
+STUB
+chmod +x "${tmp}/bin/az-fails"
+mkdir -p "${tmp}/failbin"
+cp "${tmp}/bin/az-fails" "${tmp}/failbin/az"
+before_entries="$(count_entries "$tmp")"
+rc=0
+out="$(PATH="${tmp}/failbin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" what-if --config "$azure" 2>&1)" || rc=$?
+assert_exit_nonzero 'a failing az makes the --config run fail' "$out" "$rc"
+after_entries="$(count_entries "$tmp")"
+if [[ "$before_entries" == "$after_entries" ]]; then
+  pass_case 'a failed --config run leaves no parameters directory or runner session behind'
+else
+  fail_case "a failed --config run left $((after_entries - before_entries)) entries in the temp directory"
+fi
+deploy_cli start --config "$azure" github-repo-lint
+assert_exit_nonzero '--config is refused for a command that does not deploy' "$out" "$rc"
+
+test_summary

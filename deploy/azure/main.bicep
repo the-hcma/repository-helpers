@@ -45,6 +45,11 @@ param excludeRepos string = ''
 @description('SMTP relay for the reports. The image has no local MTA, so this must be a real relay.')
 param smtpHost string
 param smtpPort string = '587'
+@description('TLS mode of the relay (DEP_UPDATER_SMTP_TLS): starttls, ssl or plain. Empty keeps the sender default (starttls). Never combine plain with smtpUser: the credentials would cross the wire in the clear (the JSON configuration and the mail sender both refuse that pair for a non-local relay).')
+@allowed(['', 'starttls', 'ssl', 'plain'])
+param smtpTls string = ''
+@description('Label in the From display name, as in "audit-log-digest (<label>)" (REPOSITORY_HELPERS_EMAIL_HOST). Empty keeps the container host name.')
+param emailHost string = ''
 param smtpUser string = ''
 @description('Key Vault secret name that holds the SMTP password; empty when the relay needs no AUTH. Must exist before the deploy when set.')
 param smtpPasswordSecretName string = ''
@@ -223,6 +228,11 @@ var baseEnv = [
   { name: 'CLU_EXCLUDE_REPOS', value: excludeRepos }
 ]
 
+var mailExtraEnv = concat(
+  empty(smtpTls) ? [] : [{ name: 'DEP_UPDATER_SMTP_TLS', value: smtpTls }],
+  empty(emailHost) ? [] : [{ name: 'REPOSITORY_HELPERS_EMAIL_HOST', value: emailHost }]
+)
+
 var smtpSecrets = empty(smtpPasswordSecretName) ? [] : [
   {
     name: 'smtp-password'
@@ -316,7 +326,7 @@ resource job 'Microsoft.App/jobs@2024-03-01' = [for j in jobs: {
           image: j.image
           args: [j.name]
           resources: j.name == 'dep-updater' ? { cpu: json(updaterCpu), memory: updaterMemory } : { cpu: json(cpu), memory: memory }
-          env: concat(baseEnv, smtpEnv, j.extraEnv)
+          env: concat(baseEnv, mailExtraEnv, smtpEnv, j.extraEnv)
           volumeMounts: concat(
             [{ volumeName: 'state', mountPath: stateMount }],
             j.name == 'dep-updater' && !empty(depUpdaterSigningKeySecretName) ? [{ volumeName: 'signing', mountPath: '/run/secrets/clu' }] : []
