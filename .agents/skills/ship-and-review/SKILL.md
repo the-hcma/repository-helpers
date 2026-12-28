@@ -243,7 +243,7 @@ Daily quota caches (local calendar day) live under `~/scratch/repository-helpers
 | Agent | Cache file | Established by |
 | --- | --- | --- |
 | CodeRabbit | `coderabbit-review-quota.env` | Workflow check output / review comments |
-| Copilot | `copilot-review-quota.env` | Review body heuristics on open PRs |
+| Copilot | `copilot-review-quota.<owner>.env` | Review body heuristics on open PRs |
 | Bugbot | `bugbot-review-quota.env` | `Cursor Bugbot` check output / PR comments |
 
 When an agent is **exhausted** for the day, `loop` skips waiting on it and probes the next agent in **`AGENT_REVIEW_QUOTA_FALLBACK_CHAIN`** (in the order of the `agent-review-order` property; the default is `copilot` then `coderabbit`). A clean review from any enabled reviewer completes the PR and satisfies `merge-stack`, without waiting for the others. When **all** agents in the chain are exhausted, `request` / `loop` exit **7** (give-up email + PR comment).
@@ -316,3 +316,4 @@ Use `./scripts/wait-for-agent-review request --pr <n>` with `AGENT_REVIEW_AGENT=
 | 14 | The PR is on hold (`hold` posted `@coderabbitai pause`): `check`, `wait` and `loop` stop at once, no operator email, and `complete_ready` stays false until `release` |
 | 15 | CI is not progressing (`loop`): `ERROR: CI_STUCK` names a check shown as pending although its job is done, with the run id, the job id and the `gh run rerun <run> --job <job> --repo <repo>` command; `ERROR: CI_PENDING_TIMEOUT` names the checks still pending past `AGENT_REVIEW_CI_PENDING_TIMEOUT_S`. The operator is emailed and the loop-stopped comment is posted |
 | 16 | Human review requested (`check`, `loop`): reviewer handed the head to a human (Copilot `### 🔵 Needs a closer look` with `No open issues`), CI green, nothing unanswered, mergeable. Never an approval (`complete_ready=false`, `human_review_requested=true`, `human_review_summary` quotes the reviewer); `loop` prints `NOTE: AGENT_REVIEW_HUMAN_REVIEW_REQUESTED`, emails the operator, posts the loop-stopped comment (`HUMAN_REVIEW_REQUESTED`), and stops |
+| 17 | No reviewer left (`loop`): CodeRabbit is off, nothing is waited on, and no enabled reviewer can be asked (each was asked and gave up on this head, is out of quota, or is not enabled), CI green and nothing unanswered, for `AGENT_REVIEW_NO_REVIEWER_STOP_S` seconds (default 120, `0` off). `loop` prints `ERROR: NO_REVIEWER_AVAILABLE` with the manual request command, emails the operator and posts the loop-stopped comment. Copilot asks that go unanswered `AGENT_REVIEW_UNANSWERED_ASKS_MAX` times (default 2) a day with no review seen mark it unavailable for the day (repository-helpers#1113) |

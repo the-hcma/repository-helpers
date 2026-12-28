@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+# Tests for the per-head reviewer ask (repository-helpers#1113): the review loop asks the first enabled reviewer
+# on every new head, whatever the once-a-day quota probe recorded, keeps a recorded confirmation, and ends with
+# NO_REVIEWER_AVAILABLE (exit 17) instead of idling when nothing can be waited on or asked.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+wait_script="${script_dir}/../scripts/wait-for-agent-review"
+readonly wait_script
+
+work_dir="$(mktemp -d)"
+readonly work_dir
+trap 'rm -rf "${work_dir}"' EXIT
+export HOME="${work_dir}/home"
+mkdir -p "${HOME}"
+export AGENT_REVIEW_ENV_FILE=/dev/null
+export AGENT_REVIEW_LOOP_LOG=0
+export AGENT_REVIEW_QUOTA_FALLBACK_CHAIN=copilot,coderabbit
+unset AGENT_REVIEW_AGENT AGENT_REVIEW_GITHUB_REPO
+
+# Fake gh: a quota refresh reads the account's PR timelines and a reviewer lookup reads the repository's custom
+# properties; both answer with nothing (no network in tests), so only the state each case writes decides.
+fake_bin="${work_dir}/bin"
+mkdir -p "${fake_bin}"
+cat >"${fake_bin}/gh" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  *graphql*)
+    printf '{"data":{"viewer":{"pullRequests":{"nodes":[]}}}}\n'
+    exit 0
+    ;;
+esac
+filter='.'
+while (( $# > 0 )); do
+  if [[ "$1" == '--jq' ]]; then
+    filter="$2"
+    shift
+  fi
+  shift
+done
+printf '[]' | exec jq -r "${filter}"
+FAKE
+chmod +x "${fake_bin}/gh"
+export PATH="${fake_bin}:${PATH}"
+
+# quota_case <snippet>: runs a snippet with the script's functions loaded and fresh quota state files.
+quota_case() {
+  timeout 30 bash -c "
+    set -uo pipefail
+    source '${wait_script}'
+    export AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE='${work_dir}/copilot.env'
+    export AGENT_REVIEW_CODERABBIT_QUOTA_STATE_FILE='${work_dir}/coderabbit.env'
+    export AGENT_REVIEW_BUGBOT_QUOTA_STATE_FILE='${work_dir}/bugbot.env'
+    rm -f '${work_dir}'/*.env
+    $1" 2>&1
+}
+
+printf '\n=== a new head is asked of the first reviewer whatever the daily probe recorded ===\n'
+out="$(quota_case "agent_review_copilot_quota_write_cache 0 probe_requested asked 0 1
+  agent_review_copilot_quota_write_cache 0 probe_expired unanswered 0 0
+  agent_review_quota_head_request_agent")"
+assert_contains "copilot is asked on a new head after its probe expired" "$out" "copilot"
+assert_not_contains "the once-a-day picker is not what the head ask uses" "$out" "coderabbit"
+out="$(quota_case "agent_review_copilot_quota_write_cache 0 probe_requested asked 0 1
+  agent_review_quota_head_request_agent")"
+assert_contains "copilot is asked while an earlier probe is still open" "$out" "copilot"
+out="$(quota_case "agent_review_copilot_quota_write_cache 1 observed exhausted
+  agent_review_quota_head_request_agent")"
+assert_contains "the next reviewer is asked when the first is out of quota" "$out" "coderabbit"
+assert_not_contains "an exhausted reviewer is not asked" "$out" "copilot"
+
+printf '\n=== a recorded confirmation survives a new ask and an expiry ===\n'
+out="$(quota_case "agent_review_copilot_quota_write_cache 0 confirmed answered 1 0
+  agent_review_copilot_quota_mark_probe_requested 'asked on a new head'
+  agent_review_copilot_quota_read_cache
+  echo confirmed=\${agent_review_copilot_quota_confirmed_today} requested=\${agent_review_copilot_quota_probe_requested_today}")"
+assert_contains "a new ask keeps today's confirmation" "$out" "confirmed=1"
+assert_contains "a new ask is recorded as requested" "$out" "requested=1"
+out="$(quota_case "agent_review_copilot_quota_write_cache 0 confirmed answered 1 0
+  agent_review_copilot_quota_write_cache 0 probe_expired unanswered 1 0
+  agent_review_copilot_quota_mark_timeline_probed probed the-hcma/other#1
+  agent_review_copilot_quota_read_cache
+  echo confirmed=\${agent_review_copilot_quota_confirmed_today} source=\${agent_review_copilot_quota_cache_source}")"
+assert_contains "a timeline probe in the expired state keeps the confirmation" "$out" "confirmed=1"
+assert_contains "the expired state is kept" "$out" "source=probe_expired"
+
+printf '\n=== asks that go unanswered mark an environment without quota unavailable, a review clears it ===\n'
+out="$(quota_case "agent_review_copilot_quota_write_cache 0 probe_requested asked 0 1
+  sed -i 's/^probe_requested_at=.*/probe_requested_at=1/' \"\${AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE}\"
+  agent_review_copilot_quota_expire_stale_probe_requested
+  agent_review_copilot_quota_read_cache
+  echo after-daily-expiry=\${agent_review_copilot_quota_unanswered_asks}
+  agent_review_quota_note_unanswered_ask_for_agent copilot
+  agent_review_copilot_quota_read_cache
+  echo unanswered=\${agent_review_copilot_quota_unanswered_asks}
+  agent_review_agent_quota_unavailable_for_agent copilot && echo UNAVAILABLE || echo available")"
+assert_contains "the daily probe's own expiry does not count the ask" "$out" "after-daily-expiry=0"
+assert_contains "the head's own wait running out counts it once" "$out" "unanswered=1"
+assert_contains "one unanswered ask does not make copilot unavailable" "$out" "available"
+assert_not_contains "one unanswered ask is not yet the unavailable verdict" "$out" "UNAVAILABLE"
+out="$(quota_case "agent_review_copilot_quota_write_cache 0 probe_expired unanswered 0 0 '' '' '' 2
+  agent_review_agent_quota_unavailable_for_agent copilot && echo UNAVAILABLE
+  agent_review_quota_head_request_agent
+  agent_review_agent_quota_status_label copilot")"
+assert_contains "two unanswered asks make copilot unavailable for the day" "$out" "UNAVAILABLE"
+assert_contains "the next reviewer is asked instead" "$out" "coderabbit"
+assert_contains "the status says why copilot is not asked" "$out" "unavailable today (2 asks went unanswered"
+out="$(AGENT_REVIEW_QUOTA_FALLBACK_CHAIN=copilot quota_case "agent_review_copilot_quota_write_cache 0 probe_expired unanswered 0 0 '' '' '' 2
+  agent_review_quota_head_request_agent || echo nobody-to-ask
+  agent_review_daily_quota_probe_satisfied && echo satisfied")"
+assert_contains "with only copilot enabled nobody can be asked" "$out" "nobody-to-ask"
+assert_contains "an unavailable reviewer does not hold the daily probe open" "$out" "satisfied"
+out="$(quota_case "agent_review_copilot_quota_write_cache 0 probe_expired unanswered 0 0 '' '' '' 2
+  agent_review_copilot_quota_mark_confirmed 'late review'
+  agent_review_agent_quota_unavailable_for_agent copilot && echo UNAVAILABLE || echo available-again
+  agent_review_copilot_quota_read_cache; echo unanswered=\${agent_review_copilot_quota_unanswered_asks}")"
+assert_contains "a review seen later makes copilot available again" "$out" "available-again"
+assert_contains "a review clears the unanswered count" "$out" "unanswered=0"
+out="$(quota_case "agent_review_copilot_quota_write_cache 0 confirmed answered 1 0
+  agent_review_copilot_quota_write_cache 0 probe_expired unanswered 1 0 '' '' '' 5
+  agent_review_agent_quota_unavailable_for_agent copilot && echo UNAVAILABLE || echo available")"
+assert_not_contains "a confirmation today outweighs unanswered asks" "$out" "UNAVAILABLE"
+out="$(AGENT_REVIEW_UNANSWERED_ASKS_MAX=0 quota_case "agent_review_copilot_quota_write_cache 0 probe_expired unanswered 0 0 '' '' '' 9
+  agent_review_agent_quota_unavailable_for_agent copilot && echo UNAVAILABLE || echo available")"
+assert_not_contains "a limit of 0 turns the rule off" "$out" "UNAVAILABLE"
+
+printf '\n=== the quota cache is kept per owner ===\n'
+path_case() {
+  timeout 30 bash -c "
+    set -uo pipefail
+    source '${wait_script}'
+    unset AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE
+    $1
+    agent_review_copilot_quota_state_file" 2>&1
+}
+out="$(path_case "AGENT_REVIEW_GITHUB_REPO=The-HCMA/repository-helpers")"
+assert_contains "the cache file carries the lowercased owner" "$out" "copilot-review-quota.the-hcma.env"
+out="$(path_case "AGENT_REVIEW_GITHUB_REPO=other-org/repo")"
+assert_contains "another owner gets its own cache file" "$out" "copilot-review-quota.other-org.env"
+out="$(path_case "unset AGENT_REVIEW_GITHUB_REPO")"
+assert_contains "with no repository the shared file is used" "$out" "scratch/repository-helpers/copilot-review-quota.env"
+out="$(path_case "AGENT_REVIEW_GITHUB_REPO='../evil/repo'")"
+assert_not_contains "an owner that is not a login never reaches the file name" "$out" "evil"
+out="$(path_case "AGENT_REVIEW_GITHUB_REPO=o/r; AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE=/x/y.env")"
+assert_contains "an explicit state file still wins" "$out" "/x/y.env"
+
+printf '\n=== request: an open quota probe does not stop the ask for a new head ===\n'
+request_case() {
+  timeout 30 bash -c "
+    set -uo pipefail
+    source '${wait_script}'
+    export AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE='${work_dir}/copilot.env'
+    rm -f '${work_dir}/copilot.env'
+    agent_review_resolve_repo() { printf 'o/r'; }
+    agent_review_resolve_pr() { printf '7'; }
+    agent_review_require_cmd() { :; }
+    agent_review_reviewers_is_disabled() { return 1; }
+    agent_review_reviewers_select_agent() { return 0; }
+    agent_review_pr_is_merged() { return 1; }
+    agent_review_agent_quota_skip_request() { return 1; }
+    agent_review_graphql_request_snapshot() { printf '{}'; }
+    agent_review_assert_review_requests_complete() { :; }
+    agent_review_agent_requested_from_snapshot() { return 1; }
+    agent_review_profile_request() { printf 'PROFILE_REQUEST\n'; return 0; }
+    agent_review_mark_profile_requested() { :; }
+    agent_review_profile_request_is_visible() { return 0; }
+    agent_review_copilot_quota_write_cache 0 probe_requested asked 0 1
+    cmd_request o/r 7 $1" 2>&1
+}
+out="$(request_case '0')"
+assert_contains "a manual request is still skipped while a probe is open" "$out" "quota probe already requested today"
+assert_not_contains "a skipped manual request sends nothing" "$out" "PROFILE_REQUEST"
+out="$(request_case '0 1')"
+assert_not_contains "the loop's per-head ask is not skipped by an open probe" "$out" "quota probe already requested today"
+assert_contains "the per-head ask goes on to request the review" "$out" "PROFILE_REQUEST"
+assert_contains "the per-head ask reports the request it made" "$out" "Requested "
+# shellcheck disable=SC2016  # the needle is the literal source text of the call, with its unexpanded variables
+assert_contains "the loop asks with the per-head flag" "$(cat "${wait_script}")" 'cmd_request "${repo}" "${pr}" 0 1'
+
+printf '\n=== a head is waited on for its own time, not the owner-wide daily probe (#1113) ===\n'
+wait_case() {
+  timeout 30 bash -c "
+    set -uo pipefail
+    source '${wait_script}'
+    export AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE='${work_dir}/copilot.env'
+    rm -f '${work_dir}/copilot.env'
+    agent_review_use_agent() { :; }
+    agent_review_profile_review_complete_on_head() { return 1; }
+    $1" 2>&1
+}
+out="$(wait_case "agent_review_copilot_quota_write_cache 0 probe_expired unanswered 0 0
+  agent_review_loop_wait_expired=''
+  rc=0; cmd_loop_agent_response_seen o/r 7 deadbeef copilot '{}' || rc=\$?; echo rc=\$rc")"
+assert_contains "an expired daily probe is not an answer for a new head" "$out" "rc=1"
+out="$(wait_case "agent_review_loop_wait_expired='copilot'
+  rc=0; cmd_loop_agent_response_seen o/r 7 deadbeef copilot '{}' || rc=\$?; echo rc=\$rc")"
+assert_contains "a wait that ran out on this head is over" "$out" "rc=0"
+out="$(wait_case "agent_review_copilot_quota_write_cache 0 probe_requested asked 0 1
+  agent_review_loop_wait_add copilot deadbeef
+  agent_review_loop_wait_since[copilot]=\$(( \$(date +%s) - 10 ))
+  rc=0; cmd_loop_wait_expire_if_stale copilot || rc=\$?
+  echo rc=\$rc wait=[\${agent_review_loop_wait_agents}]")"
+assert_contains "a wait inside its time keeps going" "$out" "rc=1 wait=[copilot]"
+out="$(wait_case "agent_review_copilot_quota_write_cache 0 probe_requested asked 0 1
+  agent_review_loop_wait_add copilot deadbeef
+  agent_review_loop_wait_since[copilot]=\$(( \$(date +%s) - 1000 ))
+  rc=0; cmd_loop_wait_expire_if_stale copilot || rc=\$?
+  agent_review_copilot_quota_read_cache
+  echo rc=\$rc wait=[\${agent_review_loop_wait_agents}] expired=[\${agent_review_loop_wait_expired}] unanswered=\${agent_review_copilot_quota_unanswered_asks}")"
+assert_contains "a wait past its time ends" "$out" "rc=0 wait=[]"
+assert_contains "the agent is not waited for again on that head" "$out" "expired=[copilot]"
+assert_contains "the unanswered ask is counted once" "$out" "unanswered=1"
+out="$(wait_case "agent_review_loop_wait_add copilot deadbeef
+  agent_review_loop_wait_since[copilot]=\$(( \$(date +%s) - 1000 ))
+  agent_review_loop_wait_add copilot newhead
+  echo wait=[\${agent_review_loop_wait_agents}] since=[\${agent_review_loop_wait_since[copilot]:-}]")"
+assert_not_contains "a new head starts its own clock" "$out" "since=[]"
+out="$(wait_case "agent_review_copilot_quota_write_cache 0 probe_expired unanswered 0 0 '' '' '' 1
+  agent_review_quota_head_request_agent() { printf copilot; }
+  cmd_request() { printf 'ASKED %s\n' \"\$*\"; return 0; }
+  agent_review_graphql_pr_snapshot() { printf '{}'; }
+  agent_review_agent_signed_off_on_head() { return 1; }
+  cmd_loop_maybe_request_agents_on_head o/r 7 deadbeefcafe0123 ''
+  echo wait=[\${agent_review_loop_wait_agents}]")"
+assert_contains "a new head is asked although the daily probe expired" "$out" "ASKED o/r 7 0 1"
+assert_not_contains "the new head is not skipped as already reviewed" "$out" "already_reviewed_on_head"
+assert_contains "the asked reviewer is waited on" "$out" "wait=[copilot]"
+
+printf '\n=== an unanswered ask is counted once per head, and only for the asked reviewers (#1113) ===\n'
+out="$(wait_case "agent_review_copilot_quota_write_cache 0 probe_requested asked 0 1
+  agent_review_quota_note_unanswered_ask_for_agent copilot o/r#abc
+  agent_review_quota_note_unanswered_ask_for_agent copilot o/r#abc
+  agent_review_copilot_quota_read_cache
+  echo same-head=\${agent_review_copilot_quota_unanswered_asks}
+  agent_review_quota_note_unanswered_ask_for_agent copilot o/r#def
+  agent_review_copilot_quota_read_cache
+  echo other-head=\${agent_review_copilot_quota_unanswered_asks}")"
+assert_contains "a restarted loop does not count the same head twice" "$out" "same-head=1"
+assert_contains "another head counts on its own" "$out" "other-head=2"
+out="$(wait_case "agent_review_loop_wait_add coderabbit deadbeef
+  agent_review_loop_wait_since[coderabbit]=\$(( \$(date +%s) - 5000 ))
+  rc=0; cmd_loop_wait_expire_if_stale coderabbit || rc=\$?
+  echo rc=\$rc wait=[\${agent_review_loop_wait_agents}]")"
+assert_contains "a CodeRabbit wait never expires on the asked-reviewer clock" "$out" "rc=1 wait=[coderabbit]"
+
+printf '\n=== an expired wait falls through to the next reviewer on the same head (#1113) ===\n'
+out="$(wait_case "agent_review_quota_escalation_agent_ids() { printf 'copilot\nbugbot\n'; }
+  agent_review_agent_quota_exhausted_for_agent() { return 1; }
+  agent_review_agent_quota_unavailable_for_agent() { return 1; }
+  agent_review_loop_wait_expired=''
+  echo before=\$(agent_review_quota_head_request_agent)
+  agent_review_loop_wait_expired='copilot'
+  echo after=\$(agent_review_quota_head_request_agent)
+  agent_review_loop_wait_expired='copilot bugbot'
+  agent_review_quota_head_request_agent && echo some || echo none")"
+assert_contains "the first reviewer is picked before its wait runs out" "$out" "before=copilot"
+assert_contains "the next reviewer is picked once the first one's wait ran out" "$out" "after=bugbot"
+assert_contains "nobody is picked once every wait ran out" "$out" "none"
+out="$(wait_case "agent_review_loop_wait_add copilot deadbeef
+  agent_review_loop_wait_since[copilot]=\$(( \$(date +%s) - 1000 ))
+  agent_review_copilot_quota_note_unanswered_ask() { :; }
+  cmd_loop_maybe_request_agents_on_head() { echo ASKED-NEXT \$3; }
+  cmd_loop_refresh_waiting_agents o/r 7 deadbeef '{}'")"
+assert_contains "an expired wait asks the next reviewer on the same head" "$out" "ASKED-NEXT deadbeef"
+
+printf '\n=== an expired wait is not reopened by the outstanding-request tracker (#1113) ===\n'
+out="$(wait_case "agent_review_reviewers_is_enabled() { return 0; }
+  agent_review_profile_review_outstanding() { return 0; }
+  agent_review_loop_wait_reset_head deadbeef
+  agent_review_loop_wait_expired='copilot'
+  cmd_loop_track_outstanding_agent_reviews o/r 7 deadbeef '{}'
+  echo wait=[\${agent_review_loop_wait_agents}]")"
+assert_not_contains "a silent reviewer whose wait ran out is not waited on again" "$out" "wait=[copilot"
+
+printf '\n=== loop: nothing to wait on or ask ends the loop (#1113) ===\n'
+stop_case() {
+  timeout 30 bash -c "
+    set -uo pipefail
+    source '${wait_script}'
+    agent_review_quota_manual_request_agent() { return 1; }
+    agent_review_quota_fallback_skip_reasons() { printf 'copilot: probe expired'; }
+    agent_review_loop_set_stop() { printf 'STOP %s\n' \"\$1\"; }
+    $1" 2>&1
+}
+out="$(stop_case "AGENT_REVIEW_NO_REVIEWER_STOP_S=0; rc=0; cmd_loop_stop_when_no_reviewer o/r 7 deadbeef || rc=\$?; echo rc=\$rc")"
+assert_contains "a stop limit of 0 turns the stop off" "$out" "rc=1"
+out="$(stop_case "AGENT_REVIEW_NO_REVIEWER_STOP_S=120; rc=0; cmd_loop_stop_when_no_reviewer o/r 7 deadbeef || rc=\$?; echo rc=\$rc")"
+assert_contains "the first idle pass only starts the clock" "$out" "rc=1"
+assert_not_contains "no error is printed inside the grace" "$out" "NO_REVIEWER_AVAILABLE"
+out="$(stop_case "AGENT_REVIEW_NO_REVIEWER_STOP_S=120
+  agent_review_loop_no_reviewer_head=deadbeef
+  agent_review_loop_no_reviewer_since_epoch=\$(( \$(date +%s) - 300 ))
+  rc=0; cmd_loop_stop_when_no_reviewer o/r 7 deadbeef || rc=\$?; echo rc=\$rc")"
+assert_contains "the stop is recorded after the grace" "$out" "rc=0"
+assert_contains "the stop is one machine-parseable error line" "$out" "ERROR: NO_REVIEWER_AVAILABLE pr=#7 repo=o/r head=deadbee"
+assert_contains "the error names why each reviewer is out" "$out" 'reviewers="copilot: probe expired"'
+assert_contains "the stop code is NO_REVIEWER_AVAILABLE" "$out" "STOP NO_REVIEWER_AVAILABLE"
+assert_contains "with nothing to request by hand a human is asked" "$out" "ask a human to review it"
+out="$(stop_case "AGENT_REVIEW_NO_REVIEWER_STOP_S=120
+  agent_review_quota_manual_request_agent() { printf 'copilot'; }
+  agent_review_loop_no_reviewer_head=deadbeef
+  agent_review_loop_no_reviewer_since_epoch=\$(( \$(date +%s) - 300 ))
+  cmd_loop_stop_when_no_reviewer o/r 7 deadbeef || true")"
+assert_contains "a reviewer that can be asked by hand is named with its command" "$out" "AGENT_REVIEW_AGENT=copilot"
+out="$(stop_case "AGENT_REVIEW_NO_REVIEWER_STOP_S=120
+  agent_review_loop_no_reviewer_head=oldhead
+  agent_review_loop_no_reviewer_since_epoch=\$(( \$(date +%s) - 300 ))
+  rc=0; cmd_loop_stop_when_no_reviewer o/r 7 newhead || rc=\$?; echo rc=\$rc")"
+assert_contains "a new head restarts the clock" "$out" "rc=1"
+assert_contains "exit 17 is mapped to the NO_REVIEWER_AVAILABLE stop" \
+  "$(awk '/^    17\)/ {getline; print}' "${wait_script}")" "NO_REVIEWER_AVAILABLE"
+
+out="$(stop_case "AGENT_REVIEW_NO_REVIEWER_STOP_S=120
+  agent_review_quota_manual_request_agent() { return 2; }
+  agent_review_loop_no_reviewer_head=deadbeef
+  agent_review_loop_no_reviewer_since_epoch=\$(( \$(date +%s) - 300 ))
+  rc=0; cmd_loop_stop_when_no_reviewer o/r 7 deadbeef || rc=\$?; echo rc=\$rc since=\$agent_review_loop_no_reviewer_since_epoch")"
+assert_contains "a review that is already asked and coming is waited for" "$out" "rc=1 since=0"
+assert_not_contains "no stop is recorded for a review still coming" "$out" "NO_REVIEWER_AVAILABLE"
+out="$(stop_case "AGENT_REVIEW_NO_REVIEWER_STOP_S=120
+  agent_review_quota_manual_request_agent() { return 3; }
+  agent_review_loop_no_reviewer_head=deadbeef
+  agent_review_loop_no_reviewer_since_epoch=\$(( \$(date +%s) - 300 ))
+  rc=0; cmd_loop_stop_when_no_reviewer o/r 7 deadbeef || rc=\$?; echo rc=\$rc")"
+assert_contains "an unreadable request state is judged again later" "$out" "rc=1"
+assert_not_contains "no stop is recorded on an unreadable request state" "$out" "NO_REVIEWER_AVAILABLE"
+out="$(stop_case "AGENT_REVIEW_NO_REVIEWER_STOP_S=120
+  agent_review_loop_silent_alive=1
+  agent_review_loop_no_reviewer_head=deadbeef
+  agent_review_loop_no_reviewer_since_epoch=\$(( \$(date +%s) - 300 ))
+  rc=0; cmd_loop_stop_when_no_reviewer o/r 7 deadbeef || rc=\$?; echo rc=\$rc since=\$agent_review_loop_no_reviewer_since_epoch")"
+assert_contains "the silent sign-off wait is not cut short by the stop" "$out" "rc=1 since=0"
+out="$(stop_case "agent_review_loop_no_reviewer_since_epoch=500
+  agent_review_loop_no_reviewer_touched=0
+  cmd_loop_no_reviewer_pass_start; echo untouched=\$agent_review_loop_no_reviewer_since_epoch
+  agent_review_loop_no_reviewer_since_epoch=500
+  agent_review_loop_no_reviewer_touched=1
+  cmd_loop_no_reviewer_pass_start; echo touched=\$agent_review_loop_no_reviewer_since_epoch touchedflag=\$agent_review_loop_no_reviewer_touched")"
+assert_contains "a pass that skipped the check restarts the clock" "$out" "untouched=0"
+assert_contains "a pass that reached the check keeps the clock" "$out" "touched=500 touchedflag=0"
+loop_body="$(awk '/^cmd_loop\(\) \{/ {f=1} f {print} /^main\(\) \{/ {exit}' "${wait_script}")"
+assert_contains "the loop ends with exit 17 when the stop is recorded" \
+  "$(awk '/cmd_loop_stop_when_no_reviewer "\$\{repo\}"/ {getline; print}' <<<"${loop_body}")" "return 17"
+assert_contains "the loop restarts the clock when a reviewer is being waited on" \
+  "$(awk '/if agent_review_loop_wait_any; then/ {getline; print}' <<<"${loop_body}")" "agent_review_loop_no_reviewer_since_epoch=0"
+assert_contains "each pass starts by judging whether the idle state was interrupted" "$loop_body" "cmd_loop_no_reviewer_pass_start"
+
+printf '\n=== heartbeat: an empty wait set says nothing is waited for (#1113) ===\n'
+out="$(timeout 30 bash -c "source '${wait_script}'; agent_review_loop_wait_agents=''; cmd_loop_heartbeat 7 deadbeefcafe0123 0" 2>&1)"
+assert_contains "the heartbeat says nothing is being waited for" "$out" "nothing is being waited for"
+assert_not_contains "the heartbeat no longer reads as a normal wait on [none]" "$out" "waiting on [none]"
+out="$(timeout 30 bash -c "source '${wait_script}'; agent_review_loop_wait_agents='copilot'; cmd_loop_heartbeat 7 deadbeefcafe0123 0" 2>&1)"
+assert_contains "the heartbeat still names a reviewer that is waited on" "$out" "waiting on [copilot]"
+
+test_summary
