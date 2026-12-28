@@ -167,7 +167,7 @@ az group create --name rg-clu --location eastus
 cp deploy/azure/main.example.bicepparam deploy/azure/main.bicepparam
 "${EDITOR:-vi}" deploy/azure/main.bicepparam
 
-# 2. Preview, then deploy. A second stack in the same resource group needs its own namePrefix and --prefix; the deployment
+# 2. Preview, then deploy. The JSON configuration must set `target.name_prefix` (3 to 10 lowercase letters or digits). A second stack in the same resource group needs its own namePrefix and --prefix; the deployment
 #    name follows the prefix, so put-secret always finds the right vault.
 #    Preview, then deploy. The vault is created by this deploy, so a secret that a parameter names (smtpPasswordSecretName,
 #    auditLogTokenSecretName) cannot exist yet: leave those names empty now.
