@@ -18,11 +18,11 @@ Every commit of a pull request must show "Verified" on GitHub. `scripts/dev/chec
 
 ## Supported events for the `ci.yml` trigger rule
 
-`github-repo-lint` accepts a `ci.yml` whose `on:` lists only these events, so the ungated `signed-commits` job never runs on an event `actions/check-signed-commits` cannot handle: `pull_request`, `merge_group`, `push`, `schedule`, `workflow_call` and `workflow_dispatch`. Any other event, such as `pull_request_target`, makes the audit fail.
+`github-repo-lint` requires an unfiltered `pull_request` trigger (covering `opened`, `synchronize` and `reopened`, in block form, not `on: { ... }`) and allows only these events next to it, so the ungated `signed-commits` job never runs on an event `actions/check-signed-commits` cannot handle: `pull_request`, `merge_group`, `push`, `schedule`, `workflow_call` and `workflow_dispatch`. Any other event, such as `pull_request_target`, makes the audit fail.
 
 `workflow_call` is allowed because a reusable workflow runs in its caller's event context, where `github.event_name` is the caller's event. The audit cannot see the callers, so a caller must itself run on one of the supported events; any other caller event makes the job fail with `SIGNED_COMMITS_UNSUPPORTED_EVENT`.
 
-Adding an event to the list needs a reason in the commit message and a test in `tests/github-repo-lint-part-2.test`. A repository that cannot meet the rule at all records a reviewed opt-out in `.github/repo-lint-exceptions.yml` (check id `signed-commits-ci`, a required `reason` and an optional `review-by` date; see the README section on repository exceptions).
+Adding an event to the list needs a reason in the commit message and a test in `tests/github-repo-lint-part-2.test`. A repository that cannot meet the rule at all records a reviewed opt-out in `.github/repo-lint-exceptions.yml` (check id `signed-commits-ci`, a required `reason` and an optional `review-by` date; see the README section "Files-only mode and exceptions (#912)").
 
 ## Run the main checkout's merge-stack
 
