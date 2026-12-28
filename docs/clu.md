@@ -172,15 +172,21 @@ cp deploy/azure/main.example.bicepparam deploy/azure/main.bicepparam
 #    Preview, then deploy. The vault is created by this deploy, so a secret that a parameter names (smtpPasswordSecretName,
 #    auditLogTokenSecretName) cannot exist yet: leave those names empty now.
 # 2b. Or deploy from the same JSON configuration as podman (target.type "azure", for example etc/clu/brk-labs.example.json).
-#    `clu-config bicepparam` turns it into the Bicep parameters (a temporary file, mode 600, removed afterwards): the resource
-#    group, name prefix, schedules, repository scope, mail relay and jobs all come from the file, and a -g, -p or --prefix
-#    that disagrees with it is refused. What Azure cannot express (job args, a secret that is not in Key Vault, secret-audit
-#    off the App) is refused too. The first deploy needs --bootstrap, because the secrets the file names cannot exist before
-#    the vault does; put them with put-secret, then run again without it.
-scripts/clu-azure-deploy what-if -c etc/clu/brk-labs.json --bootstrap
-scripts/clu-azure-deploy apply   -c etc/clu/brk-labs.json --bootstrap
+#    `clu-config bicepparam` turns it into the Bicep parameters (a private temporary directory, removed afterwards): the
+#    resource group, name prefix, schedules, repository scope, mail relay (host, port, TLS mode, user, the From label) and
+#    jobs all come from the file, and a -g, -p or --prefix that disagrees with it is refused. What the template cannot
+#    express is refused too: job args, a secret that is not in Key Vault, secret-audit off the App, and audit-log-digest or
+#    github-repo-lint set to enabled false (the template always deploys those two). The vault is the one this deploy
+#    creates, so the file's vault_uri must name it (its keyVaultUri output; the template ignores any other), and the images
+#    are the template's defaults until a parameters file pins them. The first deploy needs --bootstrap, because the secrets
+#    the file names cannot exist before the vault does, and --operator with your object id, because Owner and Contributor
+#    have no Key Vault data access under RBAC. Then put the secrets and deploy again without --bootstrap.
+scripts/clu-azure-deploy what-if -c etc/clu/brk-labs.json --bootstrap --operator "$(az ad signed-in-user show --query id -o tsv)"
+scripts/clu-azure-deploy apply   -c etc/clu/brk-labs.json --bootstrap --operator "$(az ad signed-in-user show --query id -o tsv)"
+scripts/clu-azure-deploy put-secret -g rg-clu-brk-labs --prefix clulabs github-app-private-key /path/to/downloaded-app-key.pem
 scripts/clu-azure-deploy put-secret -g rg-clu-brk-labs --prefix clulabs smtp-password /path/to/smtp-password.txt
-scripts/clu-azure-deploy apply   -c etc/clu/brk-labs.json
+scripts/clu-azure-deploy put-secret -g rg-clu-brk-labs --prefix clulabs audit-log-token /path/to/audit-log-token.txt
+scripts/clu-azure-deploy apply   -c etc/clu/brk-labs.json --operator "$(az ad signed-in-user show --query id -o tsv)"
 
 scripts/clu-azure-deploy what-if -g rg-clu -p deploy/azure/main.bicepparam
 scripts/clu-azure-deploy apply   -g rg-clu -p deploy/azure/main.bicepparam

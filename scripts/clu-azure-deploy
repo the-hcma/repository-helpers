@@ -24,6 +24,8 @@
 #   --bootstrap               With --config, deploy the first time: the Key Vault is created by the deploy, so the
 #                             secrets the configuration names cannot exist yet and their parameters are left empty.
 #                             Put the secrets with put-secret, then run again without --bootstrap.
+#   --operator OBJECT_ID      With --config, the object id that gets Key Vault Secrets Officer (az ad signed-in-user show
+#                             --query id -o tsv), so put-secret works; the configuration has no field for it.
 #   --prefix PREFIX           Resource name prefix used at deploy time (default clu).
 #   -h, --help                Show this help.
 #
@@ -34,8 +36,8 @@ set -euo pipefail
 script_dir="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
 readonly script_dir
 readonly template="${script_dir}/../deploy/azure/main.bicep"
-# The generated parameters file of --config, removed when the script exits (a global: an EXIT trap cannot see a local).
-cleanup_params=''
+# The temporary directory holding the generated parameters of --config, removed when the script exits (a global: an EXIT trap cannot see a local).
+cleanup_dir=''
 readonly az_timeout="${CLU_AZ_TIMEOUT:-900}"
 
 # shellcheck disable=SC1091  # sibling lib resolved at runtime
@@ -51,31 +53,37 @@ az_run() {
   runner_exec_stdout "az ${1:-} ${2:-}" --timeout "$az_timeout" -- az "$@"
 }
 
+# tool_run <command> [args...]: a helper tool (python3, jq, mktemp, sed) through the shared runner, with a time limit.
+tool_run() {
+  runner_exec_stdout "${1} ${2:-}" --timeout 60 -- "$@"
+}
+
 # config_params <config> <-g value> <--prefix value>: validate the configuration, write its Bicep parameters to a private
-# temporary file and print three lines: that file, the resource group and the name prefix of the configuration. A -g or
-# --prefix that names something else than the configuration is refused, never overridden.
+# temporary directory (the file keeps the .bicepparam extension, which is how az recognises it) and print four lines:
+# that directory, the parameters file, the resource group and the name prefix of the configuration. A -g or --prefix
+# that was given and names something else than the configuration is refused, never overridden (an empty value was not given).
 config_params() {
   local -r config="$1" given_rg="$2" given_prefix="$3"
-  local out cfg_rg cfg_prefix
+  local dir cfg_rg cfg_prefix
   command -v python3 >/dev/null 2>&1 || die 'python3 is required for --config'
   command -v jq >/dev/null 2>&1 || die 'jq is required for --config'
   [[ -f "$config" ]] || die "configuration not found: ${config}"
-  out="$(mktemp "${TMPDIR:-/tmp}/clu-azure-params.XXXXXX")" || die 'cannot create a temporary parameters file'
-  if ! python3 "${script_dir}/clu-config" bicepparam "$config" --out "$out"; then
-    rm -f -- "$out"
+  dir="$(tool_run mktemp --directory "${TMPDIR:-/tmp}/clu-azure-params.XXXXXX")" || die 'cannot create a temporary directory'
+  if ! tool_run python3 "${script_dir}/clu-config" bicepparam "$config" --out "${dir}/params.bicepparam" --template "$template"; then
+    rm -rf -- "$dir"
     return 1
   fi
-  cfg_rg="$(jq -r '.target.resource_group' "$config")"
-  cfg_prefix="$(jq -r '.target.name_prefix // "clu"' "$config")"
+  cfg_rg="$(tool_run jq -r '.target.resource_group' "$config")"
+  cfg_prefix="$(tool_run jq -r '.target.name_prefix // "clu"' "$config")"
   if [[ -n "$given_rg" && "$given_rg" != "$cfg_rg" ]]; then
-    rm -f -- "$out"
+    rm -rf -- "$dir"
     die "-g ${given_rg} differs from the resource group of ${config} (${cfg_rg}): fix the file, not the command line"
   fi
-  if [[ "$given_prefix" != clu && "$given_prefix" != "$cfg_prefix" ]]; then
-    rm -f -- "$out"
+  if [[ -n "$given_prefix" && "$given_prefix" != "$cfg_prefix" ]]; then
+    rm -rf -- "$dir"
     die "--prefix ${given_prefix} differs from the name prefix of ${config} (${cfg_prefix}): fix the file, not the command line"
   fi
-  printf '%s\n%s\n%s\n' "$out" "$cfg_rg" "$cfg_prefix"
+  printf '%s\n%s\n%s\n%s\n' "$dir" "${dir}/params.bicepparam" "$cfg_rg" "$cfg_prefix"
 }
 
 usage() {
@@ -84,7 +92,7 @@ usage() {
 
 main() {
   local cmd='what-if'
-  local rg='' params='' name='' prefix='clu' config='' generated='' bootstrap=0
+  local rg='' params='' name='' prefix='' config='' generated='' bootstrap=0 operator=''
   local -a positional=()
   local vault file_prefix='' line
 
@@ -98,6 +106,7 @@ main() {
       -p | --params) params="${2:?$1 needs a value}"; shift 2 ;;
       -c | --config) config="${2:?$1 needs a value}"; shift 2 ;;
       --bootstrap) bootstrap=1; shift ;;
+      --operator) operator="${2:?$1 needs a value}"; shift 2 ;;
       -n | --name) name="${2:?$1 needs a value}"; shift 2 ;;
       --prefix) prefix="${2:?$1 needs a value}"; shift 2 ;;
       -h | --help) usage; return 0 ;;
@@ -106,19 +115,25 @@ main() {
     esac
   done
   [[ "$bootstrap" -eq 0 || -n "$config" ]] || die '--bootstrap needs --config'
+  [[ -z "$operator" || -n "$config" ]] || die '--operator needs --config (a parameters file sets operatorObjectId itself)'
+  [[ -z "$operator" || "$operator" =~ ^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$ ]] || die '--operator wants an object id (a UUID)'
   if [[ -n "$config" ]]; then
     [[ "$cmd" == what-if || "$cmd" == apply ]] || die "--config applies to what-if and apply only"
     [[ -z "$params" ]] || die '--config replaces -p: give one of them'
     generated="$(config_params "$config" "$rg" "$prefix")" || return 1
-    params="${generated%%$'\n'*}"
-    rg="$(sed -n 2p <<<"$generated")"
-    prefix="$(sed -n 3p <<<"$generated")"
-    cleanup_params="$params"
+    cleanup_dir="$(sed -n 1p <<<"$generated")"
+    trap 'rm -rf -- "$cleanup_dir"' EXIT
+    params="$(sed -n 2p <<<"$generated")"
+    rg="$(sed -n 3p <<<"$generated")"
+    prefix="$(sed -n 4p <<<"$generated")"
     if [[ "$bootstrap" -eq 1 ]]; then
-      sed -i -E "s/^(param (smtpPasswordSecretName|auditLogTokenSecretName|depUpdaterSigningKeySecretName)) = '.*'$/\\1 = ''/" "$params"
+      tool_run sed -i -E "s/^(param (smtpPasswordSecretName|auditLogTokenSecretName|depUpdaterSigningKeySecretName)) = '.*'$/\\1 = ''/" "$params"
     fi
-    trap 'rm -f -- "$cleanup_params"' EXIT
+    if [[ -n "$operator" ]]; then
+      printf "param operatorObjectId = '%s'\n" "$operator" >>"$params"
+    fi
   fi
+  [[ -n "$prefix" ]] || prefix='clu'
   [[ -n "$rg" ]] || die 'a resource group is required (-g RG)'
   [[ -n "$name" ]] || name="$prefix"
   # --prefix is the one authority for names; a parameters file that names another prefix is refused, not overridden.
