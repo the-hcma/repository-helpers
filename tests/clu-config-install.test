@@ -72,7 +72,7 @@ assert_contains 'secrets are systemd credentials' "$out" 'LoadCredentialEncrypte
 assert_contains 'a credential is mounted read-only from the credentials directory' "$out" '--volume %d/app-key:/run/secrets/github-app-private-key:ro'
 assert_not_contains 'a credential is not relabelled (:z)' "$out" 'github-app-private-key:ro,z'
 assert_contains 'the schedule comes from the configuration' "$out" 'OnCalendar=*-*-* 11:00:00 UTC'
-assert_not_contains 'a disabled job gets no unit' "$out" 'clu-the-hcma-secret-audit'
+assert_not_contains 'a disabled job gets no unit' "$out" 'clu-the-hcma-dep-updater'
 assert_not_contains 'no secret value is in the units' "$out" 'BEGIN'
 
 rc=0
@@ -164,6 +164,73 @@ digest_unit="$(printf '%s\n' "$out" | awk '/^# .*audit-log-digest.service/{f=1} 
 lint_unit="$(printf '%s\n' "$out" | awk '/^# .*github-repo-lint.service/{f=1} f' | sed '/timer/q')"
 assert_contains 'the audit-log token credential is loaded for the digest' "$digest_unit" 'audit-log-token'
 assert_not_contains 'the audit-log token credential is not loaded for another job' "$lint_unit" 'audit-log-token'
+
+printf '\n=== setup-clu-podman --config: dep-updater on the full image with its own signing key ===\n'
+jq --sort-keys '.jobs["dep-updater"] |= (.enabled = true | .image = "full" | .git_user_name = "Clu Bot" | .git_user_email = "clu@example.com" | .signing_key = {"source":"systemd-creds","name":"clu-signing-key","file":"/var/lib/clu/signing.cred"})' "$tron" >"${tmp}/dep-on.json"
+out="$("$setup_podman" --config "${tmp}/dep-on.json" --no-host-guard --print 2>&1)"
+dep_unit="$(printf '%s\n' "$out" | awk '/^# .*dep-updater.service/{f=1} /^# .*dep-updater.timer/{f=0} f')"
+lint_unit="$(printf '%s\n' "$out" | awk '/^# .*github-repo-lint.service/{f=1} /^# .*github-repo-lint.timer/{f=0} f')"
+assert_contains 'dep-updater runs on the full image' "$dep_unit" 'clu-full:latest dep-updater'
+assert_not_contains 'another job keeps the light image' "$lint_unit" '-full'
+assert_contains 'dep-updater loads the signing key credential' "$dep_unit" 'LoadCredentialEncrypted=clu-signing-key:/var/lib/clu/signing.cred'
+assert_contains 'dep-updater points git at the mounted key' "$dep_unit" 'CLU_GIT_SIGNING_KEY_FILE=/run/secrets/clu-git-signing-key'
+assert_not_contains 'no other job receives the signing key' "$lint_unit" 'signing'
+assert_contains 'dep-updater keeps its long run budget' "$dep_unit" 'TimeoutStartSec=4h 30min'
+
+printf '\n=== setup-clu-podman --config: secret-audit runs daily under the App ===\n'
+out="$("$setup_podman" --config "$tron" --no-host-guard --print 2>&1)"
+audit_timer="$(printf '%s\n' "$out" | awk '/^# .*secret-audit.timer/{f=1} f' | sed '/^# .*dep-updater/q')"
+assert_contains 'the secret-audit timer fires every day' "$audit_timer" 'OnCalendar=*-*-* 05:00:00 UTC'
+python3 -I "${repo_dir}/scripts/clu-config" render "$tron" --out "${tmp}/audit-on.env" >/dev/null 2>&1
+assert_contains 'secret-audit runs under the App identity' "$(<"${tmp}/audit-on.env")" 'GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT=local'
+assert_contains 'the shipped sample installs the secret-audit unit' "$out" 'clu-the-hcma-secret-audit.service'
+
+printf '\n=== setup-clu-podman: the full image reference ===\n'
+for pair in 'ghcr.io/o/clu:latest|ghcr.io/o/clu-full:latest' 'ghcr.io/o/clu:v1|ghcr.io/o/clu-full:v1' 'host:5000/clu|host:5000/clu-full:latest' 'clu|clu-full:latest' 'ghcr.io/o/clu-full:latest|ghcr.io/o/clu-full:latest' 'ghcr.io/o/clu-full:v1|ghcr.io/o/clu-full:v1'; do
+  got="$(bash -c 'source <(sed -n "/^full_image_ref() {/,/^}/p" "$1"); die() { printf "%s\n" "$*"; exit 1; }; full_image_ref "$2"' _ "$setup_podman" "${pair%%|*}")"
+  if [[ "$got" == "${pair##*|}" ]]; then pass_case "the image ${pair%%|*} becomes ${pair##*|}"; else fail_case "the image ${pair%%|*} became ${got}"; fi
+done
+rc=0
+got="$(bash -c 'source <(sed -n "/^full_image_ref() {/,/^}/p" "$1"); die() { printf "%s\n" "$*"; exit 1; }; full_image_ref "$2"' _ "$setup_podman" 'ghcr.io/o/clu@sha256:abc' 2>&1)" || rc=$?
+assert_exit_nonzero 'a digest reference has no full variant' "$got" "$rc"
+
+printf '\n=== setup-clu-podman --config: a digest image is refused before any unit is written ===\n'
+mkdir -p "${tmp}/dhome" "${tmp}/dunits" "${tmp}/dstate"
+jq --sort-keys --arg state "${tmp}/dstate" '.state_dir = $state' "${tmp}/dep-on.json" >"${tmp}/dep-digest.json"
+rc=0
+mkdir -p "${tmp}/dbin"
+printf '#!/usr/bin/env bash\nexit 0\n' >"${tmp}/dbin/podman"
+cat >"${tmp}/dbin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf 'systemctl must not run\n' >>"${DSYSTEMCTL_LOG}"
+exit 0
+STUB
+cat >"${tmp}/dbin/loginctl" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == show-user ]]; then printf 'yes\n'; fi
+STUB
+chmod +x "${tmp}/dbin/podman" "${tmp}/dbin/systemctl" "${tmp}/dbin/loginctl"
+out="$(HOME="${tmp}/dhome" PATH="${tmp}/dbin:${PATH}" DSYSTEMCTL_LOG="${tmp}/dsystemctl.log" CLU_UNIT_DIR="${tmp}/dunits" "$setup_podman" --config "${tmp}/dep-digest.json" --image 'ghcr.io/o/clu@sha256:abc' --no-host-guard 2>&1)" || rc=$?
+assert_exit_nonzero 'a digest image with dep-updater enabled' "$out" "$rc"
+assert_contains 'the refusal names the full image requirement' "$out" 'needs the full image'
+written="$(find "${tmp}/dunits" -type f | wc -l | tr -d ' ')"
+if [[ "$written" == 0 ]]; then pass_case 'the refused install wrote no unit'; else fail_case "units written before the refusal: ${written}"; fi
+env_written="$(find "${tmp}/dhome" -name 'clu-*.env' 2>/dev/null | wc -l | tr -d ' ')"
+if [[ "$env_written" == 0 ]]; then pass_case 'the refused install wrote no env file'; else fail_case "env files written before the refusal: ${env_written}"; fi
+if [[ ! -e "${tmp}/dsystemctl.log" ]]; then pass_case 'the refused install ran no systemctl command'; else fail_case 'systemctl ran before the refusal'; fi
+
+printf '\n=== setup-clu-podman --config: a pinned digest does not block --status or --uninstall ===\n'
+for flag in --status --uninstall; do
+  rc=0
+  out="$(HOME="${tmp}/dhome" PATH="${tmp}/dbin:${PATH}" DSYSTEMCTL_LOG="${tmp}/dsystemctl2.log" CLU_UNIT_DIR="${tmp}/dunits" "$setup_podman" --config "${tmp}/dep-digest.json" --image 'ghcr.io/o/clu@sha256:abc' --no-host-guard "$flag" 2>&1)" || rc=$?
+  assert_not_contains "${flag} with a digest image is not refused for the image" "$out" 'needs the full image'
+done
+
+printf '\n=== setup-clu-podman --config: the signing key comes from the configuration only ===\n'
+rc=0
+out="$("$setup_podman" --config "${tmp}/dep-on.json" --signing-key-file "${tmp}/pw" --no-host-guard --print 2>&1)" || rc=$?
+assert_exit_nonzero '--signing-key-file together with --config' "$out" "$rc"
+assert_contains 'the refusal names the flag' "$out" '--signing-key-file'
 
 printf '\n=== setup-clu-podman --config: install with stubbed systemd and podman ===\n'
 mkdir -p "${tmp}/ihome/.config" "${tmp}/istate" "${tmp}/iunits" "${tmp}/ibin"

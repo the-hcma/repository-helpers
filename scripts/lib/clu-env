@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Env-file rendering of clu-config: the podman --env-file lines and the secret files a configuration names."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+
+
+def secret_mount(env_name: str) -> str:
+    """Where a secret file is mounted inside the container (the env file carries this, never the host path)."""
+    return "/run/secrets/" + env_name.removesuffix("_FILE").lower().replace("_", "-")
+
+
+def _secret_env(name: str, ref: dict[str, Any]) -> tuple[str, str] | None:
+    """The host file behind a secret reference, or None when the secret is not a host file."""
+    if ref["source"] == "local":
+        return name, ref["path"]
+    if ref["source"] == "systemd-creds":
+        return name, ref["file"]
+    return None
+
+
+def _scope_lines(config: dict[str, Any]) -> list[str]:
+    lines = [
+        f"CLU_INSTANCE={config['instance']}",
+        f"CLU_ORG={config['org']}",
+        f"CLU_INCLUDE_PRIVATE={'1' if config.get('include_private') else '0'}",
+    ]
+    if config.get("include_repos"):
+        lines.append(f"CLU_INCLUDE_REPOS={','.join(config['include_repos'])}")
+    if config.get("exclude_repos"):
+        lines.append(f"CLU_EXCLUDE_REPOS={','.join(config['exclude_repos'])}")
+    return lines
+
+
+def _mail_lines(config: dict[str, Any]) -> list[str]:
+    mail = config["mail"]
+    lines = [
+        f"DEP_UPDATER_SMTP_HOST={mail['smtp_host']}",
+        f"DEP_UPDATER_SMTP_PORT={int(mail['smtp_port'])}",
+        f"DEP_UPDATER_REPORT_FROM={mail['from']}",
+        f"DEP_UPDATER_REPORT_TO={','.join(mail['to'])}",
+        f"REPOSITORY_HELPERS_EMAIL_HOST={mail.get('display_host', config['instance'])}",
+    ]
+    if "smtp_tls" in mail:
+        lines.append(f"DEP_UPDATER_SMTP_TLS={mail['smtp_tls']}")
+    if "smtp_user" in mail:
+        lines.append(f"DEP_UPDATER_SMTP_USER={mail['smtp_user']}")
+    return lines
+
+
+def _app_lines(config: dict[str, Any]) -> list[str]:
+    """GITHUB_APP_SECRET_SOURCE_<JOB> for each enabled job: `local` when it uses the App (use_app, default true except secret-audit, which runs under the App only when asked for), and
+    empty when it opts out, which keeps that job on the operator login whatever the shared source says."""
+    return [
+        "GITHUB_APP_SECRET_SOURCE_" + name.upper().replace("-", "_") + "=" + ("local" if job.get("use_app", name != "secret-audit") else "")
+        for name, job in sorted(config["jobs"].items())
+        if job["enabled"]
+    ]
+
+
+def _signing_lines(config: dict[str, Any]) -> list[str]:
+    """The committer identity dep-updater signs as (not secret; the key itself is a mounted credential)."""
+    job = config["jobs"].get("dep-updater", {})
+    if not job.get("enabled"):
+        return []
+    return [f"CLU_GIT_USER_NAME={job['git_user_name']}", f"CLU_GIT_USER_EMAIL={job['git_user_email']}"]
+
+
+def _args_lines(config: dict[str, Any]) -> list[str]:
+    """CLU_ARGS_<JOB>: each flag then its value as separate words (the entrypoint splits on spaces, as the jobs read them)."""
+    lines = []
+    for name, job in sorted(config["jobs"].items()):
+        words = [word for a in job.get("args", []) for word in (a["flag"], a.get("value", "")) if word]
+        if words:
+            lines.append("CLU_ARGS_" + name.upper().replace("-", "_") + "=" + " ".join(words))
+    return lines
+
+
+def signing_ref(config: dict[str, Any]) -> dict[str, Any] | None:
+    """The commit-signing key of dep-updater, when that job is enabled (the only job that signs commits)."""
+    job = config["jobs"].get("dep-updater", {})
+    return job.get("signing_key") if job.get("enabled") else None
+
+
+def secret_candidates(config: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """The (ENV_NAME, reference) pairs of every secret the configuration names."""
+    found = [("GITHUB_APP_PRIVATE_KEY_FILE", config["app"]["key"])]
+    if "smtp_password" in config["mail"]:
+        found.append(("DEP_UPDATER_SMTP_PASSWORD_FILE", config["mail"]["smtp_password"]))
+    if "audit_log_token" in config:
+        found.append(("AUDIT_LOG_DIGEST_TOKEN_FILE", config["audit_log_token"]))
+    if signing_ref(config):
+        found.append(("CLU_GIT_SIGNING_KEY_FILE", signing_ref(config)))
+    return found
+
+
+def render_env(config: dict[str, Any]) -> tuple[list[str], list[tuple[str, str]]]:
+    """Return the env-file lines and the (ENV_NAME, host file) secret list. No secret value is read."""
+    lines = _scope_lines(config) + _mail_lines(config) + [
+        f"GITHUB_APP_ID={int(config['app']['app_id'])}",
+        f"GITHUB_APP_INSTALLATION_ID={int(config['app']['installation_id'])}",
+        "GITHUB_APP_SECRET_SOURCE=local",
+    ] + _app_lines(config) + _args_lines(config) + _signing_lines(config)
+    secrets = []
+    for env_name, ref in secret_candidates(config):
+        found = _secret_env(env_name, ref)
+        if found:
+            secrets.append(found)
+            if env_name != "CLU_GIT_SIGNING_KEY_FILE":  # the installer sets it on the dep-updater unit alone
+                lines.append(f"{env_name}={secret_mount(env_name)}")
+    return lines, secrets
+
+
+def atomic_write(path: Path, text: str) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise

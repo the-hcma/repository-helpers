@@ -25,17 +25,16 @@ import importlib.machinery
 import importlib.util
 import json
 import os
-import re
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
 
-def _load_validator() -> Any:
+def _load_lib(name: str) -> Any:
     sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
-    path = str(Path(__file__).resolve().parent / "lib" / "clu-jsonschema")
-    spec = importlib.util.spec_from_loader("clu_jsonschema", importlib.machinery.SourceFileLoader("clu_jsonschema", path))
+    path = str(Path(__file__).resolve().parent / "lib" / name)
+    spec = importlib.util.spec_from_loader(name.replace("-", "_"), importlib.machinery.SourceFileLoader(name.replace("-", "_"), path))
     if spec is None or spec.loader is None:
         raise ImportError(path)
     module = importlib.util.module_from_spec(spec)
@@ -43,163 +42,15 @@ def _load_validator() -> Any:
     return module
 
 
-_VALIDATOR = _load_validator()
-validate = _VALIDATOR.validate
+validate = _load_lib("clu-jsonschema").validate
+_ENV = _load_lib("clu-env")
+render_env = _ENV.render_env
+_RULES = _load_lib("clu-rules")
+extra_rules = _RULES.extra_rules
+_PLAN = _load_lib("clu-plan")
+_PLAN_LINES = _load_lib("clu-plan-lines")
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "clu.schema.json"
-
-# Flags a configuration may pass to a job. A new flag is a code change on purpose.
-# Each flag maps to the pattern its value must match, so a flag always has the one value it needs and a value can
-# never be read as another flag.
-ARG_ALLOWLIST: dict[str, dict[str, str]] = {
-    "audit-log-digest": {"--window-hours": r"[1-9][0-9]{0,3}"},
-    "dep-updater": {},
-    "github-repo-lint": {},
-    "secret-audit": {},
-}
-SORTED_LISTS = ("include_repos", "exclude_repos", "mail.to")
-
-def _walk_sorted(value: Any, path: str) -> list[str]:
-    errors: list[str] = []
-    if isinstance(value, dict):
-        keys = list(value)
-        if keys != sorted(keys):
-            errors.append(f"{path}: keys are not sorted (expected {sorted(keys)})")
-        for key, item in value.items():
-            errors += _walk_sorted(item, f"{path}.{key}")
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            errors += _walk_sorted(item, f"{path}[{index}]")
-    return errors
-
-
-def _lookup(config: dict[str, Any], dotted: str) -> Any:
-    node: Any = config
-    for part in dotted.split("."):
-        if not isinstance(node, dict) or part not in node:
-            return None
-        node = node[part]
-    return node
-
-
-def _check_args(config: dict[str, Any]) -> list[str]:
-    errors: list[str] = []
-    for name, job in config.get("jobs", {}).items():
-        allowed = ARG_ALLOWLIST.get(name, {})
-        seen: set[str] = set()
-        for arg in job.get("args", []):
-            flag = arg["flag"]
-            where = f"$.jobs.{name}.args"
-            if flag not in allowed:
-                errors.append(f"{where}: '{flag}' is not an allowed flag for this job")
-            elif flag in seen:
-                errors.append(f"{where}: '{flag}' is given twice")
-            elif not re.fullmatch(allowed[flag], arg.get("value", "")):
-                errors.append(f"{where}: '{flag}' needs a value matching {allowed[flag]}")
-            seen.add(flag)
-    return errors
-
-
-def _check_podman_secrets(config: dict[str, Any]) -> list[str]:
-    """A podman instance reads every secret from a file on the host; Key Vault belongs to the Azure target."""
-    if config["target"]["type"] != "podman":
-        return []
-    refs = {"app.key": config["app"]["key"], "mail.smtp_password": config["mail"].get("smtp_password"),
-            "audit_log_token": config.get("audit_log_token")}
-    errors = [f"$.{where}: source '{ref['source']}' is not available on a podman target" for where, ref in refs.items()
-              if ref and ref["source"] == "azure-keyvault"]
-    seen: dict[str, str] = {}
-    for where, ref in refs.items():
-        name = ref.get("name") if ref else None
-        if name and name in seen:
-            errors.append(f"$.{where}: credential name '{name}' is already used by {seen[name]}")
-        elif name:
-            seen[name] = where
-    return errors
-
-
-_CRON_BOUNDS = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
-_CRON_MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
-_CRON_DAYS = "sun mon tue wed thu fri sat".split()
-
-
-def _cron_number(token: str, names: list[str], offset: int) -> int | None:
-    if token.isdigit() and len(token) <= 6:
-        return int(token)
-    low = token.lower()
-    return names.index(low) + offset if low in names else None
-
-
-def _check_cron_field(field: str, bounds: tuple[int, int], names: list[str], offset: int) -> bool:
-    low, high = bounds
-    for item in field.split(","):
-        base, slash, step = item.partition("/")
-        if slash and (not step.isdigit() or len(step) > 6 or int(step) < 1):
-            return False
-        if base == "*":
-            continue
-        parts = base.split("-")
-        numbers = [_cron_number(part, names, offset) for part in parts]
-        if len(parts) > 2 or any(n is None or not low <= n <= high for n in numbers):
-            return False
-        if len(numbers) == 2 and numbers[0] > numbers[1]:  # type: ignore[operator]
-            return False
-    return True
-
-
-def _check_cron(config: dict[str, Any]) -> list[str]:
-    """Field bounds, ranges and steps of each job's cron (the schema pattern checks only its shape)."""
-    errors = []
-    for name, job in config["jobs"].items():
-        fields = job.get("schedule", "").split()
-        if len(fields) != 5:
-            continue
-        names = [[], [], [], _CRON_MONTHS, _CRON_DAYS]
-        offsets = [0, 0, 0, 1, 0]
-        if not all(_check_cron_field(f, b, n, o) for f, b, n, o in zip(fields, _CRON_BOUNDS, names, offsets)):
-            errors.append(f"$.jobs.{name}.schedule: a field is out of range or malformed")
-    return errors
-
-
-def _check_podman_app(config: dict[str, Any]) -> list[str]:
-    """The podman service has no alternate GitHub login, so an enabled job must run under the App."""
-    if config["target"]["type"] != "podman":
-        return []
-    return [
-        f"$.jobs.{name}.use_app: must be true for an enabled job on a podman target (no other GitHub credential)"
-        for name, job in config["jobs"].items()
-        if job["enabled"] and not job.get("use_app", name != "secret-audit")
-    ]
-
-
-def _check_podman_images(config: dict[str, Any]) -> list[str]:
-    """The installer runs one image for every job (--image), so a per-job image has no effect on a podman target."""
-    if config["target"]["type"] != "podman":
-        return []
-    return [f"$.jobs.{name}.image: not supported on a podman target (the installer's --image applies to every job)"
-            for name, job in config["jobs"].items() if "image" in job and name != "dep-updater"]
-
-
-def _check_mail_host(config: dict[str, Any]) -> list[str]:
-    """The image has no mail agent, so a relay on the loopback (any spelling of it) can never deliver."""
-    host = config["mail"]["smtp_host"].lower().rstrip(".")
-    if host in {"::1", "localhost", "localhost.localdomain"} or host.endswith(".localhost") or host.startswith("127."):
-        return ["$.mail.smtp_host: a loopback relay cannot deliver (the image has no mail agent)"]
-    return []
-
-
-def extra_rules(config: dict[str, Any]) -> list[str]:
-    """Rules beyond the schema: sorted keys and lists, per-job argument allowlists, secret sources per target."""
-    errors = _walk_sorted(config, "$")
-    for dotted in SORTED_LISTS:
-        items = _lookup(config, dotted)
-        if isinstance(items, list) and items != sorted(items):
-            errors.append(f"$.{dotted}: list is not sorted (expected {sorted(items)})")
-    rules = (_check_args, _check_cron, _check_podman_app, _check_podman_secrets, _check_podman_images, _check_mail_host)
-    for rule in rules:
-        errors += rule(config)
-    return errors
-
 
 def load_config(path: Path) -> tuple[dict[str, Any] | None, list[str]]:
     try:
@@ -219,203 +70,6 @@ def load_config(path: Path) -> tuple[dict[str, Any] | None, list[str]]:
     if not errors:
         errors = extra_rules(config)
     return (config if not errors else None), errors
-
-
-def secret_mount(env_name: str) -> str:
-    """Where a secret file is mounted inside the container (the env file carries this, never the host path)."""
-    return "/run/secrets/" + env_name.removesuffix("_FILE").lower().replace("_", "-")
-
-
-def _secret_env(name: str, ref: dict[str, Any]) -> tuple[str, str] | None:
-    """The host file behind a secret reference, or None when the secret is not a host file."""
-    if ref["source"] == "local":
-        return name, ref["path"]
-    if ref["source"] == "systemd-creds":
-        return name, ref["file"]
-    return None
-
-
-def _scope_lines(config: dict[str, Any]) -> list[str]:
-    lines = [
-        f"CLU_INSTANCE={config['instance']}",
-        f"CLU_ORG={config['org']}",
-        f"CLU_INCLUDE_PRIVATE={'1' if config.get('include_private') else '0'}",
-    ]
-    if config.get("include_repos"):
-        lines.append(f"CLU_INCLUDE_REPOS={','.join(config['include_repos'])}")
-    if config.get("exclude_repos"):
-        lines.append(f"CLU_EXCLUDE_REPOS={','.join(config['exclude_repos'])}")
-    return lines
-
-
-def _mail_lines(config: dict[str, Any]) -> list[str]:
-    mail = config["mail"]
-    lines = [
-        f"DEP_UPDATER_SMTP_HOST={mail['smtp_host']}",
-        f"DEP_UPDATER_SMTP_PORT={int(mail['smtp_port'])}",
-        f"DEP_UPDATER_REPORT_FROM={mail['from']}",
-        f"DEP_UPDATER_REPORT_TO={','.join(mail['to'])}",
-        f"REPOSITORY_HELPERS_EMAIL_HOST={mail.get('display_host', config['instance'])}",
-    ]
-    if "smtp_tls" in mail:
-        lines.append(f"DEP_UPDATER_SMTP_TLS={mail['smtp_tls']}")
-    if "smtp_user" in mail:
-        lines.append(f"DEP_UPDATER_SMTP_USER={mail['smtp_user']}")
-    return lines
-
-
-def _app_lines(config: dict[str, Any]) -> list[str]:
-    """GITHUB_APP_SECRET_SOURCE_<JOB> for each enabled job: `local` when it uses the App (use_app, default true except secret-audit, which runs under the App only when asked for), and
-    empty when it opts out, which keeps that job on the operator login whatever the shared source says."""
-    return [
-        "GITHUB_APP_SECRET_SOURCE_" + name.upper().replace("-", "_") + "=" + ("local" if job.get("use_app", name != "secret-audit") else "")
-        for name, job in sorted(config["jobs"].items())
-        if job["enabled"]
-    ]
-
-
-def _args_lines(config: dict[str, Any]) -> list[str]:
-    """CLU_ARGS_<JOB>: each flag then its value as separate words (the entrypoint splits on spaces, as the jobs read them)."""
-    lines = []
-    for name, job in sorted(config["jobs"].items()):
-        words = [word for a in job.get("args", []) for word in (a["flag"], a.get("value", "")) if word]
-        if words:
-            lines.append("CLU_ARGS_" + name.upper().replace("-", "_") + "=" + " ".join(words))
-    return lines
-
-
-def secret_candidates(config: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    """The (ENV_NAME, reference) pairs of every secret the configuration names."""
-    found = [("GITHUB_APP_PRIVATE_KEY_FILE", config["app"]["key"])]
-    if "smtp_password" in config["mail"]:
-        found.append(("DEP_UPDATER_SMTP_PASSWORD_FILE", config["mail"]["smtp_password"]))
-    if "audit_log_token" in config:
-        found.append(("AUDIT_LOG_DIGEST_TOKEN_FILE", config["audit_log_token"]))
-    return found
-
-
-def render_env(config: dict[str, Any]) -> tuple[list[str], list[tuple[str, str]]]:
-    """Return the env-file lines and the (ENV_NAME, host file) secret list. No secret value is read."""
-    lines = _scope_lines(config) + _mail_lines(config) + [
-        f"GITHUB_APP_ID={int(config['app']['app_id'])}",
-        f"GITHUB_APP_INSTALLATION_ID={int(config['app']['installation_id'])}",
-        "GITHUB_APP_SECRET_SOURCE=local",
-    ] + _app_lines(config) + _args_lines(config)
-    secrets = []
-    for env_name, ref in secret_candidates(config):
-        found = _secret_env(env_name, ref)
-        if found:
-            secrets.append(found)
-            lines.append(f"{env_name}={secret_mount(env_name)}")
-    return lines, secrets
-
-
-_DOW_NAMES = {1: "Mon", 2: "Tue", 3: "Wed", 4: "Thu", 5: "Fri", 6: "Sat", 7: "Sun"}
-
-
-def _dow_set(field: str) -> set[int]:
-    """Days of a cron day-of-week field as 1 (Mon) to 7 (Sun); cron's 0 and 7 are both Sunday."""
-    days: set[int] = set()
-    for item in field.split(","):
-        found = re.fullmatch(r"([0-7])(?:-([0-7]))?", item)
-        if not found:
-            raise ValueError(f"day-of-week {item!r} is not supported on podman")
-        low = int(found.group(1))
-        high = int(found.group(2)) if found.group(2) else low
-        if low > high:
-            raise ValueError(f"day-of-week range {item!r} is not ascending")
-        days.update(7 if day == 0 else day for day in range(low, high + 1))
-    return days
-
-
-def _dow_names(field: str) -> str:
-    """Day-of-week part of a cron as systemd names, Monday first, runs joined with '..' ('' for every day)."""
-    if field == "*":
-        return ""
-    days = sorted(_dow_set(field))
-    runs: list[list[int]] = []
-    for day in days:
-        if runs and day == runs[-1][-1] + 1:
-            runs[-1].append(day)
-        else:
-            runs.append([day])
-    if len(days) == 7:
-        return ""
-    return ",".join(_format_run(run) for run in runs)
-
-
-def _format_run(run: list[int]) -> str:
-    """One run of consecutive days: a range from three days up, otherwise each name."""
-    if len(run) >= 3:
-        return f"{_DOW_NAMES[run[0]]}..{_DOW_NAMES[run[-1]]}"
-    return ",".join(_DOW_NAMES[day] for day in run)
-
-
-def cron_to_oncalendar(cron: str) -> str:
-    """Convert 'M H * * DOW' (UTC) to an OnCalendar value, or raise ValueError when it cannot be exact."""
-    fields = cron.split()
-    if len(fields) != 5:
-        raise ValueError("a cron needs five fields")
-    minute, hour, dom, month, dow = fields
-    if not (re.fullmatch(r"[0-9]{1,2}", minute) and re.fullmatch(r"[0-9]{1,2}", hour)):
-        raise ValueError("podman schedules need a fixed minute and hour")
-    if int(minute) > 59 or int(hour) > 23:
-        raise ValueError("minute or hour out of range")
-    if dom != "*" or month != "*":
-        raise ValueError("podman schedules support day-of-week only, not day-of-month or month")
-    prefix = _dow_names(dow)
-    return f"{prefix + ' ' if prefix else ''}*-*-* {int(hour):02d}:{int(minute):02d}:00 UTC"
-
-
-def build_plan(config: dict[str, Any]) -> dict[str, Any]:
-    """The facts the podman installer needs. Raises ValueError for a config that is not for podman."""
-    if config["target"]["type"] != "podman":
-        raise ValueError("the target of this configuration is not podman")
-    jobs = []
-    disabled = []
-    for name, job in sorted(config["jobs"].items()):
-        if not job.get("enabled"):
-            disabled.append(name)
-            continue
-        if name == "dep-updater":
-            raise ValueError("dep-updater is not supported by the podman config install yet (signing key); set enabled to false")
-        jobs.append({"name": name, "on_calendar": cron_to_oncalendar(job["schedule"]) if "schedule" in job else ""})
-    refs = dict(secret_candidates(config))
-    _, secrets = render_env(config)
-    out_secrets = [
-        {"env": env_name, "host_path": host_path, "mount": secret_mount(env_name),
-         "name": refs[env_name].get("name", ""), "source": refs[env_name]["source"]}
-        for env_name, host_path in secrets
-    ]
-    disabled = sorted(set(disabled) | (set(ARG_ALLOWLIST) - {job["name"] for job in jobs}))
-    return {"disabled": disabled, "instance": config["instance"], "jobs": jobs, "secrets": out_secrets, "state_dir": config["state_dir"]}
-
-
-def plan_lines(plan: dict[str, Any]) -> str:
-    """The plan as tab-separated records the installer reads without a JSON tool: I, S, J, D and C lines.
-
-    An empty field is written as `~` (never a legal value there), because the shell `read` merges consecutive tabs and
-    would shift every later field. D names a job the configuration does not enable, whose units are removed."""
-    rows = [f"I\t{plan['instance']}", f"S\t{plan['state_dir']}"]
-    rows += [f"J\t{job['name']}\t{job['on_calendar'] or '~'}" for job in plan["jobs"]]
-    rows += [f"D\t{name}" for name in plan["disabled"]]
-    rows += [
-        f"C\t{sec['env']}\t{sec['name'] or '~'}\t{sec['host_path']}\t{sec['mount']}\t{sec['source']}"
-        for sec in plan["secrets"]
-    ]
-    return "\n".join(rows)
-
-
-def _atomic_write(path: Path, text: str) -> None:
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except BaseException:
-        os.unlink(tmp)
-        raise
 
 
 def _fail(errors: list[str]) -> int:
@@ -441,8 +95,8 @@ def _cmd_render(args: list[str]) -> int:
     try:
         # The env file is published last: a failure before it leaves the previous (last good) file untouched.
         if secrets_out:
-            _atomic_write(Path(secrets_out), "".join(f"{n} {p}\n" for n, p in secrets))
-        _atomic_write(Path(args[2]), "\n".join(lines) + "\n")
+            _ENV.atomic_write(Path(secrets_out), "".join(f"{n} {p}\n" for n, p in secrets))
+        _ENV.atomic_write(Path(args[2]), "\n".join(lines) + "\n")
     except OSError as exc:
         print(f"ERROR: CLU_CONFIG_WRITE_FAILED {exc.strerror}", file=sys.stderr)
         return 1
@@ -454,11 +108,11 @@ def _cmd_plan(args: list[str]) -> int:
     if config is None:
         return _fail(errors)
     try:
-        plan = build_plan(config)
+        plan = _PLAN.build_plan(config)
     except ValueError as exc:
         print(f"ERROR: CLU_CONFIG_PLAN {exc}", file=sys.stderr)
         return 1
-    print(plan_lines(plan) if len(args) == 2 else json.dumps(plan, indent=2, sort_keys=True))
+    print(_PLAN_LINES.plan_lines(plan) if len(args) == 2 else json.dumps(plan, indent=2, sort_keys=True))
     return 0
 
 

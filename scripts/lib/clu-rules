@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Rules of clu-config beyond the JSON Schema: sorted keys and lists, argument allowlists, podman restrictions."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def _load_lib(name: str) -> Any:
+    sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
+    path = str(Path(__file__).resolve().parent / name)
+    mod = name.replace("-", "_")
+    spec = importlib.util.spec_from_loader(mod, importlib.machinery.SourceFileLoader(mod, path))
+    if spec is None or spec.loader is None:
+        raise ImportError(path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_check_cron = _load_lib("clu-cron").check_cron
+_signing_ref = _load_lib("clu-env").signing_ref
+
+# Flags a configuration may pass to a job. A new flag is a code change on purpose.
+# Each flag maps to the pattern its value must match, so a flag always has the one value it needs and a value can
+# never be read as another flag.
+ARG_ALLOWLIST: dict[str, dict[str, str]] = {
+    "audit-log-digest": {"--window-hours": r"[1-9][0-9]{0,3}"},
+    "dep-updater": {},
+    "github-repo-lint": {},
+    "secret-audit": {},
+}
+SORTED_LISTS = ("include_repos", "exclude_repos", "mail.to")
+
+def _walk_sorted(value: Any, path: str) -> list[str]:
+    errors: list[str] = []
+    if isinstance(value, dict):
+        keys = list(value)
+        if keys != sorted(keys):
+            errors.append(f"{path}: keys are not sorted (expected {sorted(keys)})")
+        for key, item in value.items():
+            errors += _walk_sorted(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            errors += _walk_sorted(item, f"{path}[{index}]")
+    return errors
+
+
+def _lookup(config: dict[str, Any], dotted: str) -> Any:
+    node: Any = config
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
+def _check_args(config: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    for name, job in config.get("jobs", {}).items():
+        allowed = ARG_ALLOWLIST.get(name, {})
+        seen: set[str] = set()
+        for arg in job.get("args", []):
+            flag = arg["flag"]
+            where = f"$.jobs.{name}.args"
+            if flag not in allowed:
+                errors.append(f"{where}: '{flag}' is not an allowed flag for this job")
+            elif flag in seen:
+                errors.append(f"{where}: '{flag}' is given twice")
+            elif not re.fullmatch(allowed[flag], arg.get("value", "")):
+                errors.append(f"{where}: '{flag}' needs a value matching {allowed[flag]}")
+            seen.add(flag)
+    return errors
+
+
+def _check_podman_secrets(config: dict[str, Any]) -> list[str]:
+    """A podman instance reads every secret from a file on the host; Key Vault belongs to the Azure target."""
+    if config["target"]["type"] != "podman":
+        return []
+    refs = {"app.key": config["app"]["key"], "mail.smtp_password": config["mail"].get("smtp_password"),
+            "audit_log_token": config.get("audit_log_token"),
+            "jobs.dep-updater.signing_key": _signing_ref(config)}
+    errors = [f"$.{where}: source '{ref['source']}' is not available on a podman target" for where, ref in refs.items()
+              if ref and ref["source"] == "azure-keyvault"]
+    seen: dict[str, str] = {}
+    for where, ref in refs.items():
+        name = ref.get("name") if ref else None
+        if name and name in seen:
+            errors.append(f"$.{where}: credential name '{name}' is already used by {seen[name]}")
+        elif name:
+            seen[name] = where
+    return errors
+
+
+def _check_podman_app(config: dict[str, Any]) -> list[str]:
+    """The podman service has no alternate GitHub login, so an enabled job must run under the App."""
+    if config["target"]["type"] != "podman":
+        return []
+    return [
+        f"$.jobs.{name}.use_app: must be true for an enabled job on a podman target (no other GitHub credential)"
+        for name, job in config["jobs"].items()
+        if job["enabled"] and not job.get("use_app", name != "secret-audit")
+    ]
+
+
+def _check_podman_images(config: dict[str, Any]) -> list[str]:
+    """A podman unit runs the installer's --image, except dep-updater, which runs its derived `-full` variant."""
+    if config["target"]["type"] != "podman":
+        return []
+    note = "the installer's --image applies to every job except dep-updater, which gets its -full variant"
+    return [f"$.jobs.{name}.image: not supported on a podman target ({note})"
+            for name, job in config["jobs"].items() if "image" in job and name != "dep-updater"]
+
+
+def _check_mail_host(config: dict[str, Any]) -> list[str]:
+    """The image has no mail agent, so a relay on the loopback (any spelling of it) can never deliver."""
+    host = config["mail"]["smtp_host"].lower().rstrip(".")
+    if host in {"::1", "localhost", "localhost.localdomain"} or host.endswith(".localhost") or host.startswith("127."):
+        return ["$.mail.smtp_host: a loopback relay cannot deliver (the image has no mail agent)"]
+    return []
+
+
+def extra_rules(config: dict[str, Any]) -> list[str]:
+    """Rules beyond the schema: sorted keys and lists, per-job argument allowlists, secret sources per target."""
+    errors = _walk_sorted(config, "$")
+    for dotted in SORTED_LISTS:
+        items = _lookup(config, dotted)
+        if isinstance(items, list) and items != sorted(items):
+            errors.append(f"$.{dotted}: list is not sorted (expected {sorted(items)})")
+    rules = (_check_args, _check_cron, _check_podman_app, _check_podman_secrets, _check_podman_images, _check_mail_host)
+    for rule in rules:
+        errors += rule(config)
+    return errors
