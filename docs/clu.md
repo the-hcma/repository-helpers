@@ -177,8 +177,8 @@ cp deploy/azure/main.example.bicepparam deploy/azure/main.bicepparam
 #    jobs all come from the file, and a -g, -p or --prefix that disagrees with it is refused. What the template cannot
 #    express is refused too: job args, a secret that is not in Key Vault, secret-audit off the App, and audit-log-digest or
 #    github-repo-lint set to enabled false (the template always deploys those two). The vault is the one this deploy
-#    creates, so the file's vault_uri must name it (its keyVaultUri output; the template ignores any other), and the images
-#    are the template's defaults until a parameters file pins them. The first deploy needs --bootstrap, because the secrets
+#    creates: the template reads every secret from it and ignores the vault_uri of a reference, so keep that field equal to
+#    the keyVaultUri output of the deploy. The images are the template's defaults until a parameters file pins them. The first deploy needs --bootstrap, because the secrets
 #    the file names cannot exist before the vault does, and --operator with your object id, because Owner and Contributor
 #    have no Key Vault data access under RBAC. Then put the secrets and deploy again without --bootstrap.
 scripts/clu-azure-deploy what-if -c etc/clu/brk-labs.json --bootstrap --operator "$(az ad signed-in-user show --query id -o tsv)"
