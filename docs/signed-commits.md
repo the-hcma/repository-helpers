@@ -22,7 +22,7 @@ Every commit of a pull request must show "Verified" on GitHub. `scripts/dev/chec
 
 `workflow_call` is allowed because a reusable workflow runs in its caller's event context, where `github.event_name` is the caller's event. The audit cannot see the callers, so a caller must itself run on one of the supported events; any other caller event makes the job fail with `SIGNED_COMMITS_UNSUPPORTED_EVENT`.
 
-Adding an event to the list needs a reason in the commit message and a test in `tests/github-repo-lint-part-2.test`. A repository that cannot meet the rule at all records a reviewed opt-out in `.github/repo-lint-exceptions.yml` (check id `signed-commits-ci`, a required `reason` and an optional `review-by` date; see the README section "Files-only mode and exceptions (#912)").
+Adding an event to the list needs a reason in the commit message and a test in `tests/github-repo-lint-part-2.test`, and the `case "$EVENT_NAME"` dispatcher of `actions/check-signed-commits/action.yml` must handle it too (with a case in `tests/check-signed-commits.test`), because the action fails any event it does not know with `SIGNED_COMMITS_UNSUPPORTED_EVENT`. A consumer only benefits once its action pin is a `main` commit that contains that change. A repository that cannot meet the rule at all records a reviewed opt-out in `.github/repo-lint-exceptions.yml` (check id `signed-commits-ci`, a required `reason` and an optional `review-by` date; see the README section "Files-only mode and exceptions (#912)").
 
 ## Run the main checkout's merge-stack
 
