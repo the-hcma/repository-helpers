@@ -207,7 +207,7 @@ Run **`scripts/github-repo-lint`** to audit or onboard a GitHub repository again
 ```bash
 scripts/github-repo-lint --new-repo --repo OWNER/NAME       # checklist + SUGGEST hints
 scripts/github-repo-lint --repo OWNER/NAME --suggest        # audit one repo with remediation lines
-scripts/github-repo-lint --all --org the-hcma               # every repo in the org
+scripts/github-repo-lint --all --org the-hcma               # every non-archived repo in the org (#1114; --repo still audits an archived one)
 scripts/github-repo-lint --all --org the-hcma --jobs 1      # force a serial audit (default: min(cores, 4) repos at a time)
 scripts/github-repo-lint --apply-fix --repo OWNER/NAME      # patch settings + one candidate PR
 scripts/github-repo-lint --apply-fix --dry-run --repo OWNER/NAME  # preview: log planned changes, write nothing
