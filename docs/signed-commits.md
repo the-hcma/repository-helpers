@@ -18,7 +18,7 @@ Every commit of a pull request must show "Verified" on GitHub. `scripts/dev/chec
 
 ## Supported events for the `ci.yml` trigger rule
 
-`github-repo-lint` requires an unfiltered `pull_request` trigger (covering `opened`, `synchronize` and `reopened`, in block form, not `on: { ... }`) and allows only these events next to it, so the ungated `signed-commits` job never runs on an event `actions/check-signed-commits` cannot handle: `pull_request`, `merge_group`, `push`, `schedule`, `workflow_call` and `workflow_dispatch`. Any other event, such as `pull_request_target`, makes the audit fail.
+`github-repo-lint` requires an unfiltered `pull_request` trigger (covering `opened`, `synchronize` and `reopened`, in block form, not `on: { ... }`) and allows only these events next to it, so the ungated `signed-commits` job does not run on an event `actions/check-signed-commits` cannot handle from the workflow's own triggers (a `workflow_call` caller is the exception, see below): `pull_request`, `merge_group`, `push`, `schedule`, `workflow_call` and `workflow_dispatch`. Any other event, such as `pull_request_target`, makes the audit fail.
 
 `workflow_call` is allowed because a reusable workflow runs in its caller's event context, where `github.event_name` is the caller's event. The audit cannot see the callers, so a caller must itself run on one of the supported events; any other caller event makes the job fail with `SIGNED_COMMITS_UNSUPPORTED_EVENT`.
 
