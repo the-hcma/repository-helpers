@@ -16,6 +16,11 @@
 # silent. An excepted check is not run at all, so --apply-fix never changes what it would have changed and --dry-run
 # never plans it. A check id that no check has is a FAIL (a typo must not hide a real finding).
 #
+# An entry may add `finding: <id>` to except one finding inside a check (repository-helpers#1112): the other findings of
+# that check keep running. The pair is `<check id>/<finding id>`, listed in rp_finding_registry; a check reports such a
+# finding through rp_finding_excepted, which prints EXCEPTED and returns 0 while the entry is active. The same reason,
+# review-by and expiry rules apply, an unknown finding fails, and an entry with no `finding:` still excepts the whole check.
+#
 # The file is read through rp_fetch_github_text_file, so the pre-PR overlay (GITHUB_REPO_LINT_LOCAL_TREE) reads the
 # committed branch copy and `pre-pr-checks` honors the same file CI does.
 
@@ -118,7 +123,13 @@ rp_check_registry=(
   rp_check_workflow_file_extensions
 )
 
-# check id → reason / review-by date for the repository being audited, and the ids a check has claimed.
+# Findings inside a check that an exception may name, as "<check id>/<finding id>" (ASCII-sorted). A finding is added only
+# with the rp_finding_excepted call that reports it and a test (a test keeps the two in step).
+rp_finding_registry=(
+  classic-main-protection/codeowners-review
+)
+
+# check id (or "<check id>/<finding id>") → reason / review-by date for the repository being audited, and the ids a check has claimed.
 declare -A rp_exc_reason=()
 declare -A rp_exc_review_by=()
 # EXCEPTED lines printed, and expired exceptions found, in this process. A pass that skipped a check is not recorded for
@@ -127,6 +138,9 @@ rp_excepted_count=0
 # 1 when the exceptions file of the repository being audited exists but could not be read.
 rp_exc_unreadable=0
 rp_exc_expired_count=0
+# The check id rp_run_check is running (read by rp_finding_excepted) and the ids of the checks that ran in this audit.
+rp_current_check_id=''
+declare -A rp_exc_checks_run=()
 
 # rp_check_id <function> — rp_check_tmp_layout_ci → tmp-layout-ci
 rp_check_id() {
@@ -154,7 +168,8 @@ rp_exc_valid_date() {
 
 # rp_exc_parse <text> — rows on stdout: "ok<TAB>id<TAB>reason<TAB>review-by" for an entry, "error<TAB>message" for
 # a line or entry that cannot be used. Only the documented subset is read: a top-level `exceptions:` key, entries that
-# open with `- check:` and carry `reason:` and `review-by:` (values may be quoted), comments and blank lines.
+# open with `- check:` and carry `reason:`, `review-by:` and `finding:` (values may be quoted; a finding entry's id is
+# "<check>/<finding>"), comments and blank lines.
 rp_exc_parse() {
   local -r text="$1"
   awk '
@@ -189,11 +204,12 @@ rp_exc_parse() {
     function dup(name) { printf "error\tline %d: %s given twice for check \"%s\"\n", NR, name, id }
     function flush() {
       if (!have) return
-      if (bad) { have = 0; bad = 0; id = ""; reason = ""; by = ""; return }
+      if (bad) { have = 0; bad = 0; id = ""; reason = ""; by = ""; finding = ""; return }
       gsub(/\t/, " ", reason)
+      if (finding != "") id = id "/" finding
       if (reason == "") printf "error\tentry for check \"%s\" has no reason\n", id
       else printf "ok\t%s\t%s\t%s\n", id, reason, by
-      have = 0; id = ""; reason = ""; by = ""
+      have = 0; id = ""; reason = ""; by = ""; finding = ""
     }
     { sub(/\r$/, "") }
     /^[ \t]*(#.*)?$/ { next }
@@ -208,12 +224,13 @@ rp_exc_parse() {
       dash = match($0, /-/)
       if (dashcol == 0) dashcol = dash
       if (dash != dashcol) { printf "error\tline %d: entries must all start at the same indentation\n", NR; id = ""; have = 0; skip = 1; next }
-      have = 1; skip = 0; seen_reason = 0; seen_by = 0
+      have = 1; skip = 0; seen_reason = 0; seen_by = 0; seen_finding = 0; finding = ""
       keycol = index($0, "check:")
       next
     }
-    /^[ \t]+(reason|review-by):/ && have && match($0, /[^ \t]/) != keycol { printf "error\tline %d: a key of an entry must line up with its check: key\n", NR; next }
+    /^[ \t]+(reason|review-by|finding):/ && have && match($0, /[^ \t]/) != keycol { printf "error\tline %d: a key of an entry must line up with its check: key\n", NR; next }
     /^[ \t]+reason:/ && have { v = $0; sub(/^[ \t]+reason:/, "", v); if (seen_reason) { dup("reason"); next }; seen_reason = 1; reason = val(v); if (badval) { printf "error\tline %d: unterminated or trailing text around a quoted value, or a plain value that needs quotes\n", NR; badval = 0; reason = ""; bad = 1 }; next }
+    /^[ \t]+finding:/ && have { v = $0; sub(/^[ \t]+finding:/, "", v); if (seen_finding) { dup("finding"); next }; seen_finding = 1; finding = val(v); if (badval) { printf "error\tline %d: unterminated or trailing text around a quoted value, or a plain value that needs quotes\n", NR; badval = 0; finding = ""; bad = 1; next }; if (finding !~ /^[a-z0-9][a-z0-9-]*$/) { printf "error\tline %d: invalid finding id\n", NR; finding = ""; bad = 1 }; next }
     /^[ \t]+review-by:/ && have { v = $0; sub(/^[ \t]+review-by:/, "", v); if (seen_by) { dup("review-by"); next }; seen_by = 1; by = val(v); if (badval) { printf "error\tline %d: unterminated or trailing text around a quoted value, or a plain value that needs quotes\n", NR; badval = 0; by = ""; bad = 1 }; next }
     skip { next }
     { printf "error\tline %d: unrecognized line\n", NR }
@@ -230,6 +247,7 @@ rp_exc_load() {
   local load_fail=0
   rp_exc_reason=()
   rp_exc_review_by=()
+  rp_exc_checks_run=()
   rp_exc_expired_count=0
   rp_exc_unreadable=0
   text="$(rp_fetch_github_text_file "$slug" "$rp_exceptions_relpath")" || rc=$?
@@ -267,21 +285,74 @@ rp_exc_load() {
   return "$load_fail"
 }
 
-# rp_exc_report_unclaimed <slug> — every exception must name a check that exists (rp_check_registry), in every mode.
+# rp_exc_report_unclaimed <slug> — every exception must name a check that exists (rp_check_registry), in every mode, and a
+# finding entry a finding that check reports (rp_finding_registry). A finding entry past its review-by date fails the
+# repository when its check ran (the whole-check expiry is reported by rp_run_check).
 rp_exc_report_unclaimed() {
   local -r slug="$1"
-  local id fn failed=0
+  local id fn check finding by failed=0
   declare -A known=()
+  declare -A known_findings=()
   for fn in "${rp_check_registry[@]}"; do
     known["$(rp_check_id "$fn")"]=1
   done
+  for id in "${rp_finding_registry[@]}"; do
+    known_findings["$id"]=1
+  done
   for id in "${!rp_exc_reason[@]}"; do
-    if [[ -z "${known[$id]:-}" ]]; then
-      rp_log_fail "${slug}: ${rp_exceptions_relpath}: check \"${id}\" is not a known check id"
+    check="${id%%/*}"
+    if [[ -z "${known[$check]:-}" ]]; then
+      rp_log_fail "${slug}: ${rp_exceptions_relpath}: check \"${check}\" is not a known check id"
+      failed=1
+      continue
+    fi
+    [[ "$id" == */* ]] || continue
+    finding="${id#*/}"
+    if [[ -z "${known_findings[$id]:-}" ]]; then
+      rp_log_fail "${slug}: ${rp_exceptions_relpath}: check \"${check}\" has no finding \"${finding}\" that an exception can name"
+      failed=1
+      continue
+    fi
+    by="${rp_exc_review_by[$id]:-}"
+    if [[ -n "${rp_exc_checks_run[$check]:-}" && -n "$by" && "$(rp_exc_today)" > "$by" ]]; then
+      rp_log_fail "${slug}: EXCEPTED (expired): ${id}: review-by ${by} has passed (${rp_exc_reason[$id]}); the finding is reported again, remove the entry once it is fixed, or renew the date if the owner still accepts it"
       failed=1
     fi
   done
   return "$failed"
+}
+
+# rp_exc_note_excepted <slug> <id> — one EXCEPTED line for an active exception, and the marker file a caching caller reads.
+rp_exc_note_excepted() {
+  local -r slug="$1"
+  local -r id="$2"
+  local -r by="${rp_exc_review_by[$id]:-}"
+  rp_excepted_count=$(( rp_excepted_count + 1 ))
+  # A caller that caches a passing audit (pre-pr-checks) names a file: a run that skipped a check must not be cached.
+  if [[ -n "${GITHUB_REPO_LINT_EXCEPTED_FILE:-}" ]]; then
+    # a marker that cannot be written must not read as "nothing was skipped": count it as a failure of the audit
+    if ! printf '%s %s\n' "$slug" "$id" >>"$GITHUB_REPO_LINT_EXCEPTED_FILE"; then
+      rp_log_fail "${slug}: could not record the skipped check ${id} in ${GITHUB_REPO_LINT_EXCEPTED_FILE}"
+      rp_exc_expired_count=$(( rp_exc_expired_count + 1 ))
+    fi
+  fi
+  printf 'EXCEPTED: %s: %s: %s%s\n' "$slug" "$id" "${rp_exc_reason[$id]}" "${by:+ (review by ${by})}" >&2
+}
+
+# rp_finding_excepted <slug> <finding id> — 0 when an active exception covers this finding of the check that is running
+# (the caller then skips its rp_log_fail), 1 otherwise: no entry, or an entry past its review-by date, which fails the
+# repository from rp_exc_report_unclaimed while the finding is reported again.
+rp_finding_excepted() {
+  local -r slug="$1"
+  local -r id="${rp_current_check_id}/$2"
+  local by
+  [[ -n "${rp_current_check_id}" && -n "${rp_exc_reason[$id]:-}" ]] || return 1
+  by="${rp_exc_review_by[$id]:-}"
+  if [[ -n "$by" && "$(rp_exc_today)" > "$by" ]]; then
+    return 1
+  fi
+  rp_exc_note_excepted "$slug" "$id"
+  return 0
 }
 
 # rp_run_check <check function> <slug> — run one check through the exceptions file and --files-only.
@@ -294,20 +365,12 @@ rp_run_check() {
   if (( rp_files_only )) && [[ -z "${rp_files_only_checks[$func]:-}" ]]; then
     return 0
   fi
+  rp_exc_checks_run["$id"]=1
   if [[ -n "${rp_exc_reason[$id]:-}" ]]; then
     by="${rp_exc_review_by[$id]:-}"
     today="$(rp_exc_today)"
     if [[ -z "$by" || ! "$today" > "$by" ]]; then
-      rp_excepted_count=$(( rp_excepted_count + 1 ))
-      # A caller that caches a passing audit (pre-pr-checks) names a file: a run that skipped a check must not be cached.
-      if [[ -n "${GITHUB_REPO_LINT_EXCEPTED_FILE:-}" ]]; then
-        # a marker that cannot be written must not read as "nothing was skipped": count it as a failure of the audit
-        if ! printf '%s %s\n' "$slug" "$id" >>"$GITHUB_REPO_LINT_EXCEPTED_FILE"; then
-          rp_log_fail "${slug}: could not record the skipped check ${id} in ${GITHUB_REPO_LINT_EXCEPTED_FILE}"
-          rp_exc_expired_count=$(( rp_exc_expired_count + 1 ))
-        fi
-      fi
-      printf 'EXCEPTED: %s: %s: %s%s\n' "$slug" "$id" "${rp_exc_reason[$id]}" "${by:+ (review by ${by})}" >&2
+      rp_exc_note_excepted "$slug" "$id"
       # a skipped file check did not judge the candidate files it reads: --apply-fix must not report them compliant
       # shellcheck disable=SC2154  # rp_apply_fix is a global of scripts/lib/repo-practices, which sources this file
       if (( rp_apply_fix )) && [[ -n "${rp_files_only_checks[$func]:-}" ]]; then
@@ -317,9 +380,13 @@ rp_run_check() {
     fi
     rp_log_fail "${slug}: EXCEPTED (expired): ${id}: review-by ${by} has passed (${rp_exc_reason[$id]}); the check runs again, remove the entry once the finding is fixed, or renew the date if the owner still accepts it"
     rp_exc_expired_count=$(( rp_exc_expired_count + 1 ))
+    rp_current_check_id="$id"
     "$func" "$slug" || true
+    rp_current_check_id=''
     return 0
   fi
+  rp_current_check_id="$id"
   "$func" "$slug" || status=$?
+  rp_current_check_id=''
   return "$status"
 }
