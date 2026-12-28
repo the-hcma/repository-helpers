@@ -45,7 +45,7 @@ param excludeRepos string = ''
 @description('SMTP relay for the reports. The image has no local MTA, so this must be a real relay.')
 param smtpHost string
 param smtpPort string = '587'
-@description('TLS mode of the relay (DEP_UPDATER_SMTP_TLS): starttls, ssl or plain. Empty keeps the sender default (starttls). Never combine plain with smtpUser: the credentials would cross the wire in the clear (a JSON configuration refuses that pair; a parameters file is not checked).')
+@description('TLS mode of the relay (DEP_UPDATER_SMTP_TLS): starttls, ssl or plain. Empty keeps the sender default (starttls). Never combine plain with smtpUser: the credentials would cross the wire in the clear (the JSON configuration and the mail sender both refuse that pair for a non-local relay).')
 @allowed(['', 'starttls', 'ssl', 'plain'])
 param smtpTls string = ''
 @description('Label in the From display name, as in "audit-log-digest (<label>)" (REPOSITORY_HELPERS_EMAIL_HOST). Empty keeps the container host name.')
