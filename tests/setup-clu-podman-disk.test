@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Tests for the free-space check of setup-clu-podman (repository-helpers#1130): rootless podman makes an ID-mapped
+# copy of every image layer before the first run, so the installer compares the free space of podman's storage with
+# 2.5 times the image size and warns when it is short.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+
+readonly setup_podman="${repo_dir}/scripts/setup-clu-podman"
+readonly tron="${repo_dir}/etc/clu/the-hcma.example.json"
+
+mkdir -p "${tmp}/home/.config" "${tmp}/state" "${tmp}/units" "${tmp}/bin" "${tmp}/graphroot"
+# The podman stub answers `image inspect` with FAKE_IMAGE_SIZE (empty: the image is not local) and `info` with the
+# storage directory, so the free space is the one of the test's own temporary filesystem.
+cat >"${tmp}/bin/podman" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  image) [[ -n "${FAKE_IMAGE_SIZE:-}" ]] && printf '%s\n' "$FAKE_IMAGE_SIZE"; [[ -n "${FAKE_IMAGE_SIZE:-}" ]] ;;
+  info) [[ -z "${FAKE_NO_GRAPHROOT:-}" ]] && printf '%s\n' "$FAKE_GRAPHROOT"; true ;;
+esac
+STUB
+cat >"${tmp}/bin/loginctl" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == show-user ]]; then printf 'yes\n'; fi
+STUB
+cat >"${tmp}/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+case "$2" in
+  is-enabled) exit 1 ;;
+  is-active) printf 'inactive\n'; exit 3 ;;
+esac
+exit 0
+STUB
+chmod +x "${tmp}/bin/podman" "${tmp}/bin/loginctl" "${tmp}/bin/systemctl"
+jq --sort-keys --arg state "${tmp}/state" '.state_dir = $state' "$tron" >"${tmp}/install.json"
+
+# CLU_DISK_DF names the df to run (the installer puts the GNU userland first on PATH, so a stub there would not be
+# used): the stub reports FAKE_FREE_MB, so no case depends on the free space of the machine running the test.
+cat >"${tmp}/bin/df" <<'STUB'
+#!/usr/bin/env bash
+printf 'Avail\n%s\n' "${FAKE_FREE_MB-100000}"
+STUB
+chmod +x "${tmp}/bin/df"
+
+install_with() {
+  HOME="${tmp}/home" PATH="${tmp}/bin:${PATH}" CLU_UNIT_DIR="${tmp}/units" FAKE_GRAPHROOT="${tmp}/graphroot" \
+    CLU_DISK_DF="${tmp}/bin/df" "$@" \
+    "$setup_podman" --config "${tmp}/install.json" --no-host-guard 2>&1
+}
+
+printf '\n=== setup-clu-podman: free space against what the images need ===\n'
+rc=0
+out="$(install_with env FAKE_IMAGE_SIZE=1048576)" || rc=$?
+if [[ "$rc" -eq 0 ]]; then pass_case 'an install with plenty of space succeeds'; else fail_case "install: rc=${rc} ${out}"; fi
+assert_contains 'plenty of space is reported with the path and the need' "$out" "NOTE: CLU_DISK_OK path=${tmp}/graphroot"
+assert_not_contains 'plenty of space gives no warning' "$out" 'CLU_LOW_DISK'
+
+rc=0
+out="$(install_with env FAKE_IMAGE_SIZE=999999999999999)" || rc=$?
+if [[ "$rc" -eq 0 ]]; then pass_case 'an install short of space still installs'; else fail_case "install: rc=${rc} ${out}"; fi
+assert_contains 'short space is a CLU_LOW_DISK warning' "$out" 'WARNING: CLU_LOW_DISK path='
+assert_contains 'the warning names the free and the needed space' "$out" 'need_mb='
+assert_contains 'the warning says how the need is made up' "$out" 'ID-mapped copy'
+
+out="$(install_with env FAKE_IMAGE_SIZE=)"
+assert_contains 'an image that is not local is estimated, not skipped' "$out" 'CLU_DISK_'
+assert_contains 'the estimate names the image with its size' "$out" 'clu:latest=400MB(estimated)'
+
+out="$(install_with env FAKE_NO_GRAPHROOT=1 FAKE_IMAGE_SIZE=1048576)"
+assert_contains 'an unreadable storage path is a note, not a failure' "$out" 'NOTE: CLU_DISK_UNKNOWN reason=no-graphroot'
+
+printf '\n=== setup-clu-podman: a host with a full-image job adds up both images ===\n'
+jq --sort-keys '.jobs["dep-updater"] |= (.enabled = true | .image = "full" | .git_user_name = "Clu Bot" | .git_user_email = "clu@example.com" | .signing_key = {"source":"systemd-creds","name":"clu-signing-key","file":"/var/lib/clu/signing.cred"})' "${tmp}/install.json" >"${tmp}/install-full.json"
+out="$(HOME="${tmp}/home" PATH="${tmp}/bin:${PATH}" CLU_UNIT_DIR="${tmp}/units" FAKE_GRAPHROOT="${tmp}/graphroot" CLU_DISK_DF="${tmp}/bin/df" FAKE_IMAGE_SIZE='' \
+  "$setup_podman" --config "${tmp}/install-full.json" --no-host-guard 2>&1)" || true
+assert_contains 'the full image is estimated at 2200 MB' "$out" 'clu-full:latest=2200MB(estimated)'
+assert_contains 'the light image is estimated too' "$out" 'clu:latest=400MB(estimated)'
+# 2.5 * 2200 + 2.5 * 400 = 6500 MB for both images.
+assert_contains 'the need is 2.5 times both images added up' "$out" 'need_mb=6500'
+
+printf '\n=== setup-clu-podman: only the repository name decides which image is the full one ===\n'
+out="$(HOME="${tmp}/home" PATH="${tmp}/bin:${PATH}" CLU_UNIT_DIR="${tmp}/units" FAKE_GRAPHROOT="${tmp}/graphroot" CLU_DISK_DF="${tmp}/bin/df" FAKE_IMAGE_SIZE='' \
+  "$setup_podman" --config "${tmp}/install.json" --image 'ghcr.io/acme-fullstack/clu:v1-fullbuild' --no-host-guard 2>&1)" || true
+assert_contains 'a -full in the registry path or tag does not make a light image full' "$out" 'clu:v1-fullbuild=400MB(estimated)'
+
+printf '\n=== setup-clu-podman: an image already stored counts for what it takes ===\n'
+# 1000 MB stored: the copy and pull room are 1.5 times, 1500 MB, not 2.5 times (2500 MB) of free space.
+out="$(install_with env FAKE_IMAGE_SIZE=1048576000 FAKE_FREE_MB=1600)"
+assert_contains 'a stored image needs 1.5 times its size free' "$out" 'need_mb=1500'
+assert_contains 'the stored image is marked local' "$out" 'clu:latest=1000MB(local)'
+assert_contains 'enough for the copy and pull room is not a warning' "$out" 'NOTE: CLU_DISK_OK'
+out="$(install_with env FAKE_IMAGE_SIZE=1048576000 FAKE_FREE_MB=1400)"
+assert_contains 'less than the copy and pull room is a warning' "$out" 'WARNING: CLU_LOW_DISK'
+out="$(install_with env FAKE_IMAGE_SIZE='' FAKE_FREE_MB=1400)"
+assert_contains 'an image that is not stored needs 2.5 times its size' "$out" 'need_mb=1000'
+
+printf '\n=== setup-clu-podman: a df that gives no number is a note, not a failure ===\n'
+rc=0
+out="$(install_with env FAKE_FREE_MB='' FAKE_IMAGE_SIZE=1048576)" || rc=$?
+if [[ "$rc" -eq 0 ]]; then pass_case 'an install with an unreadable df still succeeds'; else fail_case "install: rc=${rc} ${out}"; fi
+assert_contains 'the unreadable df is named' "$out" 'NOTE: CLU_DISK_UNKNOWN reason=df-failed'
+
+printf '\n=== setup-clu-podman: --print does not check the disk ===\n'
+out="$("$setup_podman" --config "$tron" --no-host-guard --print 2>&1)"
+assert_not_contains 'print never reads the disk' "$out" 'CLU_DISK_'
+
+test_summary
