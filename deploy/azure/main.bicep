@@ -45,8 +45,9 @@ param excludeRepos string = ''
 @description('How the reports leave: smtp (the relay below) or graph (Microsoft Graph as this stack\'s managed identity: no password; the identity needs the Graph Mail.Send application permission, limited to the reportFrom mailbox, which an admin of the mail tenant grants with the identityPrincipalId output).')
 @allowed(['smtp', 'graph'])
 param mailTransport string = 'smtp'
-@description('SMTP relay for the reports when mailTransport is smtp. The image has no local MTA, so this must be a real relay.')
-param smtpHost string = ''
+@description('SMTP relay for the reports when mailTransport is smtp (the image has no local MTA, so this must be a real relay). Always required, so a missing relay fails the deploy, not the first run; with mailTransport graph it is ignored, so pass graph.microsoft.com.')
+@minLength(1)
+param smtpHost string
 param smtpPort string = '587'
 @description('TLS mode of the relay (DEP_UPDATER_SMTP_TLS): starttls, ssl or plain. Empty keeps the sender default (starttls). Never combine plain with smtpUser: the credentials would cross the wire in the clear (the JSON configuration and the mail sender both refuse that pair for a non-local relay).')
 @allowed(['', 'starttls', 'ssl', 'plain'])
