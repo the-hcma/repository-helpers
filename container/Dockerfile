@@ -79,7 +79,7 @@ FROM light AS full
 USER root
 RUN apt-get update \
  && apt-get install --yes --no-install-recommends \
-      build-essential bsdextrautils nodejs npm pkg-config libssl-dev python3-pip \
+      build-essential bsdextrautils nodejs npm pkg-config libssl-dev python3-dev python3-pip \
  && npm install --global --cache /tmp/npm-root-cache corepack \
  && rm -rf /tmp/npm-root-cache /root/.npm \
  && corepack enable --install-directory /usr/local/bin \
