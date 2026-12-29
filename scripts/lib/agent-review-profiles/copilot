@@ -549,6 +549,12 @@ agent_review_profile_review_outstanding() {
   if agent_review_copilot_review_delivered_on_head "${snapshot}" "${head}" "${repo}" "${pr}"; then
     return 1
   fi
+  # A request whose wait ran out here, or Copilot unavailable for the day, is no review to wait for: it must not hold the
+  # completion checklist while the idle gate has let it go (repository-helpers#1124).
+  if declare -F agent_review_quota_wait_ended_for_agent >/dev/null 2>&1 \
+    && agent_review_quota_wait_ended_for_agent copilot; then
+    return 1
+  fi
   if agent_review_copilot_review_requests_pending_in_snapshot "${snapshot}"; then
     return 0
   fi
@@ -928,30 +934,6 @@ agent_review_copilot_review_delivered_in_snapshot_nodes() {
   (( exit_code == 0 ))
 }
 
-# The per-head ask (AGENT_REVIEW_REQUEST_PER_HEAD=1) leaves a record of the head it asked, next to the owner's quota cache,
-# so a second per-head ask on the same head (a restarted loop, the early ask before exit 3 and the main loop) is no new
-# ask: a request listed with no review run yet is a live request of this head, not a stale one of an earlier head.
-agent_review_copilot_head_ask_file() {
-  printf '%s.requested\n' "$(agent_review_copilot_quota_state_file)"
-}
-
-agent_review_copilot_head_ask_recorded() {
-  local -r key="$1#$2@$3"
-  local file
-
-  file="$(agent_review_copilot_head_ask_file)"
-  [[ -f "${file}" ]] && grep --fixed-strings --line-regexp --quiet -- "${key}" "${file}"
-}
-
-agent_review_copilot_head_ask_record() {
-  local -r key="$1#$2@$3"
-  local file
-
-  file="$(agent_review_copilot_head_ask_file)"
-  agent_review_copilot_quota_ensure_state_dir
-  printf '%s\n' "${key}" >>"${file}" 2>/dev/null || true
-}
-
 # agent_review_profile_request_already_sent <repo> <pr>
 # True when Copilot code review is pending, already delivered on this head, or a
 # legacy wait-for-agent-review @copilot probe comment exists for this head.
@@ -976,6 +958,12 @@ agent_review_profile_request_already_sent() {
       fi
       case "$(agent_review_copilot_review_run_state "${repo}" "${head}" 2>/dev/null || printf 'unknown')" in
         none | finished) ;;
+        running)
+          # A run that is going on this head is a live request of it, asked by hand or by another loop: record it, so
+          # that once the run ends with no review a restarted loop does not delete and add the request again.
+          agent_review_copilot_head_ask_record "${repo}" "${pr}" "${head}"
+          return 0
+          ;;
         *) return 0 ;;
       esac
     else
@@ -1034,26 +1022,54 @@ agent_review_profile_agent_requested_from_snapshot() {
 # Exit 7 when Copilot review quota/billing blocks the request.
 # Never posts @copilot comments or assigns Copilot (coding agent).
 agent_review_profile_request() {
+  local lock_held=0 rc=0
+
+  # The per-head ask is one lifecycle (dedup check, drop of a stale request, POST, record): two loops of one owner must
+  # not both pass the check before either has recorded its ask. The quota lock is re-entrant, so the writers inside
+  # take it again without waiting.
+  if [[ "${AGENT_REVIEW_REQUEST_PER_HEAD:-0}" == '1' ]] && agent_review_copilot_quota_lock_acquire; then
+    lock_held=1
+  fi
+  agent_review_profile_request_locked "$@" || rc=$?
+  (( lock_held == 0 )) || agent_review_copilot_quota_lock_release
+  return "${rc}"
+}
+
+agent_review_profile_request_locked() {
   local -r repo="$1"
   local -r pr="$2"
-  local err_file err_text request_exit owner name req_snapshot='' req_head=''
+  local err_file err_text request_exit owner name req_snapshot='' req_head='' sent_rc=0
 
-  if agent_review_profile_request_already_sent "${repo}" "${pr}"; then
+  agent_review_profile_request_already_sent "${repo}" "${pr}" || sent_rc=$?
+  if (( sent_rc == 0 )); then
     return 0
   fi
   read -r owner name < <(agent_review_repo_parts "${repo}")
-  # The loop's per-head ask for a head whose request is still listed from an earlier one: GitHub treats adding a reviewer
-  # that is already requested as a no-op that starts no review, so the stale request is removed first and then added.
   if [[ "${AGENT_REVIEW_REQUEST_PER_HEAD:-0}" == '1' ]]; then
+    # Neither API call below is made on a guess: an unreadable answer (the already-sent check, or the head) is not proof
+    # that a request is stale or missing, so it ends the ask with the failure.
+    if (( sent_rc == 2 )); then
+      printf 'wait-for-agent-review: could not read the Copilot request state of PR #%s - not asking on a guess\n' "${pr}" >&2
+      return 2
+    fi
     req_snapshot="$(agent_review_graphql_request_snapshot "${owner}" "${name}" "${pr}" 2>/dev/null || true)"
     req_head="$(ar_runner_jq_file "copilot profile request head" "${req_snapshot:-{\}}" -r \
       '.data.repository.pullRequest.headRefOid // ""' 2>/dev/null || true)"
-  fi
-  if [[ "${AGENT_REVIEW_REQUEST_PER_HEAD:-0}" == '1' ]] \
-    && agent_review_copilot_review_requests_pending_in_snapshot "${req_snapshot}"; then
-    github_api_exec_with_rate_limit_retry "copilot profile drop stale reviewer request" -- gh api --method DELETE \
-      "repos/${owner}/${name}/pulls/${pr}/requested_reviewers" \
-      -f 'reviewers[]=copilot-pull-request-reviewer[bot]' >/dev/null 2>&1 || return $?
+    if [[ -z "${req_head}" ]]; then
+      printf 'wait-for-agent-review: could not read the head of PR #%s - not asking on a guess\n' "${pr}" >&2
+      return 2
+    fi
+    # Decided again inside the lock: a loop that held it first may have asked this head already.
+    if agent_review_copilot_head_ask_recorded "${repo}" "${pr}" "${req_head}"; then
+      return 0
+    fi
+    if agent_review_copilot_review_requests_pending_in_snapshot "${req_snapshot}"; then
+      # A request still listed from an earlier head: GitHub ignores adding a reviewer that is already requested, so
+      # the stale request is removed first and then added.
+      github_api_exec_with_rate_limit_retry "copilot profile drop stale reviewer request" -- gh api --method DELETE \
+        "repos/${owner}/${name}/pulls/${pr}/requested_reviewers" \
+        -f 'reviewers[]=copilot-pull-request-reviewer[bot]' >/dev/null 2>&1 || return $?
+    fi
   fi
   err_file="$(mktemp "${TMPDIR:-/tmp}/agent-review-request.XXXXXX")"
   request_exit=0
@@ -1066,8 +1082,9 @@ agent_review_profile_request() {
       agent_review_copilot_head_ask_record "${repo}" "${pr}" "${req_head}"
     fi
     return 0
+  else
+    request_exit=$?
   fi
-  request_exit=$?
   err_text="$(<"${err_file}")"
   if agent_review_profile_text_is_quota_exhausted "${err_text}"; then
     printf '%s\n' "${err_text}" >&2
