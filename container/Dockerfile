@@ -14,7 +14,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install --yes --no-install-recommends \
       bash ca-certificates coreutils curl file findutils gawk git jq openssh-client openssl python3 \
-      ripgrep sed tzdata util-linux grep \
+      ripgrep sed tzdata util-linux bsdextrautils grep \
  && rm -rf /var/lib/apt/lists/*
 
 # gh is a pinned release, not Ubuntu's package: the repo-practices labels check uses `gh api --paginate --slurp`, which the
