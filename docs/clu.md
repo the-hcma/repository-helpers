@@ -173,7 +173,7 @@ cp deploy/azure/main.example.bicepparam deploy/azure/main.bicepparam
 #    auditLogTokenSecretName) cannot exist yet: leave those names empty now.
 # 2b. Or deploy from the same JSON configuration as podman (target.type "azure", for example etc/clu/brk-labs.example.json).
 #    `clu-config bicepparam` turns it into the Bicep parameters (a private temporary directory, removed afterwards): the
-#    resource group, name prefix, schedules, repository scope, mail relay (host, port, TLS mode, user, the From label) and
+#    resource group, name prefix, schedules, repository scope, mail transport (the SMTP relay settings, or `graph`, which needs no mail secret) and
 #    jobs all come from the file, and a -g, -p or --prefix that disagrees with it is refused. What the template cannot
 #    express is refused too: job args, a secret that is not in Key Vault, secret-audit off the App, and audit-log-digest or
 #    github-repo-lint set to enabled false (the template always deploys those two). The vault is the one this deploy
@@ -184,6 +184,9 @@ cp deploy/azure/main.example.bicepparam deploy/azure/main.bicepparam
 scripts/clu-azure-deploy what-if -c etc/clu/brk-labs.json --bootstrap --operator "$(az ad signed-in-user show --query id -o tsv)"
 scripts/clu-azure-deploy apply   -c etc/clu/brk-labs.json --bootstrap --operator "$(az ad signed-in-user show --query id -o tsv)"
 scripts/clu-azure-deploy put-secret -g rg-clu-brk-labs --prefix clulabs github-app-private-key /path/to/downloaded-app-key.pem
+# Only when mail.transport is "smtp" or left out (smtp is the default) and the relay needs a password. The shipped sample
+# uses "graph", which has no mail secret: after the first apply, grant the identity send access to the mailbox as
+# described in "Mail from Azure without a password" below.
 scripts/clu-azure-deploy put-secret -g rg-clu-brk-labs --prefix clulabs smtp-password /path/to/smtp-password.txt
 scripts/clu-azure-deploy put-secret -g rg-clu-brk-labs --prefix clulabs audit-log-token /path/to/audit-log-token.txt
 scripts/clu-azure-deploy apply   -c etc/clu/brk-labs.json --operator "$(az ad signed-in-user show --query id -o tsv)"
