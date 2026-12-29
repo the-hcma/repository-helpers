@@ -216,33 +216,29 @@ agent_review_copilot_quota_read_cache() {
 }
 
 # Serializes every writer of the per-owner Copilot cache and its .counted ledger across loops (repository-helpers#1124):
-# a mkdir lock next to the cache file, waited on for up to AGENT_REVIEW_QUOTA_LOCK_WAIT_S seconds (default 10) and broken
-# once older than 60 seconds (a holder that died). The lock is re-entered by the same process (a note that counts an
-# ask holds it across its own cache write), and a lock that cannot be taken runs the write unlocked rather than stalling.
+# an flock on <cache>.lock, waited on for up to AGENT_REVIEW_QUOTA_LOCK_WAIT_S seconds (default 10). The kernel drops the
+# lock when its holder dies, so there is no stale lock to break. The lock is re-entered by the same process (a note
+# that counts an ask holds it across its own cache write), and a lock that stays busy, or a host without flock, runs the
+# write unlocked with a notice rather than stalling.
 agent_review_copilot_quota_lock_depth=0
+agent_review_copilot_quota_lock_fd=''
 agent_review_copilot_quota_lock_acquire() {
-  local lock_dir waited=0 limit="${AGENT_REVIEW_QUOTA_LOCK_WAIT_S:-10}" age
+  local limit="${AGENT_REVIEW_QUOTA_LOCK_WAIT_S:-10}" fd
 
   [[ "${limit}" =~ ^[0-9]+$ ]] || limit=10
   if (( agent_review_copilot_quota_lock_depth > 0 )); then
     agent_review_copilot_quota_lock_depth=$(( agent_review_copilot_quota_lock_depth + 1 ))
     return 0
   fi
+  command -v flock >/dev/null 2>&1 || return 1
   agent_review_copilot_quota_ensure_state_dir
-  lock_dir="$(agent_review_copilot_quota_state_file).lock.d"
-  while ! mkdir "${lock_dir}" 2>/dev/null; do
-    age=$(( $(date +%s) - $(stat -c %Y "${lock_dir}" 2>/dev/null || date +%s) ))
-    if (( age > 60 )); then
-      rmdir "${lock_dir}" 2>/dev/null || true
-      continue
-    fi
-    if (( waited >= limit * 10 )); then
-      printf 'wait-for-agent-review: Copilot quota cache lock busy after %ss - writing without it\n' "${limit}" >&2
-      return 1
-    fi
-    sleep 0.1
-    waited=$(( waited + 1 ))
-  done
+  exec {fd}>>"$(agent_review_copilot_quota_state_file).lock" || return 1
+  if ! flock --wait "${limit}" "${fd}"; then
+    exec {fd}>&-
+    printf 'wait-for-agent-review: Copilot quota cache lock busy after %ss - writing without it\n' "${limit}" >&2
+    return 1
+  fi
+  agent_review_copilot_quota_lock_fd="${fd}"
   agent_review_copilot_quota_lock_depth=1
   return 0
 }
@@ -250,8 +246,9 @@ agent_review_copilot_quota_lock_acquire() {
 agent_review_copilot_quota_lock_release() {
   (( agent_review_copilot_quota_lock_depth > 0 )) || return 0
   agent_review_copilot_quota_lock_depth=$(( agent_review_copilot_quota_lock_depth - 1 ))
-  if (( agent_review_copilot_quota_lock_depth == 0 )); then
-    rmdir "$(agent_review_copilot_quota_state_file).lock.d" 2>/dev/null || true
+  if (( agent_review_copilot_quota_lock_depth == 0 )) && [[ -n "${agent_review_copilot_quota_lock_fd}" ]]; then
+    exec {agent_review_copilot_quota_lock_fd}>&-
+    agent_review_copilot_quota_lock_fd=''
   fi
 }
 
@@ -1936,29 +1933,14 @@ agent_review_quota_request_state_on_pr() {
 
 # agent_review_quota_wait_ended_for_agent <agent>: true when <agent> is not to be waited on for this head, because its
 # wait already ran out here or because it is unavailable for the day (Copilot gone unanswered, repository-helpers#1124):
-# a request that stays listed on the PR must not hold the idle gate, the silent sign-off or the no-reviewer stop open. A
-# Copilot request made after the wait ran out (the cache's request time is newer than the expiry) is a fresh one and a
-# live wait again; a late review clears the unavailability through the quota observation.
+# a request that stays listed on the PR must not hold the idle gate, the silent sign-off or the no-reviewer stop open.
+# The daily cache is owner-wide, so another PR's request never revives a wait here; a restarted loop starts with no
+# expired waits, which is how a request made by hand after the wait ran out is picked up. A late review clears the
+# unavailability through the quota observation.
 agent_review_quota_wait_ended_for_agent() {
   local -r agent="$1"
-  local expired_at="" asked_at=0 kept='' a
 
   if [[ " ${agent_review_loop_wait_expired:-} " == *" ${agent} "* ]]; then
-    # shellcheck disable=SC2154  # assigned by scripts/wait-for-agent-review (the loop's own state), absent in standalone use
-    if [[ "${agent}" == 'copilot' ]] && declare -p agent_review_loop_wait_expired_at >/dev/null 2>&1; then
-      expired_at="${agent_review_loop_wait_expired_at[${agent}]:-}"
-      if [[ "${expired_at}" =~ ^[0-9]+$ ]] && agent_review_copilot_quota_read_cache; then
-        asked_at="${agent_review_copilot_quota_probe_requested_at:-0}"
-        if [[ "${asked_at}" =~ ^[0-9]+$ ]] && (( asked_at > expired_at )); then
-          for a in ${agent_review_loop_wait_expired}; do
-            [[ "${a}" == "${agent}" ]] || kept="${kept:+${kept} }${a}"
-          done
-          agent_review_loop_wait_expired="${kept}"
-          unset "agent_review_loop_wait_expired_at[${agent}]"
-          return 1
-        fi
-      fi
-    fi
     return 0
   fi
   agent_review_agent_quota_unavailable_for_agent "${agent}"
