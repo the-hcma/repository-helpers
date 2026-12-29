@@ -10,7 +10,7 @@ The same image runs on any Linux service host under podman (systemd timers start
 | --- | --- | --- | --- |
 | `audit-log-digest` | yes | yes (default) | Light image. The org audit log still needs an owner's `read:audit_log` token (`AUDIT_LOG_DIGEST_TOKEN`), which the installation token cannot replace. Without it the digest still runs and says `AUDIT_LOG_TOKEN_MISSING`. podman: put the token in the env file (mode 600). Azure: store it as a Key Vault secret and set `auditLogTokenSecretName`. |
 | `github-repo-lint` | yes | yes (default) | Light image. Read-heavy, matches the per-job table in `github-app-auth.md`. |
-| `secret-audit` | opt in | opt in (`enableSecretAudit`) | Light image. Enabled daily (`0 5 * * *`) in the samples under the App, as a trial: #963 has not yet shown that TruffleHog accepts an installation token or that a full sweep finishes inside the one-hour token (a token cannot be renewed under one TruffleHog process), so read the first reports before relying on it. A configuration sets `GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT` from `use_app`. |
+| `secret-audit` | opt in | opt in (`enableSecretAudit`) | Light image. Enabled daily (`0 5 * * *`) in the samples under the App, as a trial (#963). TruffleHog's GitHub source refuses an installation token (it calls `GET /user`), so under the App the job mirror-clones each repository with a fresh token and scans the clone with `trufflehog git` (#1132); the batch's two-hour limit still bounds the whole sweep. Read the first reports before relying on it. A configuration sets `GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT` from `use_app`. |
 | `dep-updater` | opt in | opt in (`enableDepUpdater`) | `full` image (node, pnpm, uv, rust) and a git signing key, because the org requires signed commits. Deploy it in two steps like the SMTP password: leave `depUpdaterSigningKeySecretName` empty, run `put-secret`, then set the name and apply again. Not yet validated end to end; treat the first run as a trial. |
 
 ## The image
@@ -210,6 +210,10 @@ To run a different image tag, set `image` (for example the 12-character commit t
 ## Rotation
 
 Both hosts rotate the same way (GitHub Apps hold two keys at once): generate a new key in the App settings, put it where the job reads it (replace the file on the podman host atomically, or `put-secret` a new version in Key Vault), run `doctor`, then run each job that reads a key once (`clu-azure-deploy start` and `runs` in Azure, `systemctl --user start` on a podman host) and confirm it finished successfully. Delete the old key only after that: `doctor` exercises the `github-repo-lint` path only, and in Azure it reports that the run started, not that it finished. No image rebuild or restart is involved. See [github-app-auth.md](./github-app-auth.md#rotation).
+
+## Requirements for every job
+
+These hold for each job the entrypoint runs, and a new job follows them: it runs as the unprivileged `clu` user with nothing that needs root; it creates the directories it needs itself when it starts, and does not write into the application checkout, which is read-only because the image is the version; it picks repositories the same way as every other job (all non-archived repositories of the org minus the excluded ones, see [Choosing what the jobs act on](#choosing-what-the-jobs-act-on)); a tool that cannot use the App's installation token is fed local clones made with that token, never a second credential; a pinned external tool is to be updated by dep-updater after the release-age cooldown (not built yet, #1134); and a host need is to be named and checked up front, free disk first (not built yet: today the entrypoint checks nothing, and dep-updater's own 3072 MB free-space floor is the one check that exists, #1130). The same list is in `AGENTS.md`.
 
 ## Known limits
 
