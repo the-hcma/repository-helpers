@@ -42,8 +42,11 @@ param includeRepos string = ''
 @description('Never repository names matching these globs, comma separated (CLU_EXCLUDE_REPOS). Wins over includeRepos.')
 param excludeRepos string = ''
 
-@description('SMTP relay for the reports. The image has no local MTA, so this must be a real relay.')
-param smtpHost string
+@description('How the reports leave: smtp (the relay below) or graph (Microsoft Graph as this stack\'s managed identity: no password; the identity needs the Graph Mail.Send application permission, limited to the reportFrom mailbox, which an admin of the mail tenant grants with the identityPrincipalId output).')
+@allowed(['smtp', 'graph'])
+param mailTransport string = 'smtp'
+@description('SMTP relay for the reports when mailTransport is smtp. The image has no local MTA, so this must be a real relay.')
+param smtpHost string = ''
 param smtpPort string = '587'
 @description('TLS mode of the relay (DEP_UPDATER_SMTP_TLS): starttls, ssl or plain. Empty keeps the sender default (starttls). Never combine plain with smtpUser: the credentials would cross the wire in the clear (the JSON configuration and the mail sender both refuse that pair for a non-local relay).')
 @allowed(['', 'starttls', 'ssl', 'plain'])
@@ -217,7 +220,7 @@ var baseEnv = [
   { name: 'AZURE_KEYVAULT_URI', value: vaultUri }
   { name: 'AZURE_KEYVAULT_SECRET_NAME', value: appKeySecretName }
   { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
-  { name: 'DEP_UPDATER_SMTP_HOST', value: smtpHost }
+  { name: 'DEP_UPDATER_SMTP_HOST', value: mailTransport == 'graph' ? 'graph.microsoft.com' : smtpHost }
   { name: 'DEP_UPDATER_SMTP_PORT', value: smtpPort }
   { name: 'DEP_UPDATER_SMTP_USER', value: smtpUser }
   { name: 'DEP_UPDATER_REPORT_TO', value: reportTo }
@@ -229,6 +232,7 @@ var baseEnv = [
 ]
 
 var mailExtraEnv = concat(
+  mailTransport == 'graph' ? [{ name: 'DEP_UPDATER_MAIL_TRANSPORT', value: 'graph' }] : [],
   empty(smtpTls) ? [] : [{ name: 'DEP_UPDATER_SMTP_TLS', value: smtpTls }],
   empty(emailHost) ? [] : [{ name: 'REPOSITORY_HELPERS_EMAIL_HOST', value: emailHost }]
 )

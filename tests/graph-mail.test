@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Tests for the Microsoft Graph mail transport (scripts/lib/graph-mail, DEP_UPDATER_MAIL_TRANSPORT=graph in smtp-mail, and
+# mail.transport "graph" in clu-config): a fake local HTTP server stands in for the identity endpoint and Graph.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+
+readonly graph_mail="${repo_dir}/scripts/lib/graph-mail"
+readonly cli="${repo_dir}/scripts/clu-config"
+readonly azure="${repo_dir}/etc/clu/brk-labs.example.json"
+readonly tron="${repo_dir}/etc/clu/the-hcma.example.json"
+
+printf '\n=== graph-mail: the unit tests with a stubbed opener ===\n'
+cat >"${tmp}/unit.py" <<'PY'
+import base64, importlib.machinery, importlib.util, json, sys, urllib.error
+path = sys.argv[1]
+loader = importlib.machinery.SourceFileLoader("graph_mail", path)
+spec = importlib.util.spec_from_loader("graph_mail", loader)
+gm = importlib.util.module_from_spec(spec)
+loader.exec_module(gm)
+
+class Resp:
+    def __init__(self, status, body=b""):
+        self.status, self._body = status, body
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self): return self._body
+
+def script(steps, calls):
+    it = iter(steps)
+    def opener(request, timeout=None):
+        calls.append((request.full_url, request.get_method(), dict(request.header_items()), request.data))
+        step = next(it)
+        if isinstance(step, Exception):
+            raise step
+        return step
+    return opener
+
+fails = 0
+def check(name, cond):
+    global fails
+    print(("[PASS] " if cond else "[FAIL] ") + name)
+    fails += 0 if cond else 1
+
+env = {"IDENTITY_ENDPOINT": "http://127.0.0.1:42356/msi/token", "IDENTITY_HEADER": "hdr123", "AZURE_CLIENT_ID": "abc-123"}
+token = Resp(200, json.dumps({"access_token": "tok.en-1"}).encode())
+calls = []
+gm.send(b"From: a@x.test\r\nSubject: s\r\n\r\nbody\r\n", "no-reply@x.test", env, script([token, Resp(202)], calls), lambda s: None)
+check("the token is asked from the identity endpoint with its header and client id",
+      calls[0][0].startswith("http://127.0.0.1:42356/msi/token?api-version=2019-08-01&resource=https%3A%2F%2Fgraph.microsoft.com")
+      and calls[0][0].endswith("&client_id=abc-123") and calls[0][2].get("X-identity-header") == "hdr123")
+check("the message is posted to the sender's sendMail as base64 MIME with the bearer token",
+      calls[1][0] == "https://graph.microsoft.com/v1.0/users/no-reply%40x.test/sendMail" and calls[1][1] == "POST"
+      and calls[1][2].get("Authorization") == "Bearer tok.en-1" and calls[1][2].get("Content-type") == "text/plain"
+      and base64.b64decode(calls[1][3]).startswith(b"From: a@x.test"))
+
+calls = []
+gm.send(b"m", "a@x.test", {}, script([token, Resp(202)], calls), lambda s: None)
+check("without an identity endpoint the instance metadata service is used", calls[0][0].startswith("http://169.254.169.254/")
+      and calls[0][2].get("Metadata") == "true")
+
+def raises(steps, sender="a@x.test", e=env):
+    calls = []
+    sleeps = []
+    try:
+        gm.send(b"m", sender, e, script(steps, calls), sleeps.append)
+    except gm.GraphMailError as exc:
+        return str(exc), calls, sleeps
+    return None, calls, sleeps
+
+msg, calls, sleeps = raises([token, urllib.error.HTTPError("u", 403, "no", {}, None)])
+check("a 403 from Graph fails at once with the status and is not retried", msg == "Graph sendMail failed: HTTP 403" and len(calls) == 2)
+msg, calls, sleeps = raises([token, urllib.error.HTTPError("u", 429, "slow", {}, None), Resp(202)])
+check("a 429 is retried and then succeeds", msg is None and len(calls) == 3 and len(sleeps) == 1)
+msg, calls, sleeps = raises([token] + [urllib.error.HTTPError("u", 503, "x", {}, None)] * 3)
+check("a persistent 503 gives up after three attempts", "after 3 attempts" in msg and len(calls) == 4)
+msg, calls, sleeps = raises([token, urllib.error.URLError("down"), Resp(202)])
+check("a network error is retried", msg is None and len(calls) == 3)
+msg, calls, sleeps = raises([token, Resp(200)])
+check("a status other than 202 is an error", "expected 202" in msg)
+msg, calls, sleeps = raises([Resp(200, b"{}")])
+check("a token response with no access_token is an error and no mail is posted", "no access_token" in msg and len(calls) == 1)
+msg, calls, sleeps = raises([Resp(200, json.dumps({"access_token": "bad token\nx"}).encode())])
+check("a token with unexpected characters is refused", "unexpected characters" in msg and len(calls) == 1)
+msg, calls, sleeps = raises([token], sender="a@x.test/../../me")
+check("a sender that is not a plain address is refused before any call", msg is not None and not calls)
+msg, calls, sleeps = raises([token], e={"IDENTITY_ENDPOINT": "http://h/x?y=1", "IDENTITY_HEADER": "h"})
+check("an identity endpoint with a query string is refused", msg is not None and not calls)
+msg, calls, sleeps = raises([token], e={"AZURE_CLIENT_ID": "a b"})
+check("a client id with a space is refused", msg is not None and not calls)
+check("the failure text never holds the token", "tok.en-1" not in "".join(m or "" for m in [msg]))
+sys.exit(1 if fails else 0)
+PY
+unit_out="$(python3 -I "${tmp}/unit.py" "$graph_mail" 2>&1)" && unit_rc=0 || unit_rc=$?
+while IFS= read -r line; do
+  case "$line" in
+    '[PASS]'*) pass_case "${line#\[PASS\] }" ;;
+    '[FAIL]'*) fail_case "${line#\[FAIL\] }" ;;
+    *) printf '%s\n' "$line" ;;
+  esac
+done <<<"$unit_out"
+[[ "$unit_rc" -eq 0 ]] || fail_case "the graph-mail unit script exited ${unit_rc}"
+
+printf '\n=== graph-mail: the command line ===\n'
+printf 'Subject: t\n\nb\n' >"${tmp}/msg"
+rc=0
+out="$(python3 -I "$graph_mail" --sender 'bad sender' --file "${tmp}/msg" 2>&1)" || rc=$?
+assert_exit_nonzero 'a bad sender is an error' "$out" "$rc"
+assert_contains 'the error is one ERROR: GRAPH_MAIL_FAILED line' "$out" 'ERROR: GRAPH_MAIL_FAILED reason='
+rc=0
+out="$(python3 -I "$graph_mail" 2>&1)" || rc=$?
+assert_exit_nonzero 'no arguments is a usage error' "$out" "$rc"
+: >"${tmp}/empty"
+rc=0
+out="$(python3 -I "$graph_mail" --sender a@x.test --file "${tmp}/empty" 2>&1)" || rc=$?
+assert_exit_nonzero 'an empty message is an error' "$out" "$rc"
+
+printf '\n=== smtp-mail: DEP_UPDATER_MAIL_TRANSPORT=graph hands the message to graph-mail ===\n'
+mkdir -p "${tmp}/bin"
+cat >"${tmp}/bin/python3" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$GRAPH_ARGS_LOG"
+touch "$GRAPH_CALLED"
+exit "${GRAPH_STUB_EXIT:-0}"
+STUB
+chmod +x "${tmp}/bin/python3"
+send_graph() {
+  rc=0
+  env REPO_HELPERS_TEST_MODE=0 DEP_UPDATER_MAIL_TRANSPORT=graph DEP_UPDATER_SMTP_HOST=graph.microsoft.com \
+    GRAPH_ARGS_LOG="${tmp}/graph.args" GRAPH_CALLED="${tmp}/graph.called" GRAPH_STUB_EXIT="${1:-0}" \
+    PATH="${tmp}/bin:${PATH}" \
+    bash -c 'source "$1"; printf "Subject: hi\n\nbody\n" | repo_helpers_smtp_send "\"clu\" <no-reply@x.test>" to@x.test' _ \
+    "${repo_dir}/scripts/lib/smtp-mail" >/dev/null 2>&1 || rc=$?
+}
+send_graph 0
+expect_rc() { if [[ "$rc" -eq "$2" ]]; then pass_case "$1"; else fail_case "$1 (rc=${rc})"; fi; }
+expect_rc 'a graph send succeeds when graph-mail does' 0
+args="$(<"${tmp}/graph.args")"
+assert_contains 'graph-mail gets the bare From address as the sender' "$args" 'no-reply@x.test'
+assert_contains 'graph-mail runs from the lib directory' "$args" 'scripts/lib/graph-mail'
+send_graph 1
+expect_rc 'a failing graph-mail fails the send' 1
+
+printf '\n=== clu-config: mail.transport graph ===\n'
+run_cli() { rc=0; out="$(python3 -I "$cli" "$@" 2>&1)" || rc=$?; }
+jq --sort-keys '.mail |= (del(.smtp_host,.smtp_port,.smtp_user,.smtp_password) | .transport = "graph" | .from = "no-reply@example.com")' \
+  "$azure" >"${tmp}/graph.json"
+run_cli check "${tmp}/graph.json"
+expect_rc 'an Azure configuration with transport graph and no SMTP settings is valid' 0
+run_cli bicepparam "${tmp}/graph.json" --out "${tmp}/graph.bicepparam"
+expect_rc 'bicepparam accepts the graph transport' 0
+params="$(<"${tmp}/graph.bicepparam")"
+assert_contains 'the transport reaches the Bicep parameters' "$params" "param mailTransport = 'graph'"
+assert_contains 'the From mailbox is the sender' "$params" "param reportFrom = 'no-reply@example.com'"
+jq --sort-keys '.mail.smtp_host = "smtp.example.com"' "${tmp}/graph.json" >"${tmp}/graph-host.json"
+run_cli check "${tmp}/graph-host.json"
+assert_exit_nonzero 'transport graph together with smtp_host is refused' "$out" "$rc"
+jq --sort-keys '.mail.smtp_user = "u@example.com"' "${tmp}/graph.json" >"${tmp}/graph-user.json"
+run_cli check "${tmp}/graph-user.json"
+assert_exit_nonzero 'transport graph together with smtp_user is refused' "$out" "$rc"
+jq --sort-keys 'del(.mail.smtp_host)' "$azure" >"${tmp}/smtp-nohost.json"
+run_cli check "${tmp}/smtp-nohost.json"
+assert_exit_nonzero 'the smtp transport still needs smtp_host' "$out" "$rc"
+jq --sort-keys '.mail |= (del(.smtp_host,.smtp_port,.smtp_user,.smtp_password) | .transport = "graph")' "$tron" >"${tmp}/graph-tron.json"
+run_cli check "${tmp}/graph-tron.json"
+assert_exit_nonzero 'transport graph on a podman target is refused' "$out" "$rc"
+run_cli render "$tron" --out "${tmp}/tron.env"
+assert_not_contains 'a podman render has no mail transport line' "$(<"${tmp}/tron.env")" 'DEP_UPDATER_MAIL_TRANSPORT'
+
+test_summary
