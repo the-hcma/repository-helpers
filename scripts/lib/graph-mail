@@ -84,6 +84,11 @@ def token_request(env: dict[str, str]) -> urllib.request.Request:
     return urllib.request.Request(url, headers=headers, method="GET")
 
 
+def _now() -> datetime.datetime:
+    """The current time; a seam so a test can freeze the clock that Retry-After dates are measured against."""
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
 def _retry_after(exc: urllib.error.HTTPError) -> float:
     """The cooldown a 429 or 503 asks for (seconds or an HTTP-date), bounded by MAX_WAIT_S; 0 when absent or invalid."""
     value = (exc.headers.get("Retry-After", "") if exc.headers is not None else "").strip()
@@ -96,23 +101,37 @@ def _retry_after(exc: urllib.error.HTTPError) -> float:
             return 0.0
         if when.tzinfo is None:
             when = when.replace(tzinfo=datetime.timezone.utc)
-        seconds = (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+        seconds = (when - _now()).total_seconds()
     return 0.0 if math.isnan(seconds) else min(max(seconds, 0.0), MAX_WAIT_S)
 
 
+def _accept(parse: Callable[[bytes], Any] | None, body: bytes) -> bool:
+    """True when there is nothing to check or the body parses (a response cut off mid-document does not)."""
+    if parse is None:
+        return True
+    try:
+        parse(body)
+    except ValueError:
+        return False
+    return True
+
+
 def _call(opener: Opener, request: urllib.request.Request, what: str, sleep: Callable[[float], None],
-          retry: bool = True) -> tuple[int, bytes]:
-    """One HTTP call; returns the status and body. With `retry`, a transient failure (408, 429, 5xx, network) is retried
-    a bounded number of times, waiting at least the Retry-After the server asked for (at most MAX_WAIT_S). The
-    sendMail POST is never retried: a lost response after Graph accepted the message would
-    send the report twice."""
+          retry: bool = True, parse: Callable[[bytes], Any] | None = None) -> tuple[int, bytes]:
+    """One HTTP call; returns the status and body. With `retry`, a transient failure (408, 429, 5xx, network, or a
+    body that `parse` rejects) is retried within one bounded budget of attempts, waiting at least the Retry-After the
+    server asked for (at most MAX_WAIT_S). The sendMail POST is never retried: a lost response after Graph accepted
+    the message would send the report twice."""
     last = "no attempt"
     attempts = ATTEMPTS if retry else 1
     for attempt in range(attempts):
         hint = 0.0
         try:
             with opener(request, timeout=TIMEOUT_S) as response:
-                return response.status, response.read()
+                status, body = response.status, response.read()
+            if _accept(parse, body):
+                return status, body
+            last = "incomplete response"
         except urllib.error.HTTPError as exc:
             last = f"HTTP {exc.code}"
             if exc.code not in (408, 429) and exc.code < 500:
@@ -122,7 +141,7 @@ def _call(opener: Opener, request: urllib.request.Request, what: str, sleep: Cal
             last = type(exc).__name__
         if attempt + 1 < attempts:
             sleep(max(2.0 * (attempt + 1), hint))
-    raise GraphMailError(f"{what} failed after {attempts} attempt{'s' if attempts > 1 else ''}: {last}")
+    raise GraphMailError(f"{what} failed after {attempts} attempt(s): {last}")
 
 
 def _has_recipient(message: bytes) -> bool:
@@ -135,27 +154,16 @@ def _has_recipient(message: bytes) -> bool:
 
 
 def _fetch_token(env: dict[str, str], opener: Opener, sleep: Callable[[float], None]) -> str:
-    """The bearer token. A body that is not complete JSON (a response cut off mid-document) is retried within the same
-    bounded attempts; a well-formed body with no usable token is an error at once."""
-    request = token_request(env)
-    for attempt in range(ATTEMPTS):
-        _, body = _call(opener, request, "managed identity token request", sleep)
-        try:
-            payload = json.loads(body)
-        except ValueError:
-            if attempt + 1 < ATTEMPTS:
-                sleep(2.0 * (attempt + 1))
-                continue
-            raise GraphMailError(
-                f"managed identity token response is not valid JSON after {ATTEMPTS} attempts") from None
-        try:
-            token = payload["access_token"]
-        except (KeyError, TypeError):
-            raise GraphMailError("managed identity token response has no access_token") from None
-        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", token):
-            raise GraphMailError("managed identity token has unexpected characters")
-        return token
-    raise GraphMailError("managed identity token request failed")
+    """The bearer token. A body that is not complete JSON (a response cut off mid-document) shares the retry budget of
+    the HTTP failures; a well-formed body with no usable token is an error at once."""
+    _, body = _call(opener, token_request(env), "managed identity token request", sleep, parse=json.loads)
+    try:
+        token = json.loads(body)["access_token"]
+    except (KeyError, TypeError):
+        raise GraphMailError("managed identity token response has no access_token") from None
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", token):
+        raise GraphMailError("managed identity token has unexpected characters")
+    return token
 
 
 def send(message: bytes, sender: str, env: dict[str, str], opener: Opener = _OPENER.open,
