@@ -103,8 +103,8 @@ var suffix = uniqueString(resourceGroup().id)
 var vaultName = take('${namePrefix}-kv-${suffix}', 24)
 var storageName = take(toLower('${namePrefix}st${suffix}'), 24)
 // Built-in Azure role ids (public). Reader: read secret values. Officer: also create and update them.
-var vaultReaderRoleId = '4633458b-17de-408a-b874-0511b2d4f6fa'
-var vaultOfficerRoleId = 'b86a8fe4-44ce-4948-aee5-eccb2d44bd7d'
+var vaultReaderRoleId = '4633458b-17de-408a-b874-0445c86b69e6'
+var vaultOfficerRoleId = 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7'
 var vaultUri = 'https://${vaultName}${environment().suffixes.keyvaultDns}/'
 var stateMount = '/home/clu/scratch/repository-helpers'
 
