@@ -42,7 +42,7 @@ param includeRepos string = ''
 @description('Never repository names matching these globs, comma separated (CLU_EXCLUDE_REPOS). Wins over includeRepos.')
 param excludeRepos string = ''
 
-@description('How the reports leave: smtp (the relay below) or graph (Microsoft Graph as this stack\'s managed identity: no password; the identity needs the Graph Mail.Send application permission, limited to the reportFrom mailbox, which an admin of the mail tenant grants with the identityPrincipalId output).')
+@description('How the reports leave: smtp (the relay below) or graph (Microsoft Graph as this stack\'s managed identity: no password; an admin of the mailbox\'s Entra tenant, which must be this subscription\'s tenant, limits the identity to the reportFrom mailbox in Exchange Online using the identityClientId and identityPrincipalId outputs, see docs/clu.md).')
 @allowed(['smtp', 'graph'])
 param mailTransport string = 'smtp'
 @description('SMTP relay for the reports when mailTransport is smtp (the image has no local MTA, so this must be a real relay). Always required, so a missing relay fails the deploy, not the first run; with mailTransport graph it is ignored, so pass graph.microsoft.com.')
