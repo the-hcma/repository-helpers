@@ -207,6 +207,12 @@ What the template creates (`deploy/azure/main.bicep`): a user-assigned managed i
 
 To run a different image tag, set `image` (for example the 12-character commit tag instead of `latest`) and deploy again. When `enableDepUpdater` is on, that job uses `fullImage` instead (default `clu-full:latest`), so to pin every enabled job set `image` to the light image's commit tag and `fullImage` to the full image's matching commit tag.
 
+### Mail from Azure without a password: `mail.transport: "graph"`
+
+Password SMTP AUTH is being retired by Microsoft and is blocked by security defaults, so the Azure instance can send its reports through Microsoft Graph as the stack's managed identity instead. Set `"transport": "graph"` in `mail` and drop `smtp_host`, `smtp_port`, `smtp_user`, `smtp_password` and `smtp_tls` (the schema refuses them together with it). `mail.from` is then the mailbox the mail is sent as, and `mail.to` the recipients. The Azure deploy needs no mail secret for it.
+
+One admin step is needed in the tenant that owns the mailbox, after the first deploy (the identity does not exist before it): grant the stack's managed identity (the `identityPrincipalId` output of the deploy) the Microsoft Graph `Mail.Send` application permission, and limit it to the `mail.from` mailbox with an Exchange Online application access policy or RBAC for Applications, so it cannot send as anyone else. A shared mailbox needs no license for this. Without that grant Graph answers HTTP 403 and the run prints `ERROR: GRAPH_MAIL_FAILED reason=Graph sendMail failed: HTTP 403`. The sender is `scripts/lib/graph-mail` (Python, standard library only), selected by `DEP_UPDATER_MAIL_TRANSPORT=graph`, and every job that mails through `smtp-mail` uses it.
+
 ## Rotation
 
 Both hosts rotate the same way (GitHub Apps hold two keys at once): generate a new key in the App settings, put it where the job reads it (replace the file on the podman host atomically, or `put-secret` a new version in Key Vault), run `doctor`, then run each job that reads a key once (`clu-azure-deploy start` and `runs` in Azure, `systemctl --user start` on a podman host) and confirm it finished successfully. Delete the old key only after that: `doctor` exercises the `github-repo-lint` path only, and in Azure it reports that the run started, not that it finished. No image rebuild or restart is involved. See [github-app-auth.md](./github-app-auth.md#rotation).
@@ -224,12 +230,6 @@ Both hosts rotate the same way (GitHub Apps hold two keys at once): generate a n
 - Azure Files is an SMB share, so file locks there are local to one run. That is fine because each job is one execution; do not point two executions of the same job at one share at once.
 
 ## Cutting over the digest checkpoint
-
-### Mail from Azure without a password: `mail.transport: "graph"`
-
-Password SMTP AUTH is being retired by Microsoft and is blocked by security defaults, so the Azure instance can send its reports through Microsoft Graph as the stack's managed identity instead. Set `"transport": "graph"` in `mail` and drop `smtp_host`, `smtp_port`, `smtp_user`, `smtp_password` and `smtp_tls` (the schema refuses them together with it). `mail.from` is then the mailbox the mail is sent as, and `mail.to` the recipients. The Azure deploy needs no mail secret for it.
-
-One admin step is needed in the tenant that owns the mailbox, after the first deploy (the identity does not exist before it): grant the stack's managed identity (the `identityPrincipalId` output of the deploy) the Microsoft Graph `Mail.Send` application permission, and limit it to the `mail.from` mailbox with an Exchange Online application access policy or RBAC for Applications, so it cannot send as anyone else. A shared mailbox needs no license for this. Without that grant Graph answers HTTP 403 and the run prints `ERROR: GRAPH_MAIL_FAILED reason=Graph sendMail failed: HTTP 403`. The sender is `scripts/lib/graph-mail` (Python, standard library only), selected by `DEP_UPDATER_MAIL_TRANSPORT=graph`, and every job that mails through `smtp-mail` uses it.
 
 The audit-log digest keeps its checkpoint in the state directory. Before moving the digest from the bare-metal timer to `clu` (or to fresh state), stop the old timer so no writer is running, copy `audit-log-digest` state to the new state directory or share, run one delivery and confirm the email arrives, then disable the old timer. To roll back, stop the `clu` timer and re-enable the old one with the copied state. Starting from empty state re-sends the lookback window once.
 
