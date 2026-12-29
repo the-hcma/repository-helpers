@@ -78,6 +78,7 @@ agent_review_loop_wait_agents=''
 # owner-wide daily probe, never decides whether this head was answered (repository-helpers#1113).
 declare -A agent_review_loop_wait_since=()
 agent_review_loop_wait_expired=''
+declare -gA agent_review_loop_wait_expired_at=()
 agent_review_loop_run_noted_head=''
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -767,6 +768,9 @@ cmd_request() {
   # 1 from the loop's per-head ask: a quota probe still open (on this or another PR) must not stop the ask for a new head.
   local -r per_head="${4:-0}"
   local repo pr owner name snapshot request_exit
+  # The loop's per-head ask judges 'already requested' for this head: a Copilot request still listed from an earlier head
+  # is no ask for this one (repository-helpers#1124). A hand-run request keeps the plain rule.
+  local -x AGENT_REVIEW_REQUEST_PER_HEAD="${4:-0}"
 
   repo="$(agent_review_resolve_repo "${1:-}")"
   read -r owner name < <(agent_review_repo_parts "${repo}")
@@ -1745,6 +1749,7 @@ agent_review_loop_wait_reset_head() {
     agent_review_loop_wait_agents=''
     agent_review_loop_wait_since=()
     agent_review_loop_wait_expired=''
+    agent_review_loop_wait_expired_at=()
   fi
 }
 
@@ -1878,6 +1883,7 @@ cmd_loop_wait_expire_if_stale() {
   fi
   agent_review_loop_wait_remove "${agent}"
   agent_review_loop_wait_expired="${agent_review_loop_wait_expired:+${agent_review_loop_wait_expired} }${agent}"
+  agent_review_loop_wait_expired_at["${agent}"]="${now}"
   printf 'wait-for-agent-review: %s review of head %s not seen after %ss - no longer waiting for it on this head (repository-helpers#408)\n' \
     "${agent}" "${agent_review_loop_wait_head:0:7}" "$(( now - since ))" >&2
   agent_review_quota_note_unanswered_ask_for_agent "${agent}" "${AGENT_REVIEW_GITHUB_REPO:-}#${agent_review_loop_wait_head:0:12}"
@@ -1969,6 +1975,20 @@ cmd_loop_agent_response_seen() {
   return 1
 }
 
+# cmd_loop_round_cap_reached <repo> <snapshot>: true when the PR has had its round cap of reviews that left feedback
+# (cap 0: never). The cap decision belongs to the main loop, so nothing here asks another reviewer once it is reached.
+cmd_loop_round_cap_reached() {
+  local -r repo="$1"
+  local -r snapshot="$2"
+  local max_rounds rounds
+
+  max_rounds="$(agent_review_max_rounds_effective "${repo}" 2>/dev/null)" || return 1
+  [[ "${max_rounds}" =~ ^[0-9]+$ ]] && (( max_rounds > 0 )) || return 1
+  [[ -n "${snapshot}" ]] || return 1
+  rounds="$(agent_review_feedback_rounds_from_snapshot "${snapshot}" 2>/dev/null)" || return 1
+  [[ "${rounds}" =~ ^[0-9]+$ ]] && (( rounds >= max_rounds ))
+}
+
 cmd_loop_refresh_waiting_agents() {
   local -r repo="$1"
   local -r pr="$2"
@@ -1981,9 +2001,22 @@ cmd_loop_refresh_waiting_agents() {
   for agent in ${agents}; do
     if cmd_loop_agent_response_seen "${repo}" "${pr}" "${head}" "${agent}" "${snapshot}"; then
       agent_review_loop_wait_remove "${agent}"
+      # A reviewer that ran out of quota after it was asked has no review coming: try the next one on this same head
+      # instead of leaving the loop with nothing to wait on (a later pass would find the head unchanged, repository-
+      # helpers#1124). A review that landed, and the round cap, do not ask anyone.
+      if { agent_review_agent_quota_exhausted_for_agent "${agent}" || agent_review_agent_quota_unavailable_for_agent "${agent}"; } \
+        && ! cmd_loop_round_cap_reached "${repo}" "${snapshot}"; then
+        cmd_loop_maybe_request_agents_on_head "${repo}" "${pr}" "${head}" "" || true
+      fi
     elif cmd_loop_wait_expire_if_stale "${agent}"; then
-      # Fall through the chain on this same head: ask the next enabled reviewer now, not on the next push.
-      cmd_loop_maybe_request_agents_on_head "${repo}" "${pr}" "${head}" "" || true
+      # Fall through the chain on this same head: ask the next enabled reviewer now, not on the next push. A PR at its
+      # round cap is the main loop's to decide: another review would only start another round (repository-helpers#1124).
+      if cmd_loop_round_cap_reached "${repo}" "${snapshot}"; then
+        printf 'wait-for-agent-review: %s wait ended at the round cap - no other reviewer is asked for head %s\n' \
+          "${agent}" "${head:0:7}" >&2
+      else
+        cmd_loop_maybe_request_agents_on_head "${repo}" "${pr}" "${head}" "" || true
+      fi
     fi
   done
 }
@@ -2002,7 +2035,7 @@ cmd_loop_track_outstanding_agent_reviews() {
     fi
     # A wait that already ran out on this head is not opened again: the request stays listed on the PR for as long
     # as the reviewer is silent, and re-adding it would restart the clock forever (repository-helpers#1113).
-    if [[ " ${agent_review_loop_wait_expired:-} " == *" ${agent} "* ]]; then
+    if agent_review_quota_wait_ended_for_agent "${agent}"; then
       continue
     fi
     agent_review_use_agent "${agent}"
@@ -2071,6 +2104,10 @@ cmd_loop_nothing_outstanding() {
     if ! agent_review_reviewers_is_enabled "${agent}" "${repo}"; then
       continue
     fi
+    # An expired or never-answering request still listed on the PR does not block the idle gate.
+    if agent_review_quota_wait_ended_for_agent "${agent}"; then
+      continue
+    fi
     agent_review_use_agent "${agent}"
     if declare -F agent_review_profile_review_outstanding >/dev/null 2>&1 \
       && agent_review_profile_review_outstanding "${snapshot}" "${head}" "${repo}" "${pr}"; then
@@ -2115,6 +2152,9 @@ cmd_loop_fallback_review_outstanding() {
   saved_agent="${AGENT_REVIEW_AGENT:-copilot}"
   for agent in copilot bugbot; do
     if ! agent_review_reviewers_is_enabled "${agent}" "${repo}"; then
+      continue
+    fi
+    if agent_review_quota_wait_ended_for_agent "${agent}"; then
       continue
     fi
     agent_review_use_agent "${agent}"
@@ -2906,6 +2946,12 @@ cmd_loop_handle_coderabbit_rate_limit() {
         if (( handoff_exit != 1 )); then
           return "${handoff_exit}"
         fi
+      fi
+      # The fallback reviewers asked on this head keep their own clocks while CodeRabbit cools down: a silent request
+      # expires, and the next reviewer is asked, after its configured wait, not when the whole cooldown ends
+      # (repository-helpers#1124).
+      if [[ -n "${snapshot}" ]]; then
+        cmd_loop_refresh_waiting_agents "${repo}" "${pr}" "${head}" "${snapshot}"
       fi
       remaining="$(agent_review_agent_quota_seconds_until_retry_for_agent 'coderabbit' || true)"
       if [[ -z "${remaining}" ]]; then
@@ -4044,6 +4090,14 @@ cmd_loop_stop_for_human_review() {
   printf 'PR #%s review loop stopped: %s asks for a human review of head %s (CI green, nothing unanswered; ' \
     "${pr}" "${reviewer}" "${head:0:7}" >&2
   printf 'not an approval, the merge decision is the operator'"'"'s)\n' >&2
+  # The stop comes before CodeRabbit's watchdog can ask for a full review, so a head CodeRabbit has not reviewed would
+  # sit with no ask at all: name the command that asks it, so the operator can get the second opinion (repository-
+  # helpers#1124).
+  if agent_review_reviewers_is_enabled coderabbit "${repo}" \
+    && [[ "$(agent_review_coderabbit_head_state "${repo}" "${head}" 2>/dev/null || true)" != 'completed' ]]; then
+    printf 'NOTE: AGENT_REVIEW_HUMAN_REVIEW_CODERABBIT_NOT_ASKED pr=#%s repo=%s head=%s ask="%s request --pr %s --repo %s --confirm-clean"\n' \
+      "${pr}" "${repo}" "${head:0:7}" "${script_dir}/wait-for-agent-review" "${pr}" "${repo}" >&2
+  fi
   agent_review_loop_set_stop 'HUMAN_REVIEW_REQUESTED' \
     "${reviewer} asks for a human review of head ${head:0:7} (not an approval): ${summary:-no summary given}"
   return 16
