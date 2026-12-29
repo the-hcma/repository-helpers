@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# Tests for the loop's wait on GitHub's own Copilot review run (repository-helpers#1113, #1124): a run that is
+# still going keeps the Copilot wait open up to AGENT_REVIEW_COPILOT_RUN_MAX_S, and a finished one ends it.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+wait_script="${script_dir}/../scripts/wait-for-agent-review"
+readonly wait_script
+
+work_dir="$(mktemp -d)"
+readonly work_dir
+trap 'rm -rf "${work_dir}"' EXIT
+export HOME="${work_dir}/home"
+mkdir -p "${HOME}"
+export AGENT_REVIEW_ENV_FILE=/dev/null
+export AGENT_REVIEW_LOOP_LOG=0
+export AGENT_REVIEW_QUOTA_FALLBACK_CHAIN=copilot,coderabbit
+unset AGENT_REVIEW_AGENT AGENT_REVIEW_GITHUB_REPO
+
+# Fake gh: a quota refresh reads the account's PR timelines and a reviewer lookup reads the repository's custom
+# properties; both answer with nothing (no network in tests), so only the state each case writes decides.
+fake_bin="${work_dir}/bin"
+mkdir -p "${fake_bin}"
+cat >"${fake_bin}/gh" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  *graphql*)
+    printf '{"data":{"viewer":{"pullRequests":{"nodes":[]}}}}\n'
+    exit 0
+    ;;
+esac
+filter='.'
+while (( $# > 0 )); do
+  if [[ "$1" == '--jq' ]]; then
+    filter="$2"
+    shift
+  fi
+  shift
+done
+printf '[]' | exec jq -r "${filter}"
+FAKE
+chmod +x "${fake_bin}/gh"
+export PATH="${fake_bin}:${PATH}"
+
+
+printf '\n=== a Copilot review run that is still going keeps the wait open (#1113) ===\n'
+run_case() {
+  # $1 = JSON of the Actions runs; $2 = shell run after the stubs
+  cat >"${work_dir}/run.sh" <<'RUNSH'
+set -uo pipefail
+source "${WAIT_SCRIPT}"
+export AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE="${WORK_DIR}/run.env"
+rm -f "${WORK_DIR}/run.env"
+export AGENT_REVIEW_GITHUB_REPO=o/r
+ar_runner_gh_api_stream() { printf '%s' "${RUNS_JSON}"; }
+agent_review_use_agent() { :; }
+RUNSH
+  printf '%s\n' "$2" >>"${work_dir}/run.sh"
+  WAIT_SCRIPT="${wait_script}" WORK_DIR="${work_dir}" RUNS_JSON="$1" timeout 30 bash "${work_dir}/run.sh" 2>&1 || true
+}
+runs_running='{"workflow_runs":[{"path":"dynamic/agents/copilot-pull-request-reviewer","status":"in_progress","created_at":"2026-12-28T17:08:29Z"}]}'
+runs_done='{"workflow_runs":[{"path":"dynamic/agents/copilot-pull-request-reviewer","status":"completed","created_at":"2026-12-28T17:08:29Z"}]}'
+runs_other='{"workflow_runs":[{"path":".github/workflows/ci.yml","status":"in_progress","created_at":"2026-12-28T17:08:29Z"}]}'
+out="$(run_case "${runs_running}" 'agent_review_copilot_review_run_state o/r deadbeef1')"
+assert_contains "a queued or running review run reads as running" "$out" "running"
+out="$(run_case "${runs_done}" 'agent_review_copilot_review_run_state o/r deadbeef1')"
+assert_contains "a completed review run reads as finished" "$out" "finished"
+out="$(run_case "${runs_other}" 'agent_review_copilot_review_run_state o/r deadbeef1')"
+assert_contains "a head with no review run reads as none" "$out" "none"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${runs_running}" 'rc=0; agent_review_copilot_review_run_state o/r "not a sha" || rc=$?; echo rc=$rc')"
+assert_contains "an unreadable head is unknown and fails" "$out" "rc=1"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+stale='agent_review_loop_wait_add copilot deadbeef1
+agent_review_loop_wait_since[copilot]=$(( $(date +%s) - 1000 ))
+agent_review_copilot_quota_note_unanswered_ask() { :; }
+rc=0; cmd_loop_wait_expire_if_stale copilot || rc=$?
+echo rc=$rc wait=[${agent_review_loop_wait_agents}]'
+out="$(run_case "${runs_running}" "${stale}")"
+assert_contains "a wait past its limit stays open while the review run is going" "$out" "rc=1 wait=[copilot]"
+assert_contains "the loop says it is waiting for the run" "$out" "still running"
+out="$(run_case "${runs_done}" "${stale}")"
+assert_contains "a run that has just finished gets one more pass before the wait ends" "$out" "rc=1 wait=[copilot]"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${runs_done}" 'agent_review_loop_wait_add copilot deadbeef1
+agent_review_loop_wait_since[copilot]=$(( $(date +%s) - 1000 ))
+agent_review_copilot_quota_note_unanswered_ask() { :; }
+cmd_loop_wait_expire_if_stale copilot || true
+agent_review_loop_run_finished_at=$(( $(date +%s) - 30 ))
+agent_review_loop_run_state_at=0
+rc=0; cmd_loop_wait_expire_if_stale copilot || rc=$?
+echo rc=$rc wait=[${agent_review_loop_wait_agents}]')"
+assert_contains "a finished run with no review ends the wait on a later pass" "$out" "rc=0 wait=[]"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${runs_running}" 'export AGENT_REVIEW_COPILOT_RUN_MAX_S=60
+agent_review_loop_wait_add copilot deadbeef1
+agent_review_loop_wait_since[copilot]=$(( $(date +%s) - 100 ))
+agent_review_copilot_quota_note_unanswered_ask() { :; }
+rc=0; cmd_loop_wait_expire_if_stale copilot || rc=$?
+echo rc=$rc wait=[${agent_review_loop_wait_agents}]')"
+assert_contains "a nonzero run maximum below the probe TTL is the total limit" "$out" "rc=0 wait=[]"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${runs_running}" 'ar_runner_gh_api_stream() { echo x >>"${WORK_DIR}/lookups"; printf "%s" "${RUNS_JSON}"; }
+rm -f "${WORK_DIR}/lookups"
+agent_review_loop_wait_add copilot deadbeef1
+agent_review_loop_wait_since[copilot]=$(( $(date +%s) - 1000 ))
+cmd_loop_wait_expire_if_stale copilot || true
+cmd_loop_wait_expire_if_stale copilot || true
+cmd_loop_wait_expire_if_stale copilot || true
+echo lookups=$(wc -l <"${WORK_DIR}/lookups" | tr -d " ")')"
+assert_contains "three refreshes in one pass read the run list once" "$out" "lookups=1"
+out="$(run_case "${runs_other}" "${stale}")"
+assert_contains "no review run at all ends the wait" "$out" "rc=0 wait=[]"
+for st in queued waiting pending requested; do
+  run_path='dynamic/agents/copilot-pull-request-reviewer'
+  run_json="{\"workflow_runs\":[{\"path\":\"${run_path}\",\"status\":\"${st}\","
+  run_json+='"created_at":"2026-12-28T17:08:29Z"}]}'
+  out="$(run_case "${run_json}" 'agent_review_copilot_review_run_state o/r deadbeef1')"
+  assert_contains "a ${st} review run reads as running" "$out" "running"
+done
+runs_newest_done='{"workflow_runs":[{"path":"dynamic/agents/copilot-pull-request-reviewer","status":"in_progress","created_at":"2026-12-28T17:00:00Z"},{"path":"dynamic/agents/copilot-pull-request-reviewer","status":"completed","created_at":"2026-12-28T17:08:29Z"}]}'
+out="$(run_case "${runs_newest_done}" 'agent_review_copilot_review_run_state o/r deadbeef1')"
+assert_contains "only the newest review run counts" "$out" "finished"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${runs_running}" 'ar_runner_gh_api_stream() { return 1; }
+export AGENT_REVIEW_COPILOT_RUN_MAX_S=0
+agent_review_loop_wait_add copilot deadbeef1
+agent_review_loop_wait_since[copilot]=$(( $(date +%s) - 5000 ))
+agent_review_copilot_quota_note_unanswered_ask() { :; }
+rc=0; cmd_loop_wait_expire_if_stale copilot || rc=$?
+echo rc=$rc wait=[${agent_review_loop_wait_agents}]')"
+assert_contains "an unreadable run list ends the wait" "$out" "rc=0 wait=[]"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${runs_running}" 'export AGENT_REVIEW_COPILOT_RUN_MAX_S=3600
+agent_review_loop_wait_add copilot deadbeef1
+agent_review_loop_wait_since[copilot]=$(( $(date +%s) - 4000 ))
+agent_review_copilot_quota_note_unanswered_ask() { :; }
+rc=0; cmd_loop_wait_expire_if_stale copilot || rc=$?
+echo rc=$rc wait=[${agent_review_loop_wait_agents}]')"
+assert_contains "a run that stays queued past the total limit ends the wait" "$out" "rc=0 wait=[]"
+
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${runs_done}" 'agent_review_loop_wait_add copilot deadbeef1
+agent_review_loop_wait_since[copilot]=$(( $(date +%s) - 1000 ))
+agent_review_copilot_quota_note_unanswered_ask() { :; }
+cmd_loop_wait_expire_if_stale copilot || true
+agent_review_copilot_review_run_state() { printf "running\n"; }
+agent_review_loop_run_state_at=0
+cmd_loop_wait_expire_if_stale copilot || true
+agent_review_copilot_review_run_state() { printf "finished\n"; }
+agent_review_loop_run_state_at=0
+agent_review_loop_run_finished_at=$(( $(date +%s) - 30 ))
+rc=0; cmd_loop_wait_expire_if_stale copilot || rc=$?
+echo rc=$rc wait=[${agent_review_loop_wait_agents}]')"
+assert_contains "a run that starts again on the head restarts the grace period of its end" "$out" "rc=1 wait=[copilot]"
+
+test_summary
