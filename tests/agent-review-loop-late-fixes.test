@@ -9,6 +9,8 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly script_dir
 
 # shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+# The quota checker judges "today" by the host's local day and these cases build UTC times of day, so pin both.
+export TZ=UTC
 source "${script_dir}/lib/test-assert"
 test_init
 
@@ -88,13 +90,14 @@ export AGENT_REVIEW_QUOTA_LOCK_WAIT_S=1
 mkdir -p "${WORK_DIR}/cache"
 rm -f "${WORK_DIR}/ready"; mkfifo "${WORK_DIR}/ready"
 # The holder tells us over the fifo that it holds the lock, so the write below always meets a busy lock.
-flock --exclusive "${AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE}.lock" sh -c "echo held >\"${WORK_DIR}/ready\"; sleep 5" &
+rm -f "${WORK_DIR}/release"; mkfifo "${WORK_DIR}/release"
+flock --exclusive "${AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE}.lock" sh -c "echo held >\"${WORK_DIR}/ready\"; read -r _ <\"${WORK_DIR}/release\"" &
 holder=$!
 read -r _ <"${WORK_DIR}/ready"
 agent_review_copilot_quota_note_unanswered_ask "o/r#bbbb"
 agent_review_copilot_quota_read_cache || true
 echo asks=${agent_review_copilot_quota_unanswered_asks:-?}
-kill $holder 2>/dev/null; wait 2>/dev/null')"
+echo done >"${WORK_DIR}/release"; wait 2>/dev/null')"
 assert_contains "a lock that stays busy is reported and the write still happens" "$out" "busy after 1s"
 assert_contains "a busy lock does not lose the count" "$out" "asks=1"
 # shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
@@ -248,6 +251,7 @@ agent_review_quota_observe_agent_on_pr o/r 1 newhead "${SNAP}" "[]" || true
 agent_review_copilot_quota_read_cache || true
 echo exhausted=${agent_review_copilot_quota_exhausted_today:-?}')"
 assert_contains "a Copilot review from earlier today does not erase an exhaustion recorded since" "$out" "exhausted=1"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
 late_tail='
 agent_review_quota_observe_agent_on_pr o/r 1 newhead "${SNAP}" "[]" || true
 agent_review_agent_quota_unavailable_for_agent copilot && echo after=unavailable || echo after=available'
@@ -331,12 +335,14 @@ rm -f "${WORK_DIR}/calls"
 AGENT_REVIEW_REQUEST_PER_HEAD=1 LISTED=1 agent_review_profile_request o/r 5
 cat "${WORK_DIR}/calls"')"
 assert_not_contains "nothing is removed when no request is listed" "$out" "DELETE"
+assert_contains "the request is still sent when none is listed" "$out" "CALL gh api --method POST"
 # shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
 out="$(run_case "${drop_stubs}"'
 rm -f "${WORK_DIR}/calls"
 agent_review_profile_request o/r 5
 cat "${WORK_DIR}/calls"')"
 assert_not_contains "a hand-run request never removes one" "$out" "DELETE"
+assert_contains "a hand-run request is still sent" "$out" "CALL gh api --method POST"
 
 printf '\n=== feedback that ends the loop in the CI phase still asks the first reviewer (#1124) ===\n'
 # shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
@@ -345,11 +351,13 @@ agent_review_repo_parts() { printf "o r\n"; }
 agent_review_graphql_pr_snapshot() { printf "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"%s\"}}}}" "${HEAD_NOW}"; }
 wait_ar_jq_snapshot() { jq -r "$2" <<<"$1"; }
 agent_review_reviewers_is_enabled() { return 0; }
-agent_review_agent_requested_from_snapshot() { return 1; }
+agent_review_use_agent() { cur_agent="$1"; }
+agent_review_agent_requested_from_snapshot() { [[ "${cur_agent:-}" == copilot && -e "${WORK_DIR}/asked" ]]; }
 agent_review_agent_quota_status_label() { printf "unavailable today\n"; }
 agent_review_coderabbit_head_state() { printf "%s\n" "${CR_NOW:-in_progress}"; }
-cmd_loop_maybe_request_agents_on_head() { echo "ASK head=$3"; if [[ "${ASK_WORKS:-1}" == 1 ]]; then agent_review_loop_wait_add copilot "$3"; fi; }'
+cmd_loop_maybe_request_agents_on_head() { echo "ASK head=$3"; if [[ "${ASK_WORKS:-1}" == 1 ]]; then : >"${WORK_DIR}/asked"; fi; }'
 out="$(run_case "${triage_stubs}"'
+rm -f "${WORK_DIR}/asked"
 HEAD_NOW=head1 cmd_loop_ask_reviewers_before_triage o/r 7')"
 assert_contains "the first reviewer is asked on the head before the loop returns 3" "$out" "ASK head=head1"
 assert_contains "the NOTE names the reviewer that was asked" "$out" 'asked="copilot,coderabbit(on push)"'
@@ -365,8 +373,13 @@ HEAD_NOW=head2 cmd_loop_ask_reviewers_before_triage o/r 7')"
 assert_count_equals "a head already asked is not asked again on a later stop" "$out" "ASK head=head1" 0
 assert_contains "a new head is asked again" "$out" "ASK head=head2"
 out="$(run_case "${triage_stubs}"'
-ASK_WORKS=0 HEAD_NOW=head3 cmd_loop_ask_reviewers_before_triage o/r 7')"
+rm -f "${WORK_DIR}/asked"; ASK_WORKS=0 HEAD_NOW=head3 cmd_loop_ask_reviewers_before_triage o/r 7')"
 assert_contains "a reviewer that could not be asked is reported as not asked" "$out" 'not_asked="copilot(unavailable today),bugbot(unavailable today)"'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${triage_stubs}"'
+cmd_loop_maybe_request_agents_on_head() { echo "ASK dying"; exit 9; }
+HEAD_NOW=head5 cmd_loop_ask_reviewers_before_triage o/r 7 >/dev/null 2>&1; echo survived=$?')"
+assert_contains "a request that ends its shell does not end the loop's exit 3 path" "$out" "survived=0"
 loop_body="$(awk '/^cmd_loop\(\) \{/,/^}/' "${wait_script}")"
 assert_count_equals "all three CI-phase exits for feedback ask first (the held paths do not)" "${loop_body}" \
   "cmd_loop_ask_reviewers_before_triage" 3
