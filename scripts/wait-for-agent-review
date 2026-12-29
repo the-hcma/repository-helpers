@@ -78,6 +78,7 @@ agent_review_loop_wait_agents=''
 # owner-wide daily probe, never decides whether this head was answered (repository-helpers#1113).
 declare -A agent_review_loop_wait_since=()
 agent_review_loop_wait_expired=''
+agent_review_loop_run_noted_head=''
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly script_dir
@@ -179,6 +180,7 @@ Environment:
   AGENT_REVIEW_MAX_ROUNDS       Review rounds before the loop accepts a PR with CI green and nothing unanswered
                                 (default: the agent-review-max-rounds repo property, else 5; 0 means no cap)
   AGENT_REVIEW_PROBE_REQUESTED_TTL  Expire outstanding Copilot/Bugbot probe waits (default: 15m)
+  AGENT_REVIEW_COPILOT_RUN_MAX_S    Total Copilot wait in seconds, run or not (default: 3600; 0: no limit)
   AGENT_REVIEW_UNANSWERED_ASKS_MAX  Copilot asks that expire with no review and no confirmation before Copilot counts as
                                 unavailable for the local day (no quota or entitlement here; default 2, 0 off); any review
                                 seen later clears it. The Copilot quota cache is kept per repository owner
@@ -1792,26 +1794,92 @@ agent_review_loop_wait_remove() {
   unset "agent_review_loop_wait_since[${agent}]"
 }
 
+# cmd_loop_copilot_run_state_cached <head>: sets agent_review_loop_run_state_value to the state of Copilot's review
+# run for <head>, read from GitHub at most once every 15 seconds (the loop refreshes the same wait several times per
+# poll); a new head reads afresh.
+agent_review_loop_run_state_head=''
+agent_review_loop_run_state_at=0
+agent_review_loop_run_state_value=''
+cmd_loop_copilot_run_state_cached() {
+  local -r head="$1"
+  local now
+
+  printf -v now '%(%s)T' -1
+  if [[ "${agent_review_loop_run_state_head}" != "${head}" ]] || (( now - agent_review_loop_run_state_at >= 15 )); then
+    agent_review_loop_run_state_value="$(agent_review_copilot_review_run_state "${AGENT_REVIEW_GITHUB_REPO:-}" "${head}" || true)"
+    agent_review_loop_run_state_head="${head}"
+    agent_review_loop_run_state_at="${now}"
+  fi
+}
+
+# cmd_loop_epoch_s: the current time in epoch seconds (a function so a test can move the clock).
+cmd_loop_epoch_s() {
+  printf '%(%s)T\n' -1
+}
+
 # cmd_loop_wait_expire_if_stale <agent>: ends the wait for <agent> on this head once it has run for
 # AGENT_REVIEW_PROBE_REQUESTED_TTL seconds (counted from this loop's own add, so another PR's ask never moves it).
 # The expired agent is not waited for again on this head, and Copilot's quota cache is told the ask went
-# unanswered. Returns 0 when the wait ended, 1 otherwise.
+# unanswered. For Copilot the wait goes on past that while GitHub's review run for the head is still going, up to
+# AGENT_REVIEW_COPILOT_RUN_MAX_S in all (the round-cap hold, cmd_loop_cap_hold_for_requested, uses the plain TTL).
+# Returns 0 when the wait ended, 1 otherwise.
 cmd_loop_wait_expire_if_stale() {
   local -r agent="$1"
-  local since now ttl
+  local since now ttl run_max run_state run_limit_text
 
   [[ " ${agent_review_loop_wait_agents} " == *" ${agent} "* ]] || return 1
   # CodeRabbit reviews on push and has its own cooldown and rate-limit waits; only the asked reviewers expire here.
   [[ "${agent}" == 'copilot' || "${agent}" == 'bugbot' ]] || return 1
   since="${agent_review_loop_wait_since[${agent}]:-}"
   [[ "${since}" =~ ^[0-9]+$ ]] || return 1
-  printf -v now '%(%s)T' -1
+  now="$(cmd_loop_epoch_s)"
   ttl="$(agent_review_probe_requested_ttl_s)"
-  (( now - since >= ttl )) || return 1
+  run_max="$(cmd_loop_setting_seconds AGENT_REVIEW_COPILOT_RUN_MAX_S 3600)"
+  # A nonzero Copilot maximum is the total limit, whatever the probe TTL: past it the wait ends without a lookup.
+  if [[ "${agent}" == 'copilot' ]] && (( run_max > 0 && now - since >= run_max )); then
+    :
+  else
+    (( now - since >= ttl )) || return 1
+    # Copilot's review is produced by a GitHub Actions run that is visible: while it is still going, the review is
+    # on its way however long it takes, so the wait goes on (the run ending with no review, or no run at all, ends
+    # it). A run that has just finished gets one more pass first: its review may have landed after this pass read
+    # the PR, and the next pass reads it afresh.
+    if [[ "${agent}" == 'copilot' ]]; then
+      cmd_loop_copilot_run_state_cached "${agent_review_loop_wait_head}"
+      run_state="${agent_review_loop_run_state_value}"
+      # The lookup can take a while: judge the total limit again on a fresh clock, so an overdue answer ends the wait now.
+      now="$(cmd_loop_epoch_s)"
+      if (( run_max > 0 && now - since >= run_max )); then
+        run_state='overdue'
+      fi
+      if [[ "${run_state}" == 'running' ]]; then
+        # A run that starts again on this head restarts the grace period of its own end.
+        agent_review_loop_run_finished_head=''
+        if [[ "${agent_review_loop_run_noted_head:-}" != "${agent_review_loop_wait_head}" ]]; then
+          run_limit_text='no upper limit'
+          (( run_max == 0 )) || run_limit_text="up to ${run_max}s in all"
+          agent_review_loop_run_noted_head="${agent_review_loop_wait_head}"
+          printf 'wait-for-agent-review: copilot review run for head %s is still running'\
+' — waiting past the %ss limit for it (%s)\n' \
+            "${agent_review_loop_wait_head:0:7}" "${ttl}" \
+            "${run_limit_text}" >&2
+        fi
+        return 1
+      fi
+      if [[ "${run_state}" == 'finished' ]]; then
+        if [[ "${agent_review_loop_run_finished_head:-}" != "${agent_review_loop_wait_head}" ]]; then
+          agent_review_loop_run_finished_head="${agent_review_loop_wait_head}"
+          agent_review_loop_run_finished_at="${now}"
+          return 1
+        fi
+        (( now - ${agent_review_loop_run_finished_at:-0} >= 20 )) || return 1
+      fi
+    fi
+  fi
   agent_review_loop_wait_remove "${agent}"
   agent_review_loop_wait_expired="${agent_review_loop_wait_expired:+${agent_review_loop_wait_expired} }${agent}"
   printf 'wait-for-agent-review: %s review of head %s not seen after %ss - no longer waiting for it on this head (repository-helpers#408)\n' \
-    "${agent}" "${agent_review_loop_wait_head:0:7}" "${ttl}" >&2
+    "${agent}" "${agent_review_loop_wait_head:0:7}" "$(( now - since ))" >&2
   agent_review_quota_note_unanswered_ask_for_agent "${agent}" "${AGENT_REVIEW_GITHUB_REPO:-}#${agent_review_loop_wait_head:0:12}"
   return 0
 }
