@@ -8,7 +8,7 @@ The same image runs on any Linux service host under podman (systemd timers start
 
 | Job | podman host | Azure | Notes |
 | --- | --- | --- | --- |
-| `audit-log-digest` | yes | yes (default) | Light image. The org audit log still needs an owner's `read:audit_log` token (`AUDIT_LOG_DIGEST_TOKEN`), which the installation token cannot replace. Without it the digest still runs and says `AUDIT_LOG_TOKEN_MISSING`. podman: put the token in the env file (mode 600). Azure: store it as a Key Vault secret and set `auditLogTokenSecretName`. |
+| `audit-log-digest` | yes | yes (default) | Light image. The org audit log still needs an owner's `read:audit_log` token (`AUDIT_LOG_DIGEST_TOKEN`), which the installation token cannot replace. Without it the digest still runs and exits 0: the email and the job log carry `NOTE: AUDIT_LOG_NOT_CONFIGURED` and the subject says `audit log not configured`, and only the workflow-file commits are listed. A token that is set and refused (`AUDIT_LOG_TOKEN_REJECTED`, `AUDIT_LOG_ACCESS_DENIED`) still fails the run. podman: put the token in the env file (mode 600). Azure: store it as a Key Vault secret and set `auditLogTokenSecretName`. |
 | `github-repo-lint` | yes | yes (default) | Light image. Read-heavy, matches the per-job table in `github-app-auth.md`. |
 | `secret-audit` | opt in | opt in (`enableSecretAudit`) | Light image. Enabled daily (`0 5 * * *`) in the samples under the App, as a trial (#963). TruffleHog's GitHub source refuses an installation token (it calls `GET /user`), so under the App the job mirror-clones each repository with a fresh token and scans the clone with `trufflehog git` (#1132); the batch's two-hour limit still bounds the whole sweep. Read the first reports before relying on it. A configuration sets `GITHUB_APP_SECRET_SOURCE_SECRET_AUDIT` from `use_app`. |
 | `dep-updater` | opt in | opt in (`enableDepUpdater`) | `full` image (node, pnpm, uv, rust) and a git signing key, because the org requires signed commits. Deploy it in two steps like the SMTP password: leave `depUpdaterSigningKeySecretName` empty, run `put-secret`, then set the name and apply again. Not yet validated end to end; treat the first run as a trial. |
@@ -254,6 +254,28 @@ These hold for each job the entrypoint runs, and a new job follows them: it runs
 - The audit-log digest still needs an owner token for the org audit log (`AUDIT_LOG_DIGEST_TOKEN`, see the table above); `clu doctor` reports whether the installation token can read it itself (it should print INFO, not PASS, because only the owner's token can).
 - The Azure template was compiled and reviewed but not deployed from CI: run `what-if` and read it before `apply`.
 - Azure Files is an SMB share, so file locks there are local to one run. That is fine because each job is one execution; do not point two executions of the same job at one share at once.
+- Azure Files has no Unix file permissions, so `chmod` on the state share is refused. The jobs treat that as a warning and carry on (`WARNING: could not chmod 0600 ...`), so the `0600` that keeps the batch log and the scan transcripts private on a podman host does not apply there. On the share, privacy comes from the storage account's credentials: the template turns off public blob access and requires HTTPS with TLS 1.2, but it does not restrict the network or disable shared-key access, so anyone who holds the storage account key can read the share. Keep that key out of reach and do not mount the share anywhere else. The first `secret-audit` run on Azure ended in about 40 seconds on this refusal before TruffleHog started (#1154); after the change, read the log of the first full run before calling the job working, because the lock file, the intake ledger and the clean-scan record live on the same share and the next unsupported call may stop it.
+- The images are `linux/amd64` only. The Container Apps and the podman host both run amd64, so the workflow builds no arm64 image (a multi-arch build would double the build time and nothing uses it). On an arm64 machine (Apple silicon), run a local container under emulation with `podman run --platform linux/amd64 ...` (or `docker run --platform linux/amd64 ...`); without it the pull fails with a manifest error for the platform.
+
+## What is in an image
+
+`clu-entrypoint version` (and `doctor`, as its first lines; the program is `scripts/clu-version`) prints the image's identity and the version of every tool a job runs, so a report pasted into an issue is enough to reproduce a run with the same tools: the build (12-character commit and full revision, the same values as the `org.opencontainers.image.version` and `.revision` labels), the target (`light` or `full`), the architecture, and `bash`, `git`, `gh`, the `gh-stack` tag, `jq`, `trufflehog`, `uv`, `python`, `node`, `npm`, `corepack`, `cargo`, `cargo-outdated`, `poetry` and `pipenv`. A tool the image does not have prints `not installed`, which is expected for the light image: it carries `bash`, `git`, `gh`, `jq`, `trufflehog` and `python`, and `uv`, `corepack`, `node`, `npm`, `cargo`, `cargo-outdated`, `poetry`, `pipenv` and the `gh-stack` extension are only in the full image. `pnpm` is not listed because each repository's `packageManager` picks it and corepack downloads it on first use. In the full image `uv` must be 0.10.12 or newer: older releases re-resolve the whole lockfile and bypass the release-age gate (#1160), so a bug report from a run with an older `uv` is that bug.
+
+## Reading the full log of an Azure run
+
+The execution list (`clu-azure-deploy runs`) gives a status, not the output. The container's console output goes to the Log Analytics workspace of the stack, in the table `ContainerAppConsoleLogs_CL` (the table without the `_CL` suffix is empty). Take the execution name from `runs`, then run, with the workspace's customer id:
+
+```bash
+az monitor log-analytics query --workspace <customerId> --output tsv --analytics-query \
+  "ContainerAppConsoleLogs_CL | where ContainerGroupName_s startswith '<execution name>' | order by TimeGenerated asc | project TimeGenerated, Stream_s, Log_s"
+```
+
+Things that surprise people:
+
+- Ingestion lags by a few seconds, and the end-of-execution system rows can take up to three minutes: query about five minutes after the run ends.
+- Several lines can share one `TimeGenerated`, so the order is reliable only to the second.
+- `first` is a reserved word in the query language: name a variable `t0` or `t1`, not `first`.
+- A workspace with a daily ingestion cap (the template sets a small one) stops ingesting when it is reached, and the rest of that day's output is lost without a message. The reset hour is the workspace's own, not always 09:00 UTC: read it on the workspace's Daily Cap page, and look for the event the workspace records in its `Operation` table when the cap stops ingestion. A log that ends in the middle of a run may be that, so check the cap before concluding the run crashed.
 
 ## Cutting over the digest checkpoint
 

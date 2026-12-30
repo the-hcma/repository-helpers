@@ -93,7 +93,7 @@ param operatorObjectId string = ''
 @allowed(['User', 'Group', 'ServicePrincipal'])
 param operatorPrincipalType string = 'User'
 
-@description('Key Vault secret holding the org owner token (classic, read:audit_log) that audit-log-digest needs for the org audit log; empty leaves the audit-log section reporting AUDIT_LOG_TOKEN_MISSING. Must exist before the deploy when set.')
+@description('Key Vault secret holding the org owner token (classic, read:audit_log) that audit-log-digest needs for the org audit log; empty leaves the audit-log section reporting AUDIT_LOG_NOT_CONFIGURED (a clean exit). Must exist before the deploy when set.')
 param auditLogTokenSecretName string = ''
 
 @description('Log retention in days. Logs are capped at 0.1 GB/day to bound cost.')

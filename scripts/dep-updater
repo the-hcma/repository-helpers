@@ -2880,17 +2880,23 @@ dep_runner_pnpm_view_version() {
   return "$exit_code"
 }
 
-# dep_runner_sh_stdout <label> -- <shell-command>
+# dep_runner_sh_stdout <label> [--probe] -- <shell-command>
+# --probe: a non-zero exit is an answer the caller handles, not the run's command failure (#1154).
 dep_runner_sh_stdout() {
   local -r label="$1"
   shift
+  local -a probe_opt=()
+  if [[ "${1:-}" == '--probe' ]]; then
+    probe_opt=(--probe)
+    shift
+  fi
   [[ "${1:-}" == '--' ]] || return 2
   shift
   local -r cmd="$*"
   local exit_code out
 
   exit_code=0
-  out="$(runner_sh_stdout "$label" -- "$cmd")" || exit_code=$?
+  out="$(runner_sh_stdout "$label" "${probe_opt[@]}" -- "$cmd")" || exit_code=$?
   printf '%s' "$out"
   return "$exit_code"
 }
@@ -2949,9 +2955,15 @@ dep_runner_uv_dir_stdout() {
   return "$exit_code"
 }
 
-# dep_runner_uv_dir_capture <label> <dir> -- <uv-args…>
-# Captures merged stdout+stderr (for tool error messages).
+# dep_runner_uv_dir_capture [--probe] <label> <dir> -- <uv-args…>
+# Captures merged stdout+stderr (for tool error messages). --probe: a non-zero exit is an
+# answer the caller handles, so it is not recorded as the run's command failure (#1154).
 dep_runner_uv_dir_capture() {
+  local -a probe_opt=()
+  if [[ "${1:-}" == '--probe' ]]; then
+    probe_opt=(--probe)
+    shift
+  fi
   local -r label="$1"
   local -r uv_dir="$2"
   shift 2
@@ -2961,7 +2973,7 @@ dep_runner_uv_dir_capture() {
 
   cmd_quoted="$(runner_quote_cmdline uv "$@")"
   exit_code=0
-  out="$(runner_sh_stdout "$label" -- "cd $(printf '%q' "$uv_dir") && ${cmd_quoted} 2>&1")" || exit_code=$?
+  out="$(runner_sh_stdout "$label" "${probe_opt[@]}" -- "cd $(printf '%q' "$uv_dir") && ${cmd_quoted} 2>&1")" || exit_code=$?
   printf '%s' "$out"
   return "$exit_code"
 }
@@ -6182,14 +6194,24 @@ npm_audit() {
   set +e
   case "$npm_tool" in
     pnpm) raw="$(pnpm_in_project "$scan_root" audit --json 2>/dev/null)" ;;
-    yarn) raw="$(dep_runner_sh_stdout "yarn audit json" -- \
+    yarn) raw="$(dep_runner_sh_stdout "yarn audit json" --probe -- \
       "yarn --cwd $(printf '%q' "$scan_root") audit --json 2>/dev/null")" ;;
-    npm)  raw="$(dep_runner_sh_stdout "npm audit json" -- \
+    npm)  raw="$(dep_runner_sh_stdout "npm audit json" --probe -- \
       "npm audit --prefix $(printf '%q' "$scan_root") --json 2>/dev/null")" ;;
   esac
   exit_code=$?
   set -e
 
+  # A probe exit is not a recorded failure, so a failed audit is named here, on stderr (the run log can be switched off
+  # by --quiet and --report-json): no JSON at all (a crash, no network), an npm error object, or a yarn error event.
+  # Exit 1 with advisories in the JSON is the normal answer and stays quiet.
+  if (( exit_code != 0 )) && [[ "$raw" != '{'* && "$raw" != '['* ]]; then
+    printf 'WARNING: %s audit exited %s with no JSON; no advisories were read for %s\n' "$npm_tool" "$exit_code" "$scan_root" >&2
+  elif [[ "$raw" =~ \"error\"[[:space:]]*:[[:space:]]*\{ || "$raw" =~ \"type\"[[:space:]]*:[[:space:]]*\"error\" ]] \
+    && [[ "$raw" != *'"vulnerabilities"'* && "$raw" != *'"advisories"'* && "$raw" != *'"auditAdvisory"'* ]]; then
+    # npm 11 reports an audit-endpoint failure as JSON with an error object, yarn as an error event; neither has advisories.
+    printf 'WARNING: %s audit reported an error (exit %s); no advisories were read for %s\n' "$npm_tool" "$exit_code" "$scan_root" >&2
+  fi
   [[ -z "$raw" || "$raw" == '{}' || "$raw" == 'null' ]] && return 0
   case "$raw" in
     '{'* | '['*) ;;
@@ -7969,7 +7991,7 @@ py_uv_try_lockfile_with_updates() {
   done
 
   set +e
-  py_uv_floor_lock "uv lock verify" "$scan_root" "${floor_pkgs[@]}" >>"$log_file" 2>&1
+  py_uv_floor_lock --probe "uv lock verify" "$scan_root" "${floor_pkgs[@]}" >>"$log_file" 2>&1
   rc=$?
   set -e
 
@@ -8063,6 +8085,8 @@ py_uv_filter_outdated_lines() {
         fi
       fi
       log "[python/uv] WARNING: could not verify proposed updates against lockfile (non-resolution uv lock failure)."
+      # uv ran as a probe, so its failure is not recorded by the runner: keep the cause on stderr, which --quiet keeps.
+      printf 'WARNING: uv lock failed for a reason other than a resolver conflict: %s\n' "$(py_uv_last_error_line "$(cat "$log_file")")" >&2
       rm -f "$log_file"
       return 1
     fi
@@ -8163,11 +8187,26 @@ py_uv_exclude_newer_cutoff_iso() {
   time_log_epoch_to_iso8601_utc "$cutoff_epoch"
 }
 
-# py_uv_floor_lock <label> <dir> [pkg...]
+# py_uv_last_error_line <text>: the last non-blank line of uv's output, cut to 300 characters; empty (and success) when
+# there is none, so a probe that was killed and printed nothing never ends a `set -e` caller (#1154).
+py_uv_last_error_line() {
+  local line last=''
+  while IFS= read -r line; do
+    [[ "$line" =~ ^[[:space:]]*$ ]] || last="$line"
+  done <<<"$1"
+  printf '%s' "${last:0:300}"
+}
+
+# py_uv_floor_lock [--probe] <label> <dir> [pkg...]
 # uv lock with --exclude-newer-package for each pkg so a raised >= floor cannot
 # resolve a release still inside the 9-day window. Packages with a CVE fix reported by
 # pip-audit are not gated (same exemption as py_version_meets_minimum_release_age).
 py_uv_floor_lock() {
+  local -a probe_opt=()
+  if [[ "${1:-}" == '--probe' ]]; then
+    probe_opt=(--probe)
+    shift
+  fi
   local -r label="$1"
   local -r uv_dir="$2"
   shift 2
@@ -8185,7 +8224,7 @@ py_uv_floor_lock() {
     fi
     lock_args+=(--exclude-newer-package "${pkg}=${cutoff}")
   done
-  dep_runner_uv_dir_capture "$label" "$uv_dir" -- "${lock_args[@]}"
+  dep_runner_uv_dir_capture "${probe_opt[@]}" "$label" "$uv_dir" -- "${lock_args[@]}"
 }
 
 # py_uv_lock_check <label> <dir>
@@ -10730,6 +10769,7 @@ batch_update_all() {
 
   # Use a timestamped branch name so each run gets a fresh branch identity: a
   # fixed name like 'dep-updates/batch' kept its association with an old, closed PR.
+  local relock_cause
   local batch_ts
   batch_ts="$(time_log_date_utc '%Y%m%dT%H%M%S')"
   local branch
@@ -11088,11 +11128,20 @@ batch_update_all() {
                 # Age-gate every original floor pkg, including dropped ones whose
                 # constraints were restored — otherwise the re-lock can pick a
                 # too-young version for a dropped package.
-                py_out="$(py_uv_floor_lock "uv batch lock verify" "$(py_project_root "$worktree_path")" \
+                py_out="$(py_uv_floor_lock --probe "uv batch lock verify" "$(py_project_root "$worktree_path")" \
                   "${orig_floor_pkgs[@]}")" && py_exit=0 || py_exit=$?
                 if (( py_exit != 0 )); then
                   py_uv_restore_after_failed_floor_lock "$(py_project_root "$worktree_path")" "$lock_bak" "$pyproject_bak"
-                  log "[python/uv] Skipping verified floor bumps: dependency resolution failed on re-lock."
+                  if grep -qF 'No solution found when resolving dependencies' <<<"$py_out"; then
+                    log "[python/uv] Skipping verified floor bumps: dependency resolution failed on re-lock."
+                  else
+                    # A probe is not a recorded failure, so a registry outage or an I/O error is recorded here, as the
+                    # initial batch lock does.
+                    log "[python/uv] Skipping verified floor bumps: the re-lock failed for a reason other than a resolver conflict."
+                    relock_cause="$(py_uv_last_error_line "$py_out")"
+                    printf 'WARNING: uv batch re-lock exited %s: %s\n' "$py_exit" "$relock_cause" >&2
+                    dep_updater_append_ecosystem_failure "python/uv: batch re-lock failed (exit ${py_exit}, not a resolver conflict): ${relock_cause}"
+                  fi
                   log "$py_out"
                   uv_floor_batch=0
                   uv_floor_lines=()
