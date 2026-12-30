@@ -2062,6 +2062,35 @@ cmd_loop_track_outstanding_agent_reviews() {
   agent_review_use_agent "${saved_agent}"
 }
 
+# cmd_loop_kill_tree <pid>: ends a background job and everything it started (a runner-executed gh call keeps going, and
+# keeps the inherited quota-lock descriptor open, when only the subshell is killed): TERM to the whole tree, then KILL to
+# whatever is left after a short grace.
+cmd_loop_kill_tree() {
+  local -r root="$1"
+  local pid
+  local -a tree=()
+
+  cmd_loop_collect_tree "${root}"
+  for pid in "${tree[@]}"; do
+    kill -TERM "${pid}" 2>/dev/null || true
+  done
+  run_command "kill tree grace" sleep 1 || true
+  for pid in "${tree[@]}"; do
+    kill -KILL "${pid}" 2>/dev/null || true
+  done
+}
+
+# cmd_loop_collect_tree <pid>: appends the pid and its descendants (children first discovered last) to `tree`.
+cmd_loop_collect_tree() {
+  local -r node="$1"
+  local child
+
+  tree+=("${node}")
+  while read -r child; do
+    [[ -n "${child}" ]] && cmd_loop_collect_tree "${child}"
+  done < <(run_command "list children" pgrep -P "${node}" 2>/dev/null || true)
+}
+
 # cmd_loop_ask_reviewers_before_triage <repo> <pr>: called just before the loop returns 3 for feedback that arrived while
 # CI was still running (or before the head was read for the ask). One reviewer's feedback ended the loop before the first
 # enabled reviewer was asked on the head, so the fix push was reviewed by one reviewer only and the other never saw the
@@ -2093,10 +2122,10 @@ cmd_loop_ask_reviewers_before_triage() {
     ( cmd_loop_maybe_request_agents_on_head "${repo}" "${pr}" "${head}" "" ) >&2 &
     ask_pid=$!
     if (( budget > 0 )); then
-      ( run_command "early ask budget" sleep "${budget}" && kill -TERM "${ask_pid}" 2>/dev/null ) >/dev/null 2>&1 &
+      ( run_command "early ask budget" sleep "${budget}" && cmd_loop_kill_tree "${ask_pid}" ) >/dev/null 2>&1 &
       watchdog_pid=$!
       wait "${ask_pid}" 2>/dev/null || true
-      kill "${watchdog_pid}" 2>/dev/null || true
+      cmd_loop_kill_tree "${watchdog_pid}"
       wait "${watchdog_pid}" 2>/dev/null || true
     else
       wait "${ask_pid}" 2>/dev/null || true
@@ -3119,8 +3148,8 @@ cmd_loop_handle_coderabbit_rate_limit() {
       fi
       snapshot_head="$(wait_ar_jq_snapshot "${snapshot}" '.data.repository.pullRequest.headRefOid' 2>/dev/null || true)"
       if [[ "${snapshot_head}" != "${head}" ]]; then
-        # A new commit arrived: its asks are counted afresh, so let the loop pick the new head up.
-        return 1
+        # A new commit arrived: its asks are counted afresh, so the caller reloads the loop on the new head.
+        return 0
       fi
       if agent_review_agent_signed_off_on_head "${snapshot}" "${head}" "${repo}" "${pr}"; then
         return 1
@@ -3285,7 +3314,7 @@ cmd_loop_handle_coderabbit_rate_limit() {
 #   nudge   — post an explicit PR comment / request (Copilot, Bugbot).
 # Escalates to the next agent when a request is blocked or quota is exhausted.
 cmd_loop_maybe_request_agents_on_head() {
-  local repo pr head last_head skip_probe_mark agent profiles_dir profile_path request_exit
+  local repo pr head last_head skip_probe_mark agent profiles_dir profile_path request_exit bugbot_lock
   local saved_agent current_agent owner name snapshot
 
   repo="$(agent_review_resolve_repo "${1:-}")"
@@ -3379,10 +3408,17 @@ cmd_loop_maybe_request_agents_on_head() {
     fi
     # An ask an earlier loop run already made on this head (recorded next to the quota cache) is waited for, not repeated:
     # the comment-based request of Bugbot has no sent hook of its own, and its check can take a while to show.
+    # The recheck, the request and the record are one step under the quota lock, so two loops starting on one head
+    # post one `bugbot run`.
+    bugbot_lock=0
+    if [[ "${agent}" == 'bugbot' ]] && agent_review_copilot_quota_lock_acquire; then
+      bugbot_lock=1
+    fi
     if [[ "${agent}" == 'bugbot' ]] && agent_review_head_ask_recorded bugbot "${repo}" "${pr}" "${head}"; then
       printf 'wait-for-agent-review: bugbot was already asked on head %s of PR #%s by an earlier run — waiting for it, not asking again\n' \
         "${head:0:7}" "${pr}" >&2
       agent_review_loop_wait_add "${agent}" "${head}"
+      (( bugbot_lock == 0 )) || agent_review_copilot_quota_lock_release
       break
     fi
     request_exit=0
@@ -3390,6 +3426,7 @@ cmd_loop_maybe_request_agents_on_head() {
     if (( request_exit == 0 )) && [[ "${agent}" == 'bugbot' ]]; then
       agent_review_head_ask_record bugbot "${repo}" "${pr}" "${head}"
     fi
+    (( bugbot_lock == 0 )) || agent_review_copilot_quota_lock_release
     if (( request_exit == 7 )); then
       # Do not org-exhaust Bugbot when this PR's repo is only in disabled_repos (#449).
       if [[ "${agent}" == 'bugbot' ]] \
