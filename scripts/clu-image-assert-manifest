@@ -2,29 +2,72 @@
 # clu-image-assert-manifest <image-ref>... — fail unless every published reference is one plain image manifest
 # (repository-helpers#1171). A manifest list or an OCI index (what BuildKit pushes when it adds a provenance
 # attestation) is stored on GHCR as one tagged version plus an untagged version for each child, and the prune cannot
-# tell those children from leftovers. Run by .github/workflows/container.yml after the push.
+# tell those children from leftovers. Run by .github/workflows/container.yml after the push, before `latest` moves.
 #
-# Environment: CLU_MANIFEST_DOCKER names the docker command (tests).
+# The registry read runs through the shared runner with a timeout and is tried up to CLU_MANIFEST_ATTEMPTS times
+# (default 3, CLU_MANIFEST_RETRY_DELAY_S apart, default 5), because a tag can take a moment to be readable after the
+# push. CLU_MANIFEST_TIMEOUT_S bounds each try (default 60). CLU_MANIFEST_DOCKER names the docker command (tests).
 set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+# shellcheck disable=SC1091  # sibling lib resolved at run time
+source "${script_dir}/lib/runner-bootstrap"
 
 if [[ $# -lt 1 ]]; then
   printf 'usage: clu-image-assert-manifest <image-ref>...\n' >&2
   exit 2
 fi
 readonly docker_bin="${CLU_MANIFEST_DOCKER:-docker}"
+readonly attempts="${CLU_MANIFEST_ATTEMPTS:-3}"
+readonly retry_delay="${CLU_MANIFEST_RETRY_DELAY_S:-5}"
+readonly timeout_s="${CLU_MANIFEST_TIMEOUT_S:-60}"
+
+# Reads the manifest document from argv[1] and prints index, image or junk: an index has a manifests list or an index or
+# list media type, an image has a layers list. Only the top-level fields count, so an annotation that mentions an index
+# does not.
+readonly classify='
+import json, sys
+try:
+    doc = json.loads(sys.argv[1])
+except ValueError:
+    doc = None
+if not isinstance(doc, dict):
+    print("junk")
+elif "manifests" in doc or str(doc.get("mediaType", "")).endswith(("image.index.v1+json", "manifest.list.v2+json")):
+    print("index")
+elif isinstance(doc.get("layers"), list):
+    print("image")
+else:
+    print("junk")
+'
 
 for ref in "$@"; do
-  if ! raw="$("$docker_bin" buildx imagetools inspect --raw "$ref")"; then
-    printf 'ERROR: CLU_MANIFEST_UNREADABLE ref=%s\n' "$ref" >&2
+  raw=""
+  read_ok=0
+  for ((try = 1; try <= attempts; try++)); do
+    if raw="$(runner_exec_stdout "clu-image-assert-manifest inspect ${ref}" --timeout "$timeout_s" -- \
+      "$docker_bin" buildx imagetools inspect --raw "$ref")"; then
+      read_ok=1
+      break
+    fi
+    if [[ "$try" -lt "$attempts" ]]; then sleep "$retry_delay"; fi
+  done
+  if [[ "$read_ok" -ne 1 ]]; then
+    printf 'ERROR: CLU_MANIFEST_UNREADABLE ref=%s attempts=%s\n' "$ref" "$attempts" >&2
     exit 1
   fi
-  if [[ "$raw" == *'image.index'* || "$raw" == *'manifest.list'* || "$raw" == *'"manifests"'* ]]; then
-    printf 'ERROR: CLU_MANIFEST_IS_INDEX ref=%s (build with --provenance=false --sbom=false)\n' "$ref" >&2
-    exit 1
-  fi
-  if [[ "$raw" != *'"layers"'* ]]; then
-    printf 'ERROR: CLU_MANIFEST_NOT_AN_IMAGE ref=%s\n' "$ref" >&2
-    exit 1
-  fi
-  printf 'clu-image-assert-manifest: %s is one image manifest\n' "$ref"
+  kind="$(runner_exec_stdout "clu-image-assert-manifest classify ${ref}" -- python3 -I -c "$classify" "$raw")" \
+    || kind=junk
+  case "$kind" in
+    image) printf 'clu-image-assert-manifest: %s is one image manifest\n' "$ref" ;;
+    index)
+      printf 'ERROR: CLU_MANIFEST_IS_INDEX ref=%s (build with --provenance=false --sbom=false)\n' "$ref" >&2
+      exit 1
+      ;;
+    *)
+      printf 'ERROR: CLU_MANIFEST_NOT_AN_IMAGE ref=%s\n' "$ref" >&2
+      exit 1
+      ;;
+  esac
 done
