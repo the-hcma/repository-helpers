@@ -183,7 +183,6 @@ Environment:
   AGENT_REVIEW_COPILOT_RUN_MAX_S    Total Copilot wait in seconds, run or not (default: 3600; 0: no limit)
   AGENT_REVIEW_QUOTA_LOCK_WAIT_S  Seconds a writer of the Copilot quota cache waits for its lock (default 10); a busy lock
                                 prints a notice and the write goes ahead unlocked
-  AGENT_REVIEW_EARLY_ASK_BUDGET_S  Seconds the ask made before returning exit 3 for feedback may take (default 30)
   AGENT_REVIEW_UNANSWERED_ASKS_MAX  Copilot asks that expire with no review and no confirmation before Copilot counts as
                                 unavailable for the local day (no quota or entitlement here; default 2, 0 off); any review
                                 seen later clears it. The Copilot quota cache is kept per repository owner
@@ -2060,102 +2059,6 @@ cmd_loop_track_outstanding_agent_reviews() {
     fi
   done
   agent_review_use_agent "${saved_agent}"
-}
-
-# cmd_loop_kill_tree <pid>: ends a background job and everything it started (a runner-executed gh call keeps going, and
-# keeps the inherited quota-lock descriptor open, when only the subshell is killed): TERM to the whole tree, then KILL to
-# whatever is left after a short grace.
-cmd_loop_kill_tree() {
-  local -r root="$1"
-  local pid
-  local -a tree=()
-
-  cmd_loop_collect_tree "${root}"
-  for pid in "${tree[@]}"; do
-    kill -TERM "${pid}" 2>/dev/null || true
-  done
-  run_command "kill tree grace" sleep 1 || true
-  for pid in "${tree[@]}"; do
-    kill -KILL "${pid}" 2>/dev/null || true
-  done
-}
-
-# cmd_loop_collect_tree <pid>: appends the pid and its descendants (children first discovered last) to `tree`.
-cmd_loop_collect_tree() {
-  local -r node="$1"
-  local child
-
-  tree+=("${node}")
-  while read -r child; do
-    [[ -n "${child}" ]] && cmd_loop_collect_tree "${child}"
-  done < <(run_command "list children" pgrep -P "${node}" 2>/dev/null || true)
-}
-
-# cmd_loop_ask_reviewers_before_triage <repo> <pr>: called just before the loop returns 3 for feedback that arrived while
-# CI was still running (or before the head was read for the ask). One reviewer's feedback ended the loop before the first
-# enabled reviewer was asked on the head, so the fix push was reviewed by one reviewer only and the other never saw the
-# head. The first enabled reviewer is asked now (once per head, the same per-head ask as the normal path) and one NOTE
-# says which enabled reviewers were and were not asked, so a single fix round covers both (repository-helpers#1124).
-cmd_loop_early_asked_head=''
-cmd_loop_ask_reviewers_before_triage() {
-  local -r repo="$1"
-  local -r pr="$2"
-  local owner name snapshot head agent saved_agent asked='' not_asked='' why budget ask_pid watchdog_pid
-
-  read -r owner name < <(agent_review_repo_parts "${repo}")
-  snapshot="$(agent_review_graphql_pr_snapshot "${owner}" "${name}" "${pr}" 2>/dev/null)" || return 0
-  head="$(wait_ar_jq_snapshot "${snapshot}" '.data.repository.pullRequest.headRefOid' 2>/dev/null)" || return 0
-  [[ -n "${head}" ]] || return 0
-  agent_review_loop_wait_reset_head "${head}"
-  # A PR at its round cap is asked for no further review: another one would only start another round (the NOTE below
-  # is still printed).
-  if [[ "${cmd_loop_early_asked_head}" != "${head}" ]] && ! cmd_loop_round_cap_reached "${repo}" "${snapshot}"; then
-    cmd_loop_early_asked_head="${head}"
-    # In a subshell: a failed request ends the shell through agent_review_die, and the exit 3 the caller is about to
-    # return for the feedback must survive that. The whole ask is also bounded (a watchdog ends it after
-    # AGENT_REVIEW_EARLY_ASK_BUDGET_S seconds, default 30), because the shared GitHub pacing and retry waits can last up
-    # to an hour and the feedback must be returned promptly. The wait it opens is not kept (this process returns right
-    # after), so a failed or cut-short ask is retried by the next loop run on this head; an ask that went out is
-    # recorded next to the quota cache (agent_review_head_ask_record), so that run does not repeat it; the snapshot is
-    # read again below for the NOTE.
-    budget="$(cmd_loop_setting_seconds AGENT_REVIEW_EARLY_ASK_BUDGET_S 30)"
-    ( cmd_loop_maybe_request_agents_on_head "${repo}" "${pr}" "${head}" "" ) >&2 &
-    ask_pid=$!
-    if (( budget > 0 )); then
-      ( run_command "early ask budget" sleep "${budget}" && cmd_loop_kill_tree "${ask_pid}" ) >/dev/null 2>&1 &
-      watchdog_pid=$!
-      wait "${ask_pid}" 2>/dev/null || true
-      cmd_loop_kill_tree "${watchdog_pid}"
-      wait "${watchdog_pid}" 2>/dev/null || true
-    else
-      wait "${ask_pid}" 2>/dev/null || true
-    fi
-    snapshot="$(agent_review_graphql_pr_snapshot "${owner}" "${name}" "${pr}" 2>/dev/null)" || true
-  fi
-  saved_agent="${AGENT_REVIEW_AGENT:-copilot}"
-  for agent in copilot bugbot coderabbit; do
-    agent_review_reviewers_is_enabled "${agent}" "${repo}" || continue
-    agent_review_use_agent "${agent}"
-    if [[ "${agent}" == 'coderabbit' ]]; then
-      # It reviews on push and is never asked here: say so only when a review is on its way or done.
-      case "$(agent_review_coderabbit_head_state "${repo}" "${head}" 2>/dev/null || true)" in
-        completed | in_progress) asked+="${asked:+,}coderabbit(on push)" ;;
-        rate_limited) not_asked+="${not_asked:+,}coderabbit(rate limited)" ;;
-        *) not_asked+="${not_asked:+,}coderabbit(no review seen yet)" ;;
-      esac
-    elif [[ " ${agent_review_loop_wait_agents} " == *" ${agent} "* ]] \
-      || { [[ -n "${snapshot}" ]] && agent_review_agent_requested_from_snapshot "${snapshot}"; } \
-      || { [[ -n "${snapshot}" ]] && cmd_loop_agent_response_seen "${repo}" "${pr}" "${head}" "${agent}" "${snapshot}"; } \
-      || agent_review_head_ask_recorded "${agent}" "${repo}" "${pr}" "${head}"; then
-      asked+="${asked:+,}${agent}"
-    else
-      why="$(agent_review_agent_quota_status_label "${agent}" 2>/dev/null || true)"
-      not_asked+="${not_asked:+,}${agent}(${why:-not asked})"
-    fi
-  done
-  agent_review_use_agent "${saved_agent}"
-  printf 'NOTE: AGENT_REVIEW_TRIAGE_REVIEWERS pr=#%s head=%s asked="%s" not_asked="%s"\n' \
-    "${pr}" "${head:0:7}" "${asked}" "${not_asked}" >&2
 }
 
 # True when feedback/CI/merge are green and no agent wait remains for this head
@@ -4393,7 +4296,6 @@ cmd_loop() {
       if (( pending_exit == 3 )); then
         agent_review_loop_set_stop 'THREADS_PENDING' \
           'Feedback items still need a reply or resolve (threads, issue comments, review bodies).'
-        cmd_loop_ask_reviewers_before_triage "${repo}" "${pr}"
         return 3
       fi
       stall_exit=0
@@ -4409,7 +4311,6 @@ cmd_loop() {
       cmd_loop_sleep_abort_if_pending "${repo}" "${pr}" \
         "${agent_review_default_poll_interval_s}" 'CI pending' || pending_exit=$?
       if (( pending_exit == 3 )); then
-        cmd_loop_ask_reviewers_before_triage "${repo}" "${pr}"
         return 3
       fi
       continue
@@ -4423,7 +4324,6 @@ cmd_loop() {
     if (( pending_exit == 3 )); then
       agent_review_loop_set_stop 'THREADS_PENDING' \
         'Feedback items still need a reply or resolve (threads, issue comments, review bodies).'
-      cmd_loop_ask_reviewers_before_triage "${repo}" "${pr}"
       return 3
     fi
 
