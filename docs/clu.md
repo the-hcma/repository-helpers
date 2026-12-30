@@ -255,6 +255,23 @@ These hold for each job the entrypoint runs, and a new job follows them: it runs
 - The Azure template was compiled and reviewed but not deployed from CI: run `what-if` and read it before `apply`.
 - Azure Files is an SMB share, so file locks there are local to one run. That is fine because each job is one execution; do not point two executions of the same job at one share at once.
 - Azure Files has no Unix file permissions, so `chmod` on the state share is refused. The jobs treat that as a warning and carry on (`WARNING: could not chmod 0600 ...`), so the `0600` that keeps the batch log and the scan transcripts private on a podman host does not apply there. On the share, privacy comes from the storage account's credentials: the template turns off public blob access and requires HTTPS with TLS 1.2, but it does not restrict the network or disable shared-key access, so anyone who holds the storage account key can read the share. Keep that key out of reach and do not mount the share anywhere else. The first `secret-audit` run on Azure ended in about 40 seconds on this refusal before TruffleHog started (#1154); after the change, read the log of the first full run before calling the job working, because the lock file, the intake ledger and the clean-scan record live on the same share and the next unsupported call may stop it.
+- The images are `linux/amd64` only. The Container Apps and the podman host both run amd64, so the workflow builds no arm64 image (a multi-arch build would double the build time and nothing uses it). On an arm64 machine (Apple silicon), run a local container under emulation with `podman run --platform linux/amd64 ...` (or `docker run --platform linux/amd64 ...`); without it the pull fails with a manifest error for the platform.
+
+## Reading the full log of an Azure run
+
+The execution list (`clu-azure-deploy runs`) gives a status, not the output. The container's console output goes to the Log Analytics workspace of the stack, in the table `ContainerAppConsoleLogs_CL` (the table without the `_CL` suffix is empty). Take the execution name from `runs`, then run, with the workspace's customer id:
+
+```bash
+az monitor log-analytics query --workspace <customerId> --output tsv --analytics-query \
+  "ContainerAppConsoleLogs_CL | where ContainerGroupName_s startswith '<execution name>' | order by TimeGenerated asc | project TimeGenerated, Stream_s, Log_s"
+```
+
+Things that surprise people:
+
+- Ingestion lags by a few seconds, and the end-of-execution system rows can take up to three minutes: query about five minutes after the run ends.
+- Several lines can share one `TimeGenerated`, so the order is reliable only to the second.
+- `first` is a reserved word in the query language: name a variable `t0` or `t1`, not `first`.
+- A workspace with a daily ingestion cap (the template's default is small) stops ingesting when it is reached, and the tail of a run is lost without a message until the cap resets (09:00 UTC). A log that ends in the middle of a run is that, not a crash: check the cap before reading it as one.
 
 ## Cutting over the digest checkpoint
 
