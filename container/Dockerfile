@@ -6,7 +6,10 @@
 #
 # Build (podman or docker):  podman build --target light -t clu:dev -f container/Dockerfile .
 # One run = one job = exit. Nothing here stays running; the scheduler lives outside the image.
-FROM ghcr.io/astral-sh/uv:0.9.18 AS uv
+# uv is pinned to a release at least as new as the one that writes the lockfiles dep-updater updates (lock revision 5,
+# uv 0.14.0): an older uv rewrites uv.lock to an older revision and adds noise to every Python PR (#1154). The pin is
+# raised by hand after the release-age cooldown until dep-updater bumps pinned tools (#1134).
+FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
 
 FROM ubuntu:26.04 AS light
 
