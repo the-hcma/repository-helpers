@@ -15,7 +15,7 @@ param namePrefix string = 'clu'
 
 param location string = resourceGroup().location
 
-@description('Image for audit-log-digest, github-repo-lint and secret-audit (target "light").')
+@description('Image for audit-log-digest, github-repo-lint, secret-audit and doctor (target "light"). The default follows :latest, so a push to main reaches the next run; pin a commit tag or digest (target.image in a configuration) to run a reviewed build.')
 param image string = 'ghcr.io/the-hcma/repository-helpers/clu:latest'
 
 @description('Image for dep-updater (target "full"); only used when enableDepUpdater is true.')
@@ -461,4 +461,5 @@ output keyVaultName string = vault.name
 output keyVaultUri string = vaultUri
 output identityClientId string = identity.properties.clientId
 output identityPrincipalId string = identity.properties.principalId
+output jobImages array = [for (j, i) in jobs: '${j.name}=${j.image}']
 output jobNames array = [for (j, i) in jobs: job[i].name]

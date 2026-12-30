@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Tests for pinning the Azure images (#1157): target.image / target.full_image in clu-config, the Bicep parameters
+# they become, and the image list clu-azure-deploy prints after an apply. Offline: az is a stub, bicep only compiles.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+
+readonly cli="${repo_dir}/scripts/clu-config"
+readonly azure="${repo_dir}/etc/clu/brk-labs.example.json"
+readonly template="${repo_dir}/deploy/azure/main.bicep"
+readonly light='ghcr.io/the-hcma/repository-helpers/clu:0123456789ab'
+readonly digest='ghcr.io/the-hcma/repository-helpers/clu-full@sha256:0000000000000000000000000000000000000000000000000000000000000000'
+run_cli() { rc=0; out="$(python3 -I "$cli" "$@" 2>&1)" || rc=$?; }
+expect_rc() { if [[ "$rc" -eq "$2" ]]; then pass_case "$1"; else fail_case "$1 (rc=${rc}: ${out})"; fi; }
+
+printf '\n=== clu-config: the image fields ===\n'
+jq --sort-keys --arg l "$light" --arg f "$digest" '.target.image = $l | .target.full_image = $f' "$azure" >"${tmp}/pinned.json"
+run_cli check "${tmp}/pinned.json"
+expect_rc 'a commit tag and a digest are valid image references' 0
+jq --sort-keys '.target.image = "ghcr.io/the-hcma/repository-helpers/clu"' "$azure" >"${tmp}/bare.json"
+run_cli check "${tmp}/bare.json"
+expect_rc 'a reference with no tag or digest is refused' 1
+jq --sort-keys '.target.image = "clu:latest and more"' "$azure" >"${tmp}/space.json"
+run_cli check "${tmp}/space.json"
+expect_rc 'a reference with spaces is refused' 1
+
+printf '\n=== clu-config bicepparam: the image parameters ===\n'
+run_cli bicepparam "${tmp}/pinned.json" --out "${tmp}/pinned.bicepparam"
+expect_rc 'a pinned configuration renders parameters' 0
+params="$(<"${tmp}/pinned.bicepparam")"
+assert_contains 'the light image is written as the image parameter' "$params" "param image = '${light}'"
+assert_contains 'the full image is written as the fullImage parameter' "$params" "param fullImage = '${digest}'"
+run_cli bicepparam "$azure" --out "${tmp}/plain.bicepparam"
+assert_not_contains 'an unpinned configuration leaves the template default' "$(<"${tmp}/plain.bicepparam")" 'param image'
+
+printf '\n=== template: the pinned reference reaches the jobs ===\n'
+if command -v az >/dev/null 2>&1 && az bicep version >/dev/null 2>&1; then
+  mkdir -p "${tmp}/rel"
+  cp "${tmp}/pinned.bicepparam" "${tmp}/rel/p.bicepparam"
+  rc=0
+  python3 -I "$cli" bicepparam "${tmp}/pinned.json" --out "${tmp}/rel/p.bicepparam" --template "$template" >/dev/null || rc=$?
+  expect_rc 'the pinned parameters render against the template' 0
+  rc=0
+  (cd "${tmp}/rel" && az bicep build-params --file p.bicepparam --stdout) >"${tmp}/p.json" 2>"${tmp}/p.err" || rc=$?
+  expect_rc 'the pinned parameters compile against the template' 0
+  assert_contains 'the compiled light image is the commit tag' \
+    "$(jq -r '.parametersJson | fromjson | .parameters.image.value' "${tmp}/p.json")" "$light"
+  rc=0
+  az bicep build --file "$template" --stdout >"${tmp}/main.json" 2>"${tmp}/main.err" || rc=$?
+  expect_rc 'the template compiles' 0
+  assert_contains 'the template reports every job image as an output' \
+    "$(jq -r '.outputs.jobImages.type' "${tmp}/main.json")" 'array'
+else
+  printf '[SKIP] az bicep is not installed, so the template was not compiled\n'
+fi
+
+printf '\n=== clu-azure-deploy apply prints the images ===\n'
+mkdir -p "${tmp}/bin"
+cat >"${tmp}/bin/az" <<'STUB'
+#!/usr/bin/env bash
+if [[ " $* " == *' group create '* ]]; then
+  printf '{"jobImages":{"type":"Array","value":["clulabs-doctor=%s","clulabs-secret-audit=%s"]}}\n' "$IMG" "$IMG"
+fi
+exit 0
+STUB
+chmod +x "${tmp}/bin/az"
+rc=0
+out="$(IMG="$light" PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" apply \
+  --config "${tmp}/pinned.json" --bootstrap 2>&1)" || rc=$?
+expect_rc 'apply from a pinned configuration succeeds' 0
+assert_contains 'apply names the image each job was deployed with' "$out" "  clulabs-doctor=${light}"
+
+test_summary
