@@ -415,6 +415,48 @@ resource failedJobAlert 'Microsoft.Insights/scheduledQueryRules@2022-06-15' = if
   }
 }
 
+// Missed-run alert. A job that stopped running leaves no row at all, so the failed-execution rule above never sees it. The
+// query lists each watched job that has no system log row in the last 26 hours. That assumes a daily schedule (a day plus
+// two hours of slack): the cron parameters can be changed, and a job on a longer schedule alerts until it is excluded.
+// Log alerts accept only fixed window sizes (up to PT6H, then P1D and P2D), so the rule uses P2D and the query itself
+// keeps the last 26 hours. The query ends by adding TimeGenerated, which the alert needs on every row it counts. It unions
+// the table with an empty typed datatable under isfuzzy, so a new workspace whose table does not exist yet reports every
+// job as missed instead of failing to run the query.
+var missedRunWindowHours = 26
+var missedRunJobList = join(map(alertedJobNames, n => '"${n}"'), ', ')
+var missedRunQuery = 'let seen = union isfuzzy=true (datatable(TimeGenerated: datetime, JobName_s: string)[]), ContainerAppSystemLogs_CL | where TimeGenerated > ago(${missedRunWindowHours}h) | where JobName_s in (${missedRunJobList}) | distinct JobName_s; datatable(JobName_s: string)[${missedRunJobList}] | join kind=leftanti seen on JobName_s | extend TimeGenerated = now()'
+
+resource missedRunAlert 'Microsoft.Insights/scheduledQueryRules@2022-06-15' = if (alertsOn) {
+  name: '${namePrefix}-job-missed'
+  location: location
+  properties: {
+    displayName: '${namePrefix}: a scheduled job has not run in ${missedRunWindowHours} hours'
+    description: 'A watched clu job left no system log row in the last ${missedRunWindowHours} hours. Check its schedule, and whether the workspace daily cap stopped log ingestion.'
+    enabled: true
+    autoMitigate: true
+    skipQueryValidation: true
+    severity: 2
+    scopes: [workspace.id]
+    evaluationFrequency: 'PT1H'
+    windowSize: 'P2D'
+    criteria: {
+      allOf: [
+        {
+          query: missedRunQuery
+          timeAggregation: 'Count'
+          operator: 'GreaterThan'
+          threshold: 0
+          dimensions: [
+            { name: 'JobName_s', operator: 'Include', values: ['*'] }
+          ]
+          failingPeriods: { numberOfEvaluationPeriods: 1, minFailingPeriodsToAlert: 1 }
+        }
+      ]
+    }
+    actions: { actionGroups: [alertGroup.id] }
+  }
+}
+
 output keyVaultName string = vault.name
 output keyVaultUri string = vaultUri
 output identityClientId string = identity.properties.clientId
