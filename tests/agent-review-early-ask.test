@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# Tests for the early ask before exit 3 (repository-helpers#1162) and for the ended-wait ledger that the completion
+# checklist reads (repository-helpers#1163).
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# The quota checker judges "today" by the host's local day and these cases build UTC times of day, so pin both.
+export TZ=UTC
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+wait_script="${script_dir}/../scripts/wait-for-agent-review"
+readonly wait_script
+
+work_dir="$(mktemp -d)"
+readonly work_dir
+trap 'rm -rf "${work_dir}"' EXIT
+export HOME="${work_dir}/home"
+mkdir -p "${HOME}"
+export AGENT_REVIEW_ENV_FILE=/dev/null
+export AGENT_REVIEW_LOOP_LOG=0
+export AGENT_REVIEW_QUOTA_FALLBACK_CHAIN=copilot,coderabbit,bugbot
+unset AGENT_REVIEW_AGENT AGENT_REVIEW_GITHUB_REPO
+
+fake_bin="${work_dir}/bin"
+mkdir -p "${fake_bin}"
+cat >"${fake_bin}/gh" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  *graphql*)
+    printf '{"data":{"viewer":{"pullRequests":{"nodes":[]}}}}\n'
+    exit 0
+    ;;
+esac
+filter='.'
+while (( $# > 0 )); do
+  if [[ "$1" == '--jq' ]]; then
+    filter="$2"
+    shift
+  fi
+  shift
+done
+printf '[]' | exec jq -r "${filter}"
+FAKE
+chmod +x "${fake_bin}/gh"
+export PATH="${fake_bin}:${PATH}"
+# The lock is flock(1); the repository assumes the GNU userland, which a macOS host puts on PATH this way.
+# shellcheck disable=SC1091  # sourced at runtime
+source "${script_dir}/../scripts/lib/tooling-path"
+tooling_path_ensure_gnu_userland >/dev/null 2>&1 || true
+
+# run_case <shell snippet>: runs it in a child shell that sourced the loop script, with a per-case cache file.
+run_case() {
+  cat >"${work_dir}/run.sh" <<'RUNSH'
+set -uo pipefail
+source "${WAIT_SCRIPT}"
+export AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE="${WORK_DIR}/cache/copilot.env"
+rm -rf "${WORK_DIR}/cache"
+export AGENT_REVIEW_GITHUB_REPO=o/r
+agent_review_use_agent() { :; }
+RUNSH
+  printf '%s\n' "$1" >>"${work_dir}/run.sh"
+  WAIT_SCRIPT="${wait_script}" WORK_DIR="${work_dir}" ASKS_TS="${asks_ts:-}" STAMP_TS="${STAMP_TS:-}" NO_STAMP="${NO_STAMP:-0}" BILLING="${BILLING:-1}" timeout 50 bash "${work_dir}/run.sh" 2>&1 || true
+}
+
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+triage_stubs='
+agent_review_repo_parts() { printf "o r\n"; }
+agent_review_graphql_pr_snapshot() { printf "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"%s\"}}}}" "${HEAD_NOW}"; }
+wait_ar_jq_snapshot() { jq -r "$2" <<<"$1"; }
+agent_review_reviewers_is_enabled() { return 0; }
+agent_review_use_agent() { cur_agent="$1"; }
+cmd_loop_agent_response_seen() { return "${SEEN:-1}"; }
+cmd_loop_round_cap_reached() { return "${CAP:-1}"; }
+agent_review_agent_requested_from_snapshot() { [[ "${cur_agent:-}" == copilot && -e "${WORK_DIR}/asked" ]]; }
+agent_review_agent_quota_status_label() { printf "unavailable today\n"; }
+agent_review_coderabbit_head_state() { printf "%s\n" "${CR_NOW:-in_progress}"; }
+cmd_loop_maybe_request_agents_on_head() { echo "ASK head=$3"; if [[ "${ASK_WORKS:-1}" == 1 ]]; then : >"${WORK_DIR}/asked"; fi; }'
+
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+body_stubs="${triage_stubs}"'
+cmd_loop_maybe_request_agents_on_head() { echo "ASK head=$3"; }'
+
+printf '\n=== the ask before exit 3 is its own process under one deadline (#1162) ===\n'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+cmd_loop_self_path() { echo /x/wait-for-agent-review; }
+run_command() { printf "RUN %s\n" "$*"; return "${RC:-0}"; }
+cmd_loop_ask_reviewers_before_triage o/r 7')"
+assert_contains "the ask runs as the ask-reviewers command of the same script, under GNU timeout for 30s" "$out" "--kill-after=2 30 /x/wait-for-agent-review ask-reviewers --pr 7 --repo o/r"
+assert_not_contains "a finished ask prints no cut-off note" "$out" "asked_cut_off"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+cmd_loop_self_path() { echo /x/wait-for-agent-review; }
+export AGENT_REVIEW_EARLY_ASK_BUDGET_S=0
+run_command() { printf "RUN %s\n" "$*"; }
+cmd_loop_ask_reviewers_before_triage o/r 7')"
+assert_not_contains "a budget of 0 sets no deadline" "$out" "--kill-after"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+cmd_loop_self_path() { echo /x/wait-for-agent-review; }
+run_command() { return 124; }
+cmd_loop_ask_reviewers_before_triage o/r 7; echo returned=$?')"
+assert_contains "an ask that ran out of time is reported" "$out" "asked_cut_off=1 exit=124 budget_s=30"
+assert_contains "and the exit 3 path goes on" "$out" "returned=0"
+# The deadline is real: the ask is a child of a fake script that starts its own child and waits.
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+fake="${WORK_DIR}/fake"
+mkdir -p "${fake}"
+cat >"${fake}/wait-for-agent-review" <<FAKE
+#!/usr/bin/env bash
+sleep 120 &
+echo \$! >"${WORK_DIR}/child.pid"
+wait
+FAKE
+chmod +x "${fake}/wait-for-agent-review"
+cmd_loop_self_path() { echo "${fake}/wait-for-agent-review"; }
+export AGENT_REVIEW_EARLY_ASK_BUDGET_S=1
+cmd_loop_ask_reviewers_before_triage o/r 7 2>&1
+child="$(<"${WORK_DIR}/child.pid")"
+kill -0 "${child}" 2>/dev/null && echo child=alive || echo child=gone')"
+assert_contains "the deadline ends the ask" "$out" "asked_cut_off=1"
+assert_contains "and the process the ask started with it" "$out" "child=gone"
+
+printf '\n=== the ask itself (#1162) ===\n'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${body_stubs}"'
+CAP=0 HEAD_NOW=head6 cmd_loop_ask_reviewers_body o/r 7')"
+assert_not_contains "a PR at its round cap is asked for no further review" "$out" "ASK head=head6"
+assert_contains "and the note is still printed" "$out" "AGENT_REVIEW_TRIAGE_REVIEWERS"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${body_stubs}"'
+HEAD_NOW=head7 cmd_loop_ask_reviewers_body o/r 7')"
+assert_contains "the first enabled reviewer is asked on the head" "$out" "ASK head=head7"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${body_stubs}"'
+agent_review_agent_quota_exhausted_for_agent() { return 0; }
+SEEN=0 HEAD_NOW=head8 cmd_loop_ask_reviewers_body o/r 7')"
+assert_not_contains "a quota-exhausted reviewer is not listed as asked" "$out" ' asked="copilot'
+assert_contains "it is listed as not asked, with the reason" "$out" "copilot(unavailable today)"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${body_stubs}"'
+cmd_loop_maybe_request_agents_on_head() { echo "ASK head=$3"; : >"${WORK_DIR}/asked"; }
+HEAD_NOW=head9 cmd_loop_ask_reviewers_body o/r 7')"
+assert_contains "a reviewer whose request is on the PR is listed as asked" "$out" ' asked="copilot'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${body_stubs}"'
+cmd_loop_maybe_request_agents_on_head() { echo "ASK head=$3"; return 1; }
+HEAD_NOW=head5 cmd_loop_ask_reviewers_body o/r 7 >/dev/null 2>&1; echo survived=$?')"
+assert_contains "an ask that fails does not end the note" "$out" "survived=0"
+loop_body="$(awk '/^cmd_loop\(\) \{/,/^}/' "${wait_script}")"
+assert_count_equals "all three exits for feedback (two while CI runs, one right after) ask first, the held paths do not" \
+  "${loop_body}" "cmd_loop_ask_reviewers_before_triage" 3
+assert_contains "the command is in the usage" "$("${wait_script}" --help 2>&1)" "ask-reviewers [--pr N]"
+
+printf '\n=== a wait that ended is kept for the checklist and a restart (#1163) ===\n'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+agent_review_wait_ended_record copilot o/r 5 h1
+agent_review_loop_wait_expired=""
+agent_review_wait_ended_for_head copilot o/r 5 h1 && echo same=yes || echo same=no
+agent_review_wait_ended_for_head copilot o/r 5 h2 && echo other_head=yes || echo other_head=no
+agent_review_wait_ended_for_head bugbot o/r 5 h1 && echo other_agent=yes || echo other_agent=no')"
+assert_contains "an ended wait is read back with no loop state, as after a restart" "$out" "same=yes"
+assert_contains "and belongs to its head" "$out" "other_head=no"
+assert_contains "and to its reviewer" "$out" "other_agent=no"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+source "${WAIT_SCRIPT%/*}/lib/agent-review-profiles/copilot"
+agent_review_copilot_review_delivered_on_head() { return 1; }
+agent_review_copilot_review_requests_pending_in_snapshot() { return 0; }
+agent_review_profile_review_outstanding "{}" h1 o/r 5 && echo before=outstanding || echo before=clear
+agent_review_wait_ended_record copilot o/r 5 h1
+agent_review_profile_review_outstanding "{}" h1 o/r 5 && echo after=outstanding || echo after=clear')"
+assert_contains "a listed request holds the checklist before its wait ended" "$out" "before=outstanding"
+assert_contains "and does not once the ended wait is recorded" "$out" "after=clear"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+source "${WAIT_SCRIPT%/*}/lib/agent-review-email"
+agent_review_wait_ended_record copilot o/r 5 h1
+agent_review_loop_wait_expired=""
+agent_review_agent_requested_from_snapshot() { return 0; }
+agent_review_named_pr_check_is_pending() { return 1; }
+agent_review_copilot_review_delivered_on_head() { return 1; }
+agent_review_profile_review_outstanding() { return 1; }
+declare -F agent_review_email_work_complete_checklist >/dev/null && echo has_checklist=yes')"
+assert_contains "the checklist function is the one under test" "$out" "has_checklist=yes"
+email_body="$(<"${script_dir}/../scripts/lib/agent-review-email")"
+assert_contains "the checklist reads the ledger and not a quota probe" "${email_body}" \
+  'agent_review_wait_ended_for_head copilot "${repo}" "${pr}" "${head}"'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+agent_review_loop_wait_agents="copilot"
+agent_review_loop_wait_head=hd
+agent_review_agent_quota_exhausted_for_agent() { return 1; }
+agent_review_quota_wait_ended_for_agent() { return 0; }
+cmd_loop_refresh_waiting_agents o/r 5 hd "{}"
+agent_review_loop_wait_expired=""
+agent_review_wait_ended_for_head copilot o/r 5 hd && echo recorded=yes || echo recorded=no')"
+assert_contains "dropping a wait that ended because the reviewer turned unavailable records it" "$out" "recorded=yes"
+
+test_summary
