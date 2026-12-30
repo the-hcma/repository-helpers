@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Tests for scripts/ghcr-prune and its selection step scripts/lib/ghcr-prune-plan (repository-helpers#1101).
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+
+readonly plan="${repo_dir}/scripts/lib/ghcr-prune-plan"
+readonly prune="${repo_dir}/scripts/ghcr-prune"
+readonly now='2026-12-30T12:00:00Z'
+
+# Versions: latest (today), tagged a1..a4 (1, 3, 20 and 40 days old), untagged 2 hours and 5 days old.
+cat >"${tmp}/versions.json" <<'JSON'
+[
+  {"id": 1, "created_at": "2026-12-30T06:00:00Z", "metadata": {"container": {"tags": ["latest", "c1"]}}},
+  {"id": 2, "created_at": "2026-12-29T12:00:00Z", "metadata": {"container": {"tags": ["c2"]}}},
+  {"id": 3, "created_at": "2026-12-27T12:00:00Z", "metadata": {"container": {"tags": ["c3"]}}},
+  {"id": 4, "created_at": "2026-12-10T12:00:00Z", "metadata": {"container": {"tags": ["c4"]}}},
+  {"id": 5, "created_at": "2026-11-20T12:00:00Z", "metadata": {"container": {"tags": ["c5"]}}},
+  {"id": 6, "created_at": "2026-12-30T10:00:00Z", "metadata": {"container": {"tags": []}}},
+  {"id": 7, "created_at": "2026-12-25T12:00:00Z", "metadata": {"container": {"tags": []}}}
+]
+JSON
+
+printf '\n=== plan: what is kept and what is deleted ===\n'
+out="$("$plan" --keep 2 --days 14 --now "$now" <"${tmp}/versions.json")"
+assert_contains 'the version tagged latest is kept' "$out" 'keep 1 latest'
+assert_contains 'the newest tagged version after latest is kept' "$out" 'keep 2 newest'
+assert_contains 'a tagged version younger than the days limit is kept' "$out" 'keep 3 young'
+assert_contains 'an old tagged version beyond the newest ones is deleted' "$out" 'delete 4 old'
+assert_contains 'the oldest tagged version is deleted' "$out" 'delete 5 old'
+assert_contains 'an untagged version older than the grace is deleted' "$out" 'delete 7 untagged'
+assert_contains 'a young untagged version is kept so a push in progress is not raced' "$out" 'keep 6 untagged-young'
+assert_contains 'the output carries the tags' "$out" 'c4'
+
+out="$("$plan" --keep 100 --days 0 --now "$now" <"${tmp}/versions.json")"
+assert_not_contains 'a large keep count deletes no tagged version' "$out" 'delete 4'
+out="$("$plan" --keep 0 --days 0 --now "$now" <"${tmp}/versions.json")"
+assert_contains 'keep 0 still keeps latest' "$out" 'keep 1 latest'
+assert_contains 'keep 0 and days 0 delete the other tagged versions' "$out" 'delete 2 old'
+
+printf '\n=== plan: empty and bad input ===\n'
+out="$(printf '[]' | "$plan" --now "$now")"
+if [[ -z "$out" ]]; then pass_case 'an empty list gives no rows'; else fail_case "empty list: ${out}"; fi
+rc=0
+out="$(printf '{"a":1}' | "$plan" --now "$now" 2>&1)" || rc=$?
+if [[ "$rc" -eq 2 ]]; then pass_case 'input that is not an array exits 2'; else fail_case "rc=${rc}"; fi
+assert_contains 'bad input is named' "$out" 'ERROR: GHCR_PRUNE_BAD_INPUT'
+rc=0
+out="$("$plan" --keep -1 </dev/null 2>&1)" || rc=$?
+if [[ "$rc" -eq 2 ]]; then pass_case 'a negative keep exits 2'; else fail_case "rc=${rc}"; fi
+
+printf '\n=== ghcr-prune: dry run lists, apply deletes ===\n'
+# The gh stub answers a list with the fixture and records every DELETE.
+cat >"${tmp}/gh" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$*" == *"--method DELETE"* ]]; then
+  printf '%s\n' "$*" >>"${FAKE_LOG}"
+  [[ -z "${FAKE_DELETE_FAILS:-}" ]]
+  exit $?
+fi
+[[ -z "${FAKE_LIST_FAILS:-}" ]] || exit 1
+jq --compact-output '.[]' "${FAKE_VERSIONS}"
+STUB
+chmod +x "${tmp}/gh"
+run_prune() {
+  GHCR_PRUNE_GH="${tmp}/gh" GITHUB_REPOSITORY=acme/tools FAKE_VERSIONS="${tmp}/versions.json" FAKE_LOG="${tmp}/log" \
+    "$prune" --keep 2 --days 14 --package clu "$@" 2>&1
+}
+: >"${tmp}/log"
+out="$(run_prune)"
+assert_contains 'a dry run says how many it would delete' "$out" 'NOTE: GHCR_PRUNE_DRY_RUN would_delete=3'
+if [[ ! -s "${tmp}/log" ]]; then pass_case 'a dry run deletes nothing'; else fail_case "dry run deleted: $(cat "${tmp}/log")"; fi
+
+out="$(run_prune --apply)"
+assert_contains 'apply reports the deletions' "$out" 'NOTE: GHCR_PRUNE_DONE deleted=3'
+assert_contains 'apply deletes the old version through the encoded package path' "$(cat "${tmp}/log")" 'orgs/acme/packages/container/tools%2Fclu/versions/4'
+assert_not_contains 'apply never deletes the latest version' "$(cat "${tmp}/log")" 'versions/1'
+
+rc=0
+out="$(FAKE_DELETE_FAILS=1 run_prune --apply)" || rc=$?
+if [[ "$rc" -eq 1 ]]; then pass_case 'a failed delete fails the run'; else fail_case "rc=${rc}"; fi
+assert_contains 'the failed delete is named' "$out" 'ERROR: GHCR_PRUNE_DELETE_FAILED'
+rc=0
+out="$(FAKE_LIST_FAILS=1 run_prune)" || rc=$?
+if [[ "$rc" -eq 1 ]]; then pass_case 'a failed list fails the run'; else fail_case "rc=${rc}"; fi
+assert_contains 'the failed list is named' "$out" 'ERROR: GHCR_PRUNE_LIST_FAILED'
+rc=0
+out="$(GITHUB_REPOSITORY='' "$prune" 2>&1)" || rc=$?
+if [[ "$rc" -eq 2 ]]; then pass_case 'a missing repository exits 2'; else fail_case "rc=${rc}"; fi
+
+printf '\n=== static: the workflow is a dry run unless told otherwise ===\n'
+wf="$(cat "${repo_dir}/.github/workflows/ghcr-prune.yml")"
+assert_contains 'the workflow takes apply from the repository variable on a schedule' "$wf" "vars.GHCR_PRUNE_APPLY == 'true'"
+assert_contains 'the manual apply input defaults to false' "$wf" "default: false"
+assert_contains 'the job can write packages' "$wf" 'packages: write'
+
+test_summary
