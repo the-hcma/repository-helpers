@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Tests for the Azure failed-execution alert (#1157): the `alerts` block of clu-config, its Bicep parameters, and the
+# template that turns them into an action group and a log alert rule. Offline: `az bicep` only compiles the template.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+
+readonly cli="${repo_dir}/scripts/clu-config"
+readonly azure="${repo_dir}/etc/clu/brk-labs.example.json"
+readonly tron="${repo_dir}/etc/clu/the-hcma.example.json"
+readonly template="${repo_dir}/deploy/azure/main.bicep"
+run_cli() { rc=0; out="$(python3 -I "$cli" "$@" 2>&1)" || rc=$?; }
+expect_rc() { if [[ "$rc" -eq "$2" ]]; then pass_case "$1"; else fail_case "$1 (rc=${rc}: ${out})"; fi; }
+
+printf '\n=== clu-config: the alerts block ===\n'
+run_cli check "$azure"
+expect_rc 'the Azure sample with alerts is valid' 0
+jq --sort-keys 'del(.alerts)' "$azure" >"${tmp}/none.json"
+run_cli check "${tmp}/none.json"
+expect_rc 'a configuration with no alerts block is still valid' 0
+jq --sort-keys '.alerts.to = []' "$azure" >"${tmp}/empty-to.json"
+run_cli check "${tmp}/empty-to.json"
+expect_rc 'an empty recipient list is refused' 1
+jq --sort-keys '.alerts.to = ["not-an-address"]' "$azure" >"${tmp}/bad-to.json"
+run_cli check "${tmp}/bad-to.json"
+expect_rc 'a recipient that is not an email address is refused' 1
+jq --sort-keys '.alerts.to = ["z@example.com","a@example.com"]' "$azure" >"${tmp}/unsorted-to.json"
+run_cli check "${tmp}/unsorted-to.json"
+expect_rc 'an unsorted recipient list is refused' 1
+assert_contains 'the unsorted recipients are named' "$out" '$.alerts.to: list is not sorted'
+jq --sort-keys '.alerts.exclude_jobs = ["secret-audit","github-repo-lint"]' "$azure" >"${tmp}/unsorted-jobs.json"
+run_cli check "${tmp}/unsorted-jobs.json"
+expect_rc 'an unsorted exclude_jobs list is refused' 1
+jq --sort-keys '.alerts.exclude_jobs = ["doctor"]' "$azure" >"${tmp}/unknown-job.json"
+run_cli check "${tmp}/unknown-job.json"
+expect_rc 'excluding a job that is not scheduled (doctor) is refused' 1
+jq --sort-keys '.alerts.extra = 1' "$azure" >"${tmp}/extra.json"
+run_cli check "${tmp}/extra.json"
+expect_rc 'an unknown alerts key is refused' 1
+jq --sort-keys '.alerts = {"exclude_jobs": ["github-repo-lint"]}' "$azure" >"${tmp}/no-to.json"
+run_cli check "${tmp}/no-to.json"
+expect_rc 'alerts without recipients is refused' 1
+jq --sort-keys '.alerts = {"to": ["ops@example.com"]}' "$tron" >"${tmp}/podman-alerts.json"
+run_cli check "${tmp}/podman-alerts.json"
+expect_rc 'alerts on a podman target are refused' 1
+assert_contains 'the podman refusal says alerts need Azure' "$out" 'alerts come from Azure Monitor'
+
+printf '\n=== clu-config bicepparam: the alert parameters ===\n'
+run_cli bicepparam "$azure" --out "${tmp}/with.bicepparam"
+expect_rc 'the Azure sample renders its parameters' 0
+params="$(<"${tmp}/with.bicepparam")"
+assert_contains 'the recipients reach alertEmails' "$params" "param alertEmails = ['ops@example.com']"
+assert_contains 'the excluded jobs reach alertExcludeJobs' "$params" "param alertExcludeJobs = ['github-repo-lint']"
+run_cli bicepparam "${tmp}/none.json" --out "${tmp}/without.bicepparam"
+expect_rc 'a configuration with no alerts renders its parameters' 0
+assert_not_contains 'no alerts block means no alert parameter' "$(<"${tmp}/without.bicepparam")" 'param alertEmails'
+jq --sort-keys '.alerts = {"to": ["a@example.com","b@example.com"]}' "$azure" >"${tmp}/two.json"
+run_cli bicepparam "${tmp}/two.json" --out "${tmp}/two.bicepparam"
+two_params="$(<"${tmp}/two.bicepparam")"
+assert_contains 'several recipients are all listed' "$two_params" \
+  "param alertEmails = ['a@example.com', 'b@example.com']"
+assert_not_contains 'with no exclusions there is no alertExcludeJobs line' "$two_params" 'alertExcludeJobs'
+
+printf '\n=== static: the template creates the alert only when there is somewhere to send it ===\n'
+bicep="$(<"$template")"
+assert_contains 'alertEmails defaults to none' "$bicep" 'param alertEmails array = []'
+assert_contains 'alertExcludeJobs defaults to none' "$bicep" 'param alertExcludeJobs array = []'
+assert_contains 'the alert resources need a recipient and a watched job' "$bicep" \
+  'var alertsOn = !empty(alertEmails) && !empty(alertedJobNames)'
+assert_contains 'only scheduled jobs are watched' "$bicep" \
+  "j.trigger == 'Schedule' && !contains(alertExcludeJobs, j.name)"
+assert_contains 'the query matches the reasons a failed execution leaves' "$bicep" \
+  'Reason_s in ("BackoffLimitExceeded", "DeadlineExceeded")'
+assert_contains 'the rule is stateful, so overlapping windows do not email again' "$bicep" 'autoMitigate: true'
+assert_contains 'the rule can be created before the log table exists' "$bicep" 'skipQueryValidation: true'
+assert_contains 'the query reads the system log table' "$bicep" 'ContainerAppSystemLogs_CL'
+assert_contains 'the query is limited to the watched jobs' "$bicep" 'JobName_s in ('
+assert_contains 'each failed execution is its own alert' "$bicep" \
+  "{ name: 'ExecutionName_s', operator: 'Include', values: ['*'] }"
+assert_contains 'the rule notifies the action group' "$bicep" 'actions: { actionGroups: [alertGroup.id] }'
+assert_contains 'the action group emails with the common alert schema' "$bicep" 'useCommonAlertSchema: true'
+
+printf '\n=== az bicep: the template compiles and conditions the alert resources ===\n'
+if command -v az >/dev/null 2>&1 && az bicep version >/dev/null 2>&1; then
+  rc=0
+  az bicep build --file "$template" --stdout >"${tmp}/main.json" 2>"${tmp}/build.err" || rc=$?
+  expect_rc 'the template compiles' 0
+  for type in Microsoft.Insights/actionGroups Microsoft.Insights/scheduledQueryRules; do
+    cond="$(jq -r --arg t "$type" '.resources[] | select(.type == $t) | .condition' "${tmp}/main.json")"
+    if [[ "$cond" == "[variables('alertsOn')]" ]]; then
+      pass_case "${type} is created only when alertsOn"
+    else
+      fail_case "${type} condition is '${cond}'"
+    fi
+  done
+  mkdir -p "${tmp}/rel"
+  rc=0
+  python3 -I "$cli" bicepparam "$azure" --out "${tmp}/rel/params.bicepparam" --template "$template" >/dev/null || rc=$?
+  expect_rc 'the sample parameters render against the template' 0
+  rc=0
+  (cd "${tmp}/rel" && az bicep build-params --file params.bicepparam --stdout) \
+    >"${tmp}/params.json" 2>"${tmp}/params.err" || rc=$?
+  expect_rc 'the sample parameters compile against the template' 0
+  compiled_emails="$(jq -c '.parametersJson | fromjson | .parameters.alertEmails.value' "${tmp}/params.json")"
+  assert_contains 'the compiled parameters carry the recipients' "$compiled_emails" '["ops@example.com"]'
+  jq --sort-keys '.alerts.exclude_jobs = ["audit-log-digest","dep-updater","github-repo-lint","secret-audit"]' \
+    "$azure" >"${tmp}/all-excluded.json"
+  rc=0
+  python3 -I "$cli" bicepparam "${tmp}/all-excluded.json" --out "${tmp}/rel/all.bicepparam" --template "$template" \
+    >/dev/null || rc=$?
+  expect_rc 'the all-excluded parameters render against the template' 0
+  rc=0
+  (cd "${tmp}/rel" && az bicep build-params --file all.bicepparam --stdout) >"${tmp}/all.json" 2>"${tmp}/all.err" || rc=$?
+  expect_rc 'excluding every scheduled job still compiles' 0
+  excluded_count="$(jq -c '.parametersJson | fromjson | .parameters.alertExcludeJobs.value | length' "${tmp}/all.json")"
+  assert_contains 'every scheduled job reaches alertExcludeJobs, which leaves alertedJobNames empty and alertsOn false' \
+    "$excluded_count" '4'
+else
+  printf '[SKIP] az bicep is not installed, so the template was not compiled\n'
+fi
+
+test_summary
