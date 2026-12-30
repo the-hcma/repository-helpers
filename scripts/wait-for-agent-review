@@ -142,6 +142,7 @@ Commands:
   email-failure [--pr N] [--repo OWNER/NAME] [--reason TEXT] [--no-email]
   give-up [--pr N] [--repo OWNER/NAME] [--reason TEXT] [--no-email]
   loop [--pr N] [--repo OWNER/NAME] [--no-email]
+  ask-reviewers [--pr N] [--repo OWNER/NAME]   (ask the first enabled reviewer on the head once; the loop runs it before exit 3)
   hold [--pr N] [--repo OWNER/NAME]
   release [--pr N] [--repo OWNER/NAME]
 
@@ -181,6 +182,7 @@ Environment:
                                 (default: the agent-review-max-rounds repo property, else 5; 0 means no cap)
   AGENT_REVIEW_PROBE_REQUESTED_TTL  Expire outstanding Copilot/Bugbot probe waits (default: 15m)
   AGENT_REVIEW_COPILOT_RUN_MAX_S    Total Copilot wait in seconds, run or not (default: 3600; 0: no limit)
+  AGENT_REVIEW_EARLY_ASK_BUDGET_S  Seconds the ask made before returning exit 3 for feedback may take, in all (default 30, 0 for none)
   AGENT_REVIEW_QUOTA_LOCK_WAIT_S  Seconds a writer of the Copilot quota cache waits for its lock (default 10); a busy lock
                                 prints a notice and the write goes ahead unlocked
   AGENT_REVIEW_UNANSWERED_ASKS_MAX  Copilot asks that expire with no review and no confirmation before Copilot counts as
@@ -1893,6 +1895,143 @@ cmd_loop_wait_expire_if_stale() {
   return 0
 }
 
+# cmd_loop_self_path: this script, for the `ask-reviewers` process the early ask runs.
+cmd_loop_self_path() {
+  printf '%s\n' "${script_dir}/wait-for-agent-review"
+}
+
+# cmd_loop_ask_reviewers_before_triage <repo> <pr>: called just before the loop returns 3 for feedback that arrived while
+# CI was still running (or before the head was read for the ask). One reviewer's feedback ended the loop before the first
+# enabled reviewer was asked on the head, so the push that answers it was reviewed by one reviewer only (repository-
+# helpers#1162). The ask runs as its own `ask-reviewers` process: it gets its own runner session (so its commands cannot
+# be mixed up with this process's), and one deadline, AGENT_REVIEW_EARLY_ASK_BUDGET_S seconds (default 30, 0 for none),
+# covers all of it, the snapshot reads included, because the shared GitHub pacing waits can last an hour and the feedback
+# must be returned promptly. GNU timeout ends the process group, so a request it started stops with it.
+cmd_loop_ask_reviewers_before_triage() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local budget ask_rc=0 timeout_bin
+  local -a limit=() env_args=()
+
+  budget="$(cmd_loop_setting_seconds AGENT_REVIEW_EARLY_ASK_BUDGET_S 30)"
+  if (( budget > 0 )); then
+    # GNU timeout itself, not the runner's --timeout: that one runs `timeout --foreground`, which signals only the command
+    # and leaves a request it started running (with the quota-lock descriptor it inherited).
+    timeout_bin="$(runner_timeout_bin 2>/dev/null || true)"
+    if [[ -n "${timeout_bin}" ]]; then
+      limit=("${timeout_bin}" --kill-after=2 "${budget}")
+    fi
+  fi
+  # A probe: a cut-off or failed ask is expected and best-effort, so it is not the run's first failure. The runner passes
+  # only stdout through, so the command prints its notes there.
+  # The child takes the preference the run started with (empty when none): it must not read the reviewer this run's daily
+  # probe picked as an operator choice. With a deadline, the deadline owns the API attempts: their own nested timeout runs
+  # in another process group and would outlive it.
+  env_args=("AGENT_REVIEW_PREFERRED_AGENT=${AGENT_REVIEW_PREFERRED_AGENT-}")
+  (( ${#limit[@]} == 0 )) || env_args+=("GITHUB_API_ATTEMPT_TIMEOUT_S=0")
+  runner_exec "early ask before exit 3" --probe --stream-stdout -- env "${env_args[@]}" "${limit[@]}" "$(cmd_loop_self_path)" \
+    ask-reviewers --pr "${pr}" --repo "${repo}" >&2 || ask_rc=$?
+  if (( ask_rc != 0 )); then
+    printf 'NOTE: AGENT_REVIEW_TRIAGE_REVIEWERS pr=#%s repo=%s asked_cut_off=1 exit=%s budget_s=%s\n' \
+      "${pr}" "${repo}" "${ask_rc}" "${budget}" >&2
+  fi
+  return 0
+}
+
+# cmd_ask_reviewers <repo> <pr>: the `ask-reviewers` command.
+cmd_ask_reviewers() {
+  local repo pr
+
+  repo="$(agent_review_resolve_repo "$1")"
+  pr="$(agent_review_resolve_pr "$2" "${repo}")"
+  # The cache, the ledger and the quota state are chosen by the owner of this repository, so it is exported for the whole
+  # command (the command substitution above keeps what it resolves to itself).
+  AGENT_REVIEW_GITHUB_REPO="${repo}"
+  export AGENT_REVIEW_GITHUB_REPO
+  # Everything on stdout: the caller's runner shows only that.
+  cmd_loop_ask_reviewers_body "${repo}" "${pr}" 2>&1
+}
+
+# cmd_loop_round_cap_state <repo> <snapshot>: prints below, reached or unknown. Unlike cmd_loop_round_cap_reached, whose
+# failure covers "cannot tell", an unreadable cap or round count is `unknown` here.
+cmd_loop_round_cap_state() {
+  local -r repo="$1"
+  local -r snapshot="$2"
+  local max_rounds rounds
+
+  max_rounds="$(agent_review_max_rounds_effective "${repo}" 2>/dev/null)" || { printf 'unknown\n'; return 0; }
+  [[ "${max_rounds}" =~ ^[0-9]+$ ]] || { printf 'unknown\n'; return 0; }
+  if (( max_rounds == 0 )); then
+    printf 'below\n'
+    return 0
+  fi
+  [[ -n "${snapshot}" ]] || { printf 'unknown\n'; return 0; }
+  rounds="$(agent_review_feedback_rounds_from_snapshot "${snapshot}" 2>/dev/null)" || { printf 'unknown\n'; return 0; }
+  [[ "${rounds}" =~ ^[0-9]+$ ]] || { printf 'unknown\n'; return 0; }
+  if (( rounds >= max_rounds )); then
+    printf 'reached\n'
+  else
+    printf 'below\n'
+  fi
+}
+
+# cmd_loop_ask_reviewers_body <repo> <pr>: asks the first enabled reviewer on the head (once per head, never at the round cap)
+# and prints one NOTE saying which enabled reviewers were and were not asked, so one fix round covers them all.
+cmd_loop_ask_reviewers_body() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local owner name snapshot head agent saved_agent asked='' not_asked='' why
+
+  read -r owner name < <(agent_review_repo_parts "${repo}")
+  # An unreadable snapshot or head ends the ask with a failure: the caller reports it (asked_cut_off=1), it is not a quiet success.
+  snapshot="$(agent_review_graphql_pr_snapshot "${owner}" "${name}" "${pr}" 2>/dev/null)" || return 1
+  head="$(wait_ar_jq_snapshot "${snapshot}" '.data.repository.pullRequest.headRefOid' 2>/dev/null)" || return 1
+  [[ -n "${head}" ]] || return 1
+  agent_review_loop_wait_reset_head "${head}"
+  # A PR at its round cap is asked for no further review: another one would only start another round (the NOTE below
+  # is still printed).
+  # The ask is made only when the PR is known not to be on hold and known to be below its round cap: an unreadable hold
+  # or round count is no reason to start another review.
+  if [[ "$(agent_review_hold_flag "${repo}" "${pr}")" == 'false' ]] \
+    && [[ "$(cmd_loop_round_cap_state "${repo}" "${snapshot}")" == 'below' ]]; then
+    # In a subshell: a failed request ends the shell through agent_review_die, and the note below must still be printed. The
+    # wait it opens is not kept (this process ends right after), so a failed ask is retried by the next loop run on this
+    # head; an ask that went out is recorded (agent_review_head_ask_record), so that run does not repeat it.
+    ( cmd_loop_maybe_request_agents_on_head "${repo}" "${pr}" "${head}" "" ) >&2 || true
+    snapshot="$(agent_review_graphql_pr_snapshot "${owner}" "${name}" "${pr}" 2>/dev/null)" || true
+  fi
+  saved_agent="${AGENT_REVIEW_AGENT:-copilot}"
+  for agent in copilot bugbot coderabbit; do
+    agent_review_reviewers_is_enabled "${agent}" "${repo}" || continue
+    agent_review_use_agent "${agent}"
+    if [[ "${agent}" == 'coderabbit' ]]; then
+      # It reviews on push and is never asked here: say so only when a review is on its way or done.
+      case "$(agent_review_coderabbit_head_state "${repo}" "${head}" 2>/dev/null || true)" in
+        completed | in_progress) asked+="${asked:+,}coderabbit(on push)" ;;
+        rate_limited) not_asked+="${not_asked:+,}coderabbit(rate limited)" ;;
+        *) not_asked+="${not_asked:+,}coderabbit(no review seen yet)" ;;
+      esac
+    elif agent_review_agent_quota_exhausted_for_agent "${agent}" || agent_review_agent_quota_unavailable_for_agent "${agent}"; then
+      # No review is coming from it, whatever request of an earlier ask is still listed.
+      why="$(agent_review_agent_quota_status_label "${agent}" 2>/dev/null || true)"
+      not_asked+="${not_asked:+,}${agent}(${why:-not asked})"
+    elif agent_review_wait_ended_in_ledger "${agent}" "${repo}" "${pr}" "${head}"; then
+      # Asked earlier, and its wait on this head ended with no review: no review is coming from it.
+      not_asked+="${not_asked:+,}${agent}(wait ended)"
+    elif [[ " ${agent_review_loop_wait_agents} " == *" ${agent} "* ]] \
+      || agent_review_head_ask_recorded "${agent}" "${repo}" "${pr}" "${head}" \
+      || { [[ "${agent}" == 'bugbot' ]] && agent_review_named_pr_check_is_pending "${repo}" "${pr}" 'Cursor Bugbot'; }; then
+      asked+="${asked:+,}${agent}"
+    else
+      why="$(agent_review_agent_quota_status_label "${agent}" 2>/dev/null || true)"
+      not_asked+="${not_asked:+,}${agent}(${why:-not asked})"
+    fi
+  done
+  agent_review_use_agent "${saved_agent}"
+  printf 'NOTE: AGENT_REVIEW_TRIAGE_REVIEWERS pr=#%s head=%s asked="%s" not_asked="%s"\n' \
+    "${pr}" "${head:0:7}" "${asked}" "${not_asked}" >&2
+}
+
 agent_review_loop_wait_any() {
   [[ -n "${agent_review_loop_wait_agents}" ]]
 }
@@ -2007,10 +2146,15 @@ cmd_loop_refresh_waiting_agents() {
     if ! agent_review_agent_quota_exhausted_for_agent "${agent}" \
       && agent_review_quota_wait_ended_for_agent "${agent}"; then
       agent_review_loop_wait_remove "${agent}"
+      cmd_loop_record_ended_if_current "${agent}" "${repo}" "${pr}" "${head}"
       continue
     fi
     if cmd_loop_agent_response_seen "${repo}" "${pr}" "${head}" "${agent}" "${snapshot}"; then
       agent_review_loop_wait_remove "${agent}"
+      # A reviewer that is out of quota has no review coming on this head either: the checklist reads that from the ledger.
+      if agent_review_agent_quota_exhausted_for_agent "${agent}"; then
+        agent_review_wait_ended_record "${agent}" "${repo}" "${pr}" "${head}"
+      fi
       # A reviewer that ran out of quota after it was asked has no review coming: try the next one on this same head
       # instead of leaving the loop with nothing to wait on (a later pass would find the head unchanged, repository-
       # helpers#1124). Only a recorded exhaustion hands the head over: the daily unavailable verdict is owner-wide and
@@ -2020,6 +2164,7 @@ cmd_loop_refresh_waiting_agents() {
         cmd_loop_maybe_request_agents_on_head "${repo}" "${pr}" "${head}" "" || true
       fi
     elif cmd_loop_wait_expire_if_stale "${agent}"; then
+      agent_review_wait_ended_record "${agent}" "${repo}" "${pr}" "${head}"
       # Fall through the chain on this same head: ask the next enabled reviewer now, not on the next push. A PR at its
       # round cap is the main loop's to decide: another review would only start another round (repository-helpers#1124).
       if cmd_loop_round_cap_reached "${repo}" "${snapshot}"; then
@@ -2032,6 +2177,13 @@ cmd_loop_refresh_waiting_agents() {
   done
 }
 
+# cmd_loop_record_ended_if_current <agent> <repo> <pr> <head>: records an ended wait only for the head the loop's wait
+# state belongs to: an expired wait of an earlier head must not be written against a newer one.
+cmd_loop_record_ended_if_current() {
+  [[ "${agent_review_loop_wait_head}" == "$4" ]] || return 0
+  agent_review_wait_ended_record "$1" "$2" "$3" "$4"
+}
+
 cmd_loop_track_outstanding_agent_reviews() {
   local -r repo="$1"
   local -r pr="$2"
@@ -2039,6 +2191,8 @@ cmd_loop_track_outstanding_agent_reviews() {
   local -r snapshot="$4"
   local saved_agent agent
 
+  # The wait state belongs to one head: a push since the last pass starts it over before anything is read from it.
+  agent_review_loop_wait_reset_head "${head}"
   saved_agent="${AGENT_REVIEW_AGENT:-copilot}"
   for agent in copilot bugbot; do
     if ! agent_review_reviewers_is_enabled "${agent}" "${repo}"; then
@@ -2047,6 +2201,7 @@ cmd_loop_track_outstanding_agent_reviews() {
     # A wait that already ran out on this head is not opened again: the request stays listed on the PR for as long
     # as the reviewer is silent, and re-adding it would restart the clock forever (repository-helpers#1113).
     if agent_review_quota_wait_ended_for_agent "${agent}"; then
+      cmd_loop_record_ended_if_current "${agent}" "${repo}" "${pr}" "${head}"
       continue
     fi
     agent_review_use_agent "${agent}"
@@ -2110,6 +2265,8 @@ cmd_loop_nothing_outstanding() {
     && cmd_loop_coderabbit_answer_outstanding "${repo}" "${pr}" "${head}" "${allow_rate_limited_coderabbit}"; then
     return 1
   fi
+  # The same for the idle gate: the wait state is started over for this head before it is read.
+  agent_review_loop_wait_reset_head "${head}"
   saved_agent="${AGENT_REVIEW_AGENT:-copilot}"
   for agent in copilot bugbot; do
     if ! agent_review_reviewers_is_enabled "${agent}" "${repo}"; then
@@ -2117,6 +2274,7 @@ cmd_loop_nothing_outstanding() {
     fi
     # An expired or never-answering request still listed on the PR does not block the idle gate.
     if agent_review_quota_wait_ended_for_agent "${agent}"; then
+      cmd_loop_record_ended_if_current "${agent}" "${repo}" "${pr}" "${head}"
       continue
     fi
     agent_review_use_agent "${agent}"
@@ -2160,12 +2318,16 @@ cmd_loop_fallback_review_outstanding() {
   local -r snapshot="$4"
   local agent saved_agent outstanding=1
 
+  # The wait state belongs to one head: after a push it starts over before anything is read from it (and a fresh run, with
+  # no head yet, takes this one), so an ended wait is judged and recorded for the head it is about.
+  agent_review_loop_wait_reset_head "${head}"
   saved_agent="${AGENT_REVIEW_AGENT:-copilot}"
   for agent in copilot bugbot; do
     if ! agent_review_reviewers_is_enabled "${agent}" "${repo}"; then
       continue
     fi
     if agent_review_quota_wait_ended_for_agent "${agent}"; then
+      cmd_loop_record_ended_if_current "${agent}" "${repo}" "${pr}" "${head}"
       continue
     fi
     agent_review_use_agent "${agent}"
@@ -4298,6 +4460,7 @@ cmd_loop() {
       if (( pending_exit == 3 )); then
         agent_review_loop_set_stop 'THREADS_PENDING' \
           'Feedback items still need a reply or resolve (threads, issue comments, review bodies).'
+        cmd_loop_ask_reviewers_before_triage "${repo}" "${pr}"
         return 3
       fi
       stall_exit=0
@@ -4313,6 +4476,7 @@ cmd_loop() {
       cmd_loop_sleep_abort_if_pending "${repo}" "${pr}" \
         "${agent_review_default_poll_interval_s}" 'CI pending' || pending_exit=$?
       if (( pending_exit == 3 )); then
+        cmd_loop_ask_reviewers_before_triage "${repo}" "${pr}"
         return 3
       fi
       continue
@@ -4326,6 +4490,7 @@ cmd_loop() {
     if (( pending_exit == 3 )); then
       agent_review_loop_set_stop 'THREADS_PENDING' \
         'Feedback items still need a reply or resolve (threads, issue comments, review bodies).'
+      cmd_loop_ask_reviewers_before_triage "${repo}" "${pr}"
       return 3
     fi
 
@@ -4788,7 +4953,7 @@ main() {
   agent_review_load_agent_profile
 
   case "${cmd}" in
-    check | complete | loop | request | status | wait)
+    ask-reviewers | check | complete | loop | request | status | wait)
       # No preferred agent configured: the repo's enabled reviewers decide who is active.
       agent_review_reviewers_select_agent "$(agent_review_resolve_repo "${repo_arg}")" || true
       ;;
@@ -4821,6 +4986,9 @@ main() {
       ;;
     complete)
       cmd_complete "${repo_arg}" "${pr_arg}"
+      ;;
+    ask-reviewers)
+      cmd_ask_reviewers "${repo_arg}" "${pr_arg}"
       ;;
     restack)
       cmd_restack "${repo_arg}" "${pr_arg}"
