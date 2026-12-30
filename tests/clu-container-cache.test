@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Tests for the tool caches of the clu dep-updater job (repository-helpers#1139): scripts/clu-entrypoint puts them in
+# one directory under the job's temp workspace and removes it when the job ends. Split from tests/clu-container.test
+# to keep each file small.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+
+entrypoint="${repo_dir}/scripts/clu-entrypoint"
+mkdir -p "${tmp}/app/scripts" "${tmp}/fakebin" "${tmp}/home2"
+printf '#!/usr/bin/env bash\nexit 0\n' >"${tmp}/fakebin/cargo"
+chmod +x "${tmp}/fakebin/cargo"
+printf 'not-a-real-key\n' >"${tmp}/sign.key"
+# The entrypoint starts the job in its own session. setsid is in util-linux, which is keg-only on a Mac with Homebrew.
+if ! command -v setsid >/dev/null 2>&1; then
+  for candidate in /opt/homebrew/opt/util-linux/bin/setsid /usr/local/opt/util-linux/bin/setsid; do
+    if [[ -x "$candidate" ]]; then ln -s "$candidate" "${tmp}/fakebin/setsid"; break; fi
+  done
+fi
+if [[ ! -x "${tmp}/fakebin/setsid" ]] && ! command -v setsid >/dev/null 2>&1; then
+  printf '[SKIP] setsid (util-linux) is not installed, so the dep-updater cache cases cannot run\n'
+  test_summary
+  exit 0
+fi
+# A cache variable from the caller would be kept by the entrypoint and change what these cases measure.
+unset UV_CACHE_DIR npm_config_cache npm_config_store_dir XDG_CACHE_HOME CLU_STOP_GRACE_S
+run_job() {
+  HOME="${tmp}/home2" CLU_APP_DIR="${tmp}/app" DEP_UPDATER_SMTP_HOST=smtp.example.invalid "$@"
+}
+state_tmp="${tmp}/home2/scratch/repository-helpers/tmp"
+
+printf '\n=== entrypoint: dep-updater caches are removed with the run (#1139) ===\n'
+cat >"${tmp}/app/scripts/dep-updater-batch-run" <<'STUB'
+#!/usr/bin/env bash
+mkdir -p "$UV_CACHE_DIR"
+: >"$UV_CACHE_DIR/blob"
+printf 'uv=%s\nnpm=%s\npnpm=%s\ntmpdir=%s\n' "$UV_CACHE_DIR" "$npm_config_cache" "${npm_config_store_dir:-unset}" "$TMPDIR"
+exit 7
+STUB
+chmod +x "${tmp}/app/scripts/dep-updater-batch-run"
+mkdir -p "${state_tmp}/clu-cache.old" "${state_tmp}/clu-cache.fresh"
+touch -d '3 days ago' "${state_tmp}/clu-cache.old"
+rc=0
+out="$(run_job env PATH="${tmp}/fakebin:${PATH}" GIT_CONFIG_GLOBAL="${tmp}/home2/.gitconfig" CLU_ORG=demo-org CLU_GIT_SIGNING_KEY_FILE="${tmp}/sign.key" \
+  CLU_GIT_USER_NAME=Bot CLU_GIT_USER_EMAIL=bot@example.invalid "$entrypoint" dep-updater 2>&1)" || rc=$?
+assert_contains 'the uv cache is under the updater temp workspace' "$out" "uv=${tmp}/home2/scratch/repository-helpers/tmp/clu-cache."
+assert_contains 'the npm cache is under the updater temp workspace' "$out" "npm=${tmp}/home2/scratch/repository-helpers/tmp/clu-cache."
+assert_not_contains 'the pnpm store is left where pnpm puts it, so a resumed worktree keeps its modules' "$out" "pnpm=${tmp}"
+assert_contains 'the job exit status is passed through' "rc=${rc}" 'rc=7'
+leftover="$(find "$state_tmp" -maxdepth 1 -name 'clu-cache.*' -printf '%f ' | sort)"
+assert_contains 'the run removes its own cache and a day-old one, and leaves a fresh one alone' "left=${leftover}" 'left=clu-cache.fresh '
+
+# A stop (podman stop sends TERM to the entrypoint) is passed to the job, and the cache is still removed afterwards.
+cat >"${tmp}/app/scripts/dep-updater-batch-run" <<'STUB'
+#!/usr/bin/env bash
+trap 'exit 143' TERM
+printf '%s\n' "$UV_CACHE_DIR" >"$READY_FIFO"
+sleep 60 &
+wait $!
+STUB
+chmod +x "${tmp}/app/scripts/dep-updater-batch-run"
+rm -rf "$state_tmp"/clu-cache.*
+mkfifo "${tmp}/ready.fifo"
+# env execs the entrypoint, so $! is the entrypoint itself (a shell function would leave a subshell in between).
+env HOME="${tmp}/home2" CLU_APP_DIR="${tmp}/app" DEP_UPDATER_SMTP_HOST=smtp.example.invalid \
+  PATH="${tmp}/fakebin:${PATH}" GIT_CONFIG_GLOBAL="${tmp}/home2/.gitconfig" CLU_ORG=demo-org CLU_GIT_SIGNING_KEY_FILE="${tmp}/sign.key" \
+  CLU_GIT_USER_NAME=Bot CLU_GIT_USER_EMAIL=bot@example.invalid READY_FIFO="${tmp}/ready.fifo" "$entrypoint" dep-updater >/dev/null 2>&1 &
+entry_pid=$!
+# Opened read-write with a timeout, so an entrypoint that exits early fails the case instead of hanging the file.
+exec 9<>"${tmp}/ready.fifo"
+running_cache=''
+read -r -t 30 -u 9 running_cache || true
+exec 9>&-
+cache_before=no
+[[ -n "$running_cache" && -d "${running_cache%/uv}" ]] && cache_before=yes
+kill -s TERM "$entry_pid" 2>/dev/null || true
+stop_rc=0
+wait "$entry_pid" || stop_rc=$?
+cache_after=no
+[[ -d "${running_cache%/uv}" ]] && cache_after=yes
+assert_contains 'the cache directory exists while the job runs' "cache_before=${cache_before}" 'cache_before=yes'
+assert_contains 'a stopped job exits with the status of the job' "rc=${stop_rc}" 'rc=143'
+assert_contains 'the cache directory is removed after the job was stopped' "cache_after=${cache_after}" 'cache_after=no'
+
+# A job that exits cleanly on TERM gives status 0, not the 143 of the interrupted wait, and INT reaches it too.
+cat >"${tmp}/app/scripts/dep-updater-batch-run" <<'STUB'
+#!/usr/bin/env bash
+trap 'exit 0' TERM
+trap 'exit 130' INT
+printf '%s\n' "$UV_CACHE_DIR" >"$READY_FIFO"
+sleep 60 &
+wait $!
+STUB
+chmod +x "${tmp}/app/scripts/dep-updater-batch-run"
+for sig in TERM INT; do
+  rm -rf "$state_tmp"/clu-cache.*
+  # A background command of a non-interactive shell starts with INT ignored, and a signal ignored at entry cannot be trapped.
+  env --default-signal=INT HOME="${tmp}/home2" CLU_APP_DIR="${tmp}/app" DEP_UPDATER_SMTP_HOST=smtp.example.invalid \
+    PATH="${tmp}/fakebin:${PATH}" GIT_CONFIG_GLOBAL="${tmp}/home2/.gitconfig" CLU_ORG=demo-org CLU_GIT_SIGNING_KEY_FILE="${tmp}/sign.key" \
+    CLU_GIT_USER_NAME=Bot CLU_GIT_USER_EMAIL=bot@example.invalid READY_FIFO="${tmp}/ready.fifo" "$entrypoint" dep-updater >/dev/null 2>&1 &
+  entry_pid=$!
+  exec 9<>"${tmp}/ready.fifo"
+  running_cache=''
+  read -r -t 30 -u 9 running_cache || true
+  exec 9>&-
+  kill -s "$sig" "$entry_pid" 2>/dev/null || true
+  stop_rc=0
+  wait "$entry_pid" || stop_rc=$?
+  cache_after=no
+  [[ -n "$running_cache" && -d "${running_cache%/uv}" ]] && cache_after=yes
+  if [[ "$sig" == TERM ]]; then want=0; else want=130; fi
+  assert_contains "a ${sig} to the entrypoint reaches the job and its own exit status is returned" "rc=${stop_rc}" "rc=${want}"
+  assert_contains "the cache directory is removed after a ${sig}" "cache_after=${cache_after}" 'cache_after=no'
+done
+
+# A job that leaves a worker behind (its own child, still running when it exits on TERM) must not lose its cache first:
+# the entrypoint stops the whole process group and removes the cache only afterwards.
+cat >"${tmp}/app/scripts/dep-updater-batch-run" <<'STUB'
+#!/usr/bin/env bash
+# The worker ignores TERM for a moment and then records that it saw the cache directory still in place.
+( trap 'if [[ -d "${UV_CACHE_DIR%/uv}" ]]; then : >"$WORKER_SAW_CACHE"; fi; exit 0' TERM; while :; do sleep 0.2; done ) &
+printf '%s\n' "$UV_CACHE_DIR" >"$READY_FIFO"
+trap 'exit 0' TERM
+while :; do sleep 0.2; done
+STUB
+chmod +x "${tmp}/app/scripts/dep-updater-batch-run"
+rm -rf "$state_tmp"/clu-cache.* "${tmp}/worker-saw-cache"
+env --default-signal=INT HOME="${tmp}/home2" CLU_APP_DIR="${tmp}/app" DEP_UPDATER_SMTP_HOST=smtp.example.invalid \
+  PATH="${tmp}/fakebin:${PATH}" GIT_CONFIG_GLOBAL="${tmp}/home2/.gitconfig" CLU_ORG=demo-org CLU_GIT_SIGNING_KEY_FILE="${tmp}/sign.key" \
+  CLU_GIT_USER_NAME=Bot CLU_GIT_USER_EMAIL=bot@example.invalid READY_FIFO="${tmp}/ready.fifo" WORKER_SAW_CACHE="${tmp}/worker-saw-cache" \
+  "$entrypoint" dep-updater >/dev/null 2>&1 &
+entry_pid=$!
+exec 9<>"${tmp}/ready.fifo"
+running_cache=''
+read -r -t 30 -u 9 running_cache || true
+exec 9>&-
+kill -s TERM "$entry_pid" 2>/dev/null || true
+stop_rc=0
+wait "$entry_pid" || stop_rc=$?
+worker_saw=no
+[[ -e "${tmp}/worker-saw-cache" ]] && worker_saw=yes
+cache_after=no
+[[ -n "$running_cache" && -d "${running_cache%/uv}" ]] && cache_after=yes
+assert_contains 'a TERM reaches a worker the job started, not only the job' "worker_saw=${worker_saw}" 'worker_saw=yes'
+assert_contains 'the cache is removed only after that worker has stopped' "cache_after=${cache_after}" 'cache_after=no'
+
+test_summary
