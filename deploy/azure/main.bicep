@@ -99,6 +99,11 @@ param auditLogTokenSecretName string = ''
 @description('Log retention in days. Logs are capped at 0.1 GB/day to bound cost.')
 param logRetentionDays int = 30
 
+@description('Addresses that get an email when a scheduled job execution fails (Azure Monitor, so it works when the report mailbox itself is the thing that broke). Empty creates no alert.')
+param alertEmails array = []
+@description('Scheduled jobs whose failed runs do not alert, for a job whose non-zero exit is expected (a findings exit, a deliberately missing token).')
+param alertExcludeJobs array = []
+
 var suffix = uniqueString(resourceGroup().id)
 var vaultName = take('${namePrefix}-kv-${suffix}', 24)
 var storageName = take(toLower('${namePrefix}st${suffix}'), 24)
@@ -352,6 +357,63 @@ resource job 'Microsoft.App/jobs@2024-03-01' = [for j in jobs: {
   }
   dependsOn: [vaultReader, envStorage]
 }]
+
+// Failed-execution alert. A failed execution leaves one ContainerAppSystemLogs_CL row with Reason_s BackoffLimitExceeded a
+// few seconds after its container exits, where a successful one leaves Completed (measured on the first Azure instance), so
+// the alert does not have to wait for the replica timeout. Only scheduled jobs are watched: the manual doctor reports to
+// whoever starts it. Azure Monitor sends the email itself, so it still arrives when the report mailbox is what broke.
+var alertedJobNames = map(filter(jobs, j => j.trigger == 'Schedule' && !contains(alertExcludeJobs, j.name)), j => '${namePrefix}-${j.name}')
+var alertsOn = !empty(alertEmails) && !empty(alertedJobNames)
+var failedJobQuery = 'ContainerAppSystemLogs_CL | where Reason_s in ("BackoffLimitExceeded", "DeadlineExceeded") | where JobName_s in (${join(map(alertedJobNames, n => '"${n}"'), ', ')}) | project TimeGenerated, JobName_s, ExecutionName_s, Reason_s, Log_s'
+
+resource alertGroup 'Microsoft.Insights/actionGroups@2023-01-01' = if (alertsOn) {
+  name: '${namePrefix}-alerts'
+  location: 'global'
+  properties: {
+    groupShortName: take(namePrefix, 12)
+    enabled: true
+    emailReceivers: [for (address, i) in alertEmails: {
+      name: 'email-${i}'
+      emailAddress: address
+      useCommonAlertSchema: true
+    }]
+  }
+}
+
+resource failedJobAlert 'Microsoft.Insights/scheduledQueryRules@2022-06-15' = if (alertsOn) {
+  name: '${namePrefix}-job-failed'
+  location: location
+  properties: {
+    displayName: '${namePrefix}: a scheduled job execution failed'
+    description: 'A clu job execution ended with BackoffLimitExceeded or DeadlineExceeded. A findings exit (github-repo-lint) counts too: exclude a job with alerts.exclude_jobs when its non-zero exit is expected.'
+    enabled: true
+    // Stateful: one alert per execution (fired once, resolved when its row leaves the window), so the
+    // overlapping 15 minute window does not email again on every 5 minute evaluation.
+    autoMitigate: true
+    // The rule may be created in the same deployment that creates the log table.
+    skipQueryValidation: true
+    severity: 2
+    scopes: [workspace.id]
+    evaluationFrequency: 'PT5M'
+    windowSize: 'PT15M'
+    criteria: {
+      allOf: [
+        {
+          query: failedJobQuery
+          timeAggregation: 'Count'
+          operator: 'GreaterThan'
+          threshold: 0
+          dimensions: [
+            { name: 'JobName_s', operator: 'Include', values: ['*'] }
+            { name: 'ExecutionName_s', operator: 'Include', values: ['*'] }
+          ]
+          failingPeriods: { numberOfEvaluationPeriods: 1, minFailingPeriodsToAlert: 1 }
+        }
+      ]
+    }
+    actions: { actionGroups: [alertGroup.id] }
+  }
+}
 
 output keyVaultName string = vault.name
 output keyVaultUri string = vaultUri
