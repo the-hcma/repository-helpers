@@ -266,7 +266,7 @@ scripts/setup-clu-podman --app-key-file /var/lib/repository-helpers/app-key.pem
 scripts/setup-clu-podman --status
 ```
 
-The image is published to GHCR by `.github/workflows/container.yml` as `ghcr.io/the-hcma/repository-helpers/clu` and `.../clu-full`. GitHub creates a new package as private, so make both packages public once after the first publish from `main`; until then a host needs `podman login ghcr.io`.
+The image is published to GHCR by `.github/workflows/container.yml` as `ghcr.io/the-hcma/repository-helpers/clu` and `.../clu-full`. Both packages are public, so a host (tron pulls them) and the Azure jobs need no registry credentials; GitHub creates a new package as private, so make it public once after its first publish from `main`, and until then a host needs `podman login ghcr.io`.
 
 ### Upcoming
 

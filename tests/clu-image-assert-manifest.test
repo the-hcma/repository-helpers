@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Tests for scripts/clu-image-assert-manifest and the build flags of container.yml (repository-helpers#1171).
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+
+readonly assert_bin="${repo_dir}/scripts/clu-image-assert-manifest"
+# The docker stub answers only `buildx imagetools inspect --raw <ref>` and prints the document FAKE_KIND selects (image,
+# index, list, junk) or fails (fail); any other arguments exit 9, so a call without --raw is caught.
+cat >"${tmp}/docker" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1 $2 $3 $4" == 'buildx imagetools inspect --raw' && -n "${5:-}" ]] || exit 9
+case "${FAKE_KIND:-image}" in
+  image) printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{},"layers":[{}]}\n' ;;
+  index) printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{}]}\n' ;;
+  list) printf '{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.list.v2+json","manifests":[{}]}\n' ;;
+  junk) printf '{"hello":"world"}\n' ;;
+  annot) printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","layers":[{}],"annotations":{"note":"not an image.index, see manifest.list"}}\n' ;;
+  failonce)
+    if [[ ! -f "${FAKE_COUNT}.failed" ]]; then : >"${FAKE_COUNT}.failed"; printf 'x\n' >>"${FAKE_COUNT}"; exit 1; fi
+    printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","layers":[{}]}\n' ;;
+  fail) printf 'x\n' >>"${FAKE_COUNT}"; exit 1 ;;
+esac
+STUB
+chmod +x "${tmp}/docker"
+export FAKE_COUNT="${tmp}/count"
+run_assert() { CLU_MANIFEST_RETRY_DELAY_S=0 CLU_MANIFEST_DOCKER="${tmp}/docker" "$assert_bin" "$@" 2>&1; }
+
+printf '\n=== assert: one plain image manifest passes ===\n'
+out="$(FAKE_KIND=image run_assert ghcr.io/acme/clu:abc ghcr.io/acme/clu:latest)"
+assert_contains 'a plain image manifest passes' "$out" 'ghcr.io/acme/clu:abc is one image manifest'
+assert_contains 'every reference is checked' "$out" 'ghcr.io/acme/clu:latest is one image manifest'
+
+printf '\n=== assert: an index, a list, junk and an unreadable reference fail ===\n'
+for kind in index list; do
+  rc=0
+  out="$(FAKE_KIND=$kind run_assert ghcr.io/acme/clu:latest)" || rc=$?
+  if [[ "$rc" -eq 1 ]]; then pass_case "an OCI or Docker ${kind} fails"; else fail_case "${kind}: rc=${rc}"; fi
+  assert_contains "the ${kind} is named as an index" "$out" 'ERROR: CLU_MANIFEST_IS_INDEX ref=ghcr.io/acme/clu:latest'
+done
+rc=0
+out="$(FAKE_KIND=junk run_assert ghcr.io/acme/clu:latest)" || rc=$?
+if [[ "$rc" -eq 1 ]]; then pass_case 'a document that is not an image manifest fails'; else fail_case "junk: rc=${rc}"; fi
+assert_contains 'the junk is named' "$out" 'ERROR: CLU_MANIFEST_NOT_AN_IMAGE'
+rc=0
+out="$(FAKE_KIND=fail run_assert ghcr.io/acme/clu:latest)" || rc=$?
+if [[ "$rc" -eq 1 ]]; then pass_case 'an unreadable reference fails'; else fail_case "fail: rc=${rc}"; fi
+assert_contains 'the unreadable reference is named' "$out" 'ERROR: CLU_MANIFEST_UNREADABLE'
+rc=0
+out="$("$assert_bin" 2>&1)" || rc=$?
+if [[ "$rc" -eq 2 ]]; then pass_case 'no reference is a usage error'; else fail_case "usage: rc=${rc}"; fi
+
+printf '\n=== assert: the check reads the top-level fields, retries a read and bounds it ===\n'
+out="$(FAKE_KIND=annot run_assert ghcr.io/acme/clu:latest)"
+assert_contains 'an annotation that mentions an index does not make an image one' "$out" 'is one image manifest'
+rm -f "${tmp}/count" "${tmp}/count.failed"
+out="$(FAKE_KIND=failonce run_assert ghcr.io/acme/clu:latest)"
+assert_contains 'a read that fails once is tried again' "$out" 'is one image manifest'
+assert_count_equals 'a read that fails once fails exactly once before it succeeds' "$(cat "${tmp}/count")" 'x' 1
+: >"${tmp}/count"
+rc=0
+out="$(FAKE_KIND=fail run_assert ghcr.io/acme/clu:latest)" || rc=$?
+assert_contains 'a read that keeps failing names the attempts' "$out" 'attempts=3'
+assert_count_equals 'a failing read is tried exactly three times' "$(cat "${tmp}/count")" 'x' 3
+for bad in 0 abc '1;2'; do
+  rc=0
+  out="$(CLU_MANIFEST_ATTEMPTS=$bad FAKE_KIND=image run_assert ghcr.io/acme/clu:latest)" || rc=$?
+  if [[ "$rc" -eq 2 ]]; then pass_case "attempts '${bad}' is refused before any read"; else fail_case "attempts ${bad}: rc=${rc}"; fi
+done
+assert_contains 'a bad setting is named' "$out" 'ERROR: CLU_MANIFEST_BAD_SETTING'
+rc=0
+out="$(CLU_MANIFEST_PYTHON=no-such-python-here FAKE_KIND=image run_assert ghcr.io/acme/clu:latest)" || rc=$?
+if [[ "$rc" -eq 2 ]]; then pass_case 'a missing python3 is a tooling error, not a bad image'; else fail_case "no python3: rc=${rc} ${out}"; fi
+rc=0
+out="$(CLU_MANIFEST_PYTHON=false FAKE_KIND=image run_assert ghcr.io/acme/clu:latest)" || rc=$?
+if [[ "$rc" -eq 2 ]]; then pass_case 'a classifier that fails is a tooling error, not a bad image'; else fail_case "classify: rc=${rc}"; fi
+assert_contains 'the failed check is named' "$out" 'ERROR: CLU_MANIFEST_CLASSIFY_FAILED'
+src="$(cat "$assert_bin")"
+assert_contains 'the registry read has a timeout' "$src" "--timeout \"\$timeout_s\""
+assert_contains 'the registry read goes through the shared runner' "$src" 'runner_exec_stdout'
+
+printf '\n=== static: the workflow builds without attestations and checks what it pushed ===\n'
+wf="$(cat "${repo_dir}/.github/workflows/container.yml")"
+assert_count_equals 'both builds turn provenance off' "$wf" 'docker build --provenance=false --sbom=false' 2
+push_commit="$(rg -n 'docker push "\$\{image\}:\$\{VCS_REF::12\}"' <<<"$wf" | head -1 | cut -d: -f1)"
+assert_commit="$(rg -n 'clu-image-assert-manifest "\$\{image\}:\$\{VCS_REF::12\}"' <<<"$wf" | head -1 | cut -d: -f1)"
+push_latest="$(rg -n 'docker push "\$\{image\}:latest"' <<<"$wf" | head -1 | cut -d: -f1)"
+if [[ -n "$push_commit" && -n "$assert_commit" && -n "$push_latest" \
+  && "$push_commit" -lt "$assert_commit" && "$assert_commit" -lt "$push_latest" ]]; then
+  pass_case 'the order is push the commit tag, assert it, then push latest'
+else
+  fail_case "order: push=${push_commit} assert=${assert_commit} latest=${push_latest}"
+fi
+
+test_summary
