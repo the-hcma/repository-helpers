@@ -6,6 +6,9 @@
 #
 # Build (podman or docker):  podman build --target light -t clu:dev -f container/Dockerfile .
 # One run = one job = exit. Nothing here stays running; the scheduler lives outside the image.
+# uv must stay at 0.10.12 or newer: uv 0.9.x re-resolves the whole lockfile when a per-package cutoff is added, which
+# bypasses the release-age gate of dep-updater (#1160). `clu-entrypoint version` prints the versions that ended up in the
+# image, so a run can be reproduced with the same tools.
 # uv is pinned to a release at least as new as the one that writes the lockfiles dep-updater updates (lock revision 5,
 # uv 0.14.0): an older uv rewrites uv.lock to an older revision and adds noise to every Python PR (#1154). The pin is
 # raised by hand after the release-age cooldown until dep-updater bumps pinned tools (#1134).
@@ -61,6 +64,7 @@ RUN git -C /opt/clu/app init --quiet \
  && git config --system --add safe.directory /opt/clu/app
 ENV CLU_VERSION=${CLU_VERSION} \
     CLU_VCS_REF=${CLU_VCS_REF} \
+    CLU_TARGET=light \
     DEPLOYED_COMMIT=${CLU_VCS_REF} \
     HOME=/home/clu \
     PATH=/opt/clu/bin:/home/clu/.local/bin:/usr/local/bin:/usr/bin:/bin \
@@ -80,6 +84,8 @@ CMD ["help"]
 
 FROM light AS full
 USER root
+# `clu-entrypoint version` names the image it is in, so a report pasted into an issue says which one ran.
+ENV CLU_TARGET=full
 RUN apt-get update \
  && apt-get install --yes --no-install-recommends \
       build-essential bsdextrautils nodejs npm pkg-config libssl-dev python3-dev python3-pip \
