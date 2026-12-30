@@ -1,0 +1,376 @@
+#!/usr/bin/env bash
+# Tests for the review-loop fixes that followed the per-head Copilot ask (repository-helpers#1124): the Copilot quota
+# cache is written under a lock, an ended or never-answering request no longer holds the loop open, a fresh request
+# does, the round cap is decided before another reviewer is asked, and a request left from an earlier head is no ask
+# for the new one.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# The quota checker judges "today" by the host's local day and these cases build UTC times of day, so pin both.
+export TZ=UTC
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+wait_script="${script_dir}/../scripts/wait-for-agent-review"
+readonly wait_script
+
+work_dir="$(mktemp -d)"
+readonly work_dir
+trap 'rm -rf "${work_dir}"' EXIT
+export HOME="${work_dir}/home"
+mkdir -p "${HOME}"
+export AGENT_REVIEW_ENV_FILE=/dev/null
+export AGENT_REVIEW_LOOP_LOG=0
+export AGENT_REVIEW_QUOTA_FALLBACK_CHAIN=copilot,coderabbit,bugbot
+unset AGENT_REVIEW_AGENT AGENT_REVIEW_GITHUB_REPO
+
+fake_bin="${work_dir}/bin"
+mkdir -p "${fake_bin}"
+cat >"${fake_bin}/gh" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  *graphql*)
+    printf '{"data":{"viewer":{"pullRequests":{"nodes":[]}}}}\n'
+    exit 0
+    ;;
+esac
+filter='.'
+while (( $# > 0 )); do
+  if [[ "$1" == '--jq' ]]; then
+    filter="$2"
+    shift
+  fi
+  shift
+done
+printf '[]' | exec jq -r "${filter}"
+FAKE
+chmod +x "${fake_bin}/gh"
+export PATH="${fake_bin}:${PATH}"
+# The lock is flock(1); the repository assumes the GNU userland, which a macOS host puts on PATH this way.
+# shellcheck disable=SC1091  # sourced at runtime
+source "${script_dir}/../scripts/lib/tooling-path"
+tooling_path_ensure_gnu_userland >/dev/null 2>&1 || true
+
+# run_case <shell snippet>: runs it in a child shell that sourced the loop script, with a per-case cache file.
+run_case() {
+  cat >"${work_dir}/run.sh" <<'RUNSH'
+set -uo pipefail
+source "${WAIT_SCRIPT}"
+export AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE="${WORK_DIR}/cache/copilot.env"
+rm -rf "${WORK_DIR}/cache"
+export AGENT_REVIEW_GITHUB_REPO=o/r
+agent_review_use_agent() { :; }
+RUNSH
+  printf '%s\n' "$1" >>"${work_dir}/run.sh"
+  WAIT_SCRIPT="${wait_script}" WORK_DIR="${work_dir}" ASKS_TS="${asks_ts:-}" STAMP_TS="${STAMP_TS:-}" NO_STAMP="${NO_STAMP:-0}" BILLING="${BILLING:-1}" timeout 50 bash "${work_dir}/run.sh" 2>&1 || true
+}
+
+printf '\n=== the Copilot cache and its ledger are written under a lock (#1124) ===\n'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+for n in 1 2 3 4 5 6; do
+  ( agent_review_copilot_quota_note_unanswered_ask "o/r#head${n}" ) &
+done
+wait
+agent_review_copilot_quota_read_cache || true
+echo asks=${agent_review_copilot_quota_unanswered_asks:-?}
+echo ledger=$(wc -l <"${AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE}.counted" | tr -d " ")
+echo lock=$(flock --nonblock "${AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE}.lock" true && echo free || echo held)
+echo leftovers=$(ls "${WORK_DIR}/cache" | rg -c "\.[A-Za-z0-9]{6}$" || echo 0)')"
+assert_contains "six loops of one owner each count their own head" "$out" "asks=6"
+assert_contains "every head is in the ledger once" "$out" "ledger=6"
+assert_contains "the lock is released after the writes" "$out" "lock=free"
+assert_contains "no temporary file is left behind" "$out" "leftovers=0"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+export AGENT_REVIEW_QUOTA_LOCK_WAIT_S=1
+mkdir -p "${WORK_DIR}/cache"
+rm -f "${WORK_DIR}/ready"; mkfifo "${WORK_DIR}/ready"
+# The holder tells us over the fifo that it holds the lock, so the write below always meets a busy lock.
+rm -f "${WORK_DIR}/release"; mkfifo "${WORK_DIR}/release"
+flock --exclusive "${AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE}.lock" sh -c "echo held >\"${WORK_DIR}/ready\"; read -r _ <\"${WORK_DIR}/release\"" &
+holder=$!
+read -r _ <"${WORK_DIR}/ready"
+agent_review_copilot_quota_note_unanswered_ask "o/r#bbbb"
+agent_review_copilot_quota_read_cache || true
+echo asks=${agent_review_copilot_quota_unanswered_asks:-?}
+echo done >"${WORK_DIR}/release"; wait 2>/dev/null')"
+assert_contains "a lock that stays busy is reported and the write still happens" "$out" "busy after 1s"
+assert_contains "a busy lock does not lose the count" "$out" "asks=1"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+agent_review_copilot_quota_note_unanswered_ask "o/r#cccc"
+( agent_review_copilot_quota_note_unanswered_ask "o/r#dddd" )
+agent_review_copilot_quota_read_cache || true
+echo asks=${agent_review_copilot_quota_unanswered_asks:-?}')"
+assert_contains "a lock released by one writer is free for the next" "$out" "asks=2"
+
+printf '\n=== a request that ended, or never answers, does not hold the loop (#1124) ===\n'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+agent_review_loop_wait_expired="bugbot"
+agent_review_quota_wait_ended_for_agent bugbot && echo bugbot_ended=yes || echo bugbot_ended=no
+agent_review_quota_wait_ended_for_agent copilot && echo copilot_ended=yes || echo copilot_ended=no')"
+assert_contains "a wait that ran out is ended" "$out" "bugbot_ended=yes"
+assert_contains "an agent that was not waited out is not ended" "$out" "copilot_ended=no"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+agent_review_copilot_quota_write_cache 0 probe_expired "x" 0 0 "" "" "" 2
+agent_review_agent_quota_unavailable_for_agent copilot && echo unavailable=yes || echo unavailable=no
+agent_review_quota_wait_ended_for_agent copilot && echo ended=yes || echo ended=no')"
+assert_contains "a Copilot that went unanswered twice is unavailable" "$out" "unavailable=yes"
+assert_contains "an unavailable Copilot is not waited on" "$out" "ended=yes"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+agent_review_loop_wait_expired="copilot"
+agent_review_copilot_quota_write_cache 0 probe_requested "another PR asked Copilot" 0 1
+agent_review_quota_wait_ended_for_agent copilot && echo ended=yes || echo ended=no')"
+assert_contains "another PR's Copilot request of the same owner does not revive an ended wait" "$out" "ended=yes"
+
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+agent_review_loop_wait_expired=""
+agent_review_agent_quota_unavailable_for_agent() { return 1; }
+agent_review_quota_wait_ended_for_agent copilot && echo ended=yes || echo ended=no')"
+assert_contains "a live request on an available reviewer still holds the loop" "$out" "ended=no"
+
+printf '\n=== the picker does not wait for an expired pending request (#1124) ===\n'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+agent_review_quota_escalation_agent_ids() { printf "bugbot\n"; }
+agent_review_reviewers_is_enabled() { return 0; }
+agent_review_quota_request_state_on_pr() { printf "pending\n"; }
+agent_review_agent_quota_probe_requested_for_agent() { return 1; }
+agent_review_agent_quota_exhausted_for_agent() { return 1; }
+agent_review_bugbot_quota_repo_is_disabled() { return 1; }
+rc=0; agent_review_quota_manual_request_agent o/r 1 "{}" >/dev/null || rc=$?
+echo live_pending_rc=$rc
+agent_review_loop_wait_expired="bugbot"
+rc=0; agent_review_quota_manual_request_agent o/r 1 "{}" >/dev/null || rc=$?
+echo expired_pending_rc=$rc')"
+assert_contains "a pending request still within its wait is waited for" "$out" "live_pending_rc=2"
+assert_contains "a pending request past its wait no longer resets the no-reviewer grace" "$out" "expired_pending_rc=1"
+
+printf '\n=== the round cap is decided before another reviewer is asked (#1124) ===\n'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+cap_stubs='
+agent_review_max_rounds_effective() { printf "%s\n" "${CAP}"; }
+agent_review_feedback_rounds_from_snapshot() { printf "%s\n" "${ROUNDS}"; }
+agent_review_loop_wait_reset_head() { :; }
+agent_review_loop_wait_remove() { agent_review_loop_wait_agents=""; }
+cmd_loop_agent_response_seen() { return 1; }
+cmd_loop_wait_expire_if_stale() { return 0; }
+cmd_loop_maybe_request_agents_on_head() { echo ASKED_NEXT; }
+agent_review_loop_wait_agents="copilot"'
+out="$(run_case "${cap_stubs}"'
+CAP=3 ROUNDS=3 cmd_loop_refresh_waiting_agents o/r 1 head1 "{}"')"
+assert_not_contains "an expiring Copilot wait at the cap asks nobody" "$out" "ASKED_NEXT"
+assert_contains "the cap hold is named" "$out" "no other reviewer is asked"
+out="$(run_case "${cap_stubs}"'
+CAP=3 ROUNDS=1 cmd_loop_refresh_waiting_agents o/r 1 head1 "{}"')"
+assert_contains "an expiring Copilot wait under the cap asks the next reviewer" "$out" "ASKED_NEXT"
+out="$(run_case "${cap_stubs}"'
+CAP=0 ROUNDS=9 cmd_loop_refresh_waiting_agents o/r 1 head1 "{}"')"
+assert_contains "a cap of 0 is no cap" "$out" "ASKED_NEXT"
+
+printf '\n=== a reviewer that ran out of quota after it was asked is replaced on the same head (#1124) ===\n'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+exhausted_stubs='
+agent_review_max_rounds_effective() { printf "0\n"; }
+agent_review_loop_wait_reset_head() { :; }
+agent_review_loop_wait_remove() { agent_review_loop_wait_agents=""; }
+cmd_loop_agent_response_seen() { return 0; }
+cmd_loop_maybe_request_agents_on_head() { echo ASKED_NEXT; }
+agent_review_loop_wait_agents="copilot"'
+out="$(run_case "${exhausted_stubs}"'
+agent_review_agent_quota_exhausted_for_agent() { return 0; }
+cmd_loop_refresh_waiting_agents o/r 1 head1 "{}"')"
+assert_contains "a Copilot that became exhausted hands the head to the next reviewer" "$out" "ASKED_NEXT"
+out="$(run_case "${exhausted_stubs}"'
+agent_review_agent_quota_exhausted_for_agent() { return 1; }
+cmd_loop_refresh_waiting_agents o/r 1 head1 "{}"')"
+assert_not_contains "a review that landed asks nobody else" "$out" "ASKED_NEXT"
+
+printf '\n=== a request left from an earlier head is no ask for the new head (#1124) ===\n'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+ask_stubs='
+source "${WAIT_SCRIPT%/*}/lib/agent-review-profiles/copilot"
+agent_review_repo_parts() { printf "o r\n"; }
+agent_review_graphql_request_snapshot() { printf "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"newhead\"}}}}"; }
+agent_review_copilot_review_requests_pending_in_snapshot() { return 0; }
+agent_review_copilot_review_run_state() { printf "%s\n" "${RUN_STATE}"; }
+agent_review_copilot_review_delivered_in_snapshot_nodes() { return 1; }
+agent_review_pr_issue_comments_json_strict() { printf "[]"; }
+agent_review_copilot_review_delivered_on_head() { return 1; }
+agent_review_copilot_request_marker() { printf "marker"; }
+agent_review_copilot_comments_contain_marker() { return 1; }'
+out="$(run_case "${ask_stubs}"'
+RUN_STATE=none AGENT_REVIEW_REQUEST_PER_HEAD=1 agent_review_profile_request_already_sent o/r 1 && echo already=yes || echo already=no')"
+assert_contains "a listed request with no review run for the new head is asked again" "$out" "already=no"
+out="$(run_case "${ask_stubs}"'
+RUN_STATE=running AGENT_REVIEW_REQUEST_PER_HEAD=1 agent_review_profile_request_already_sent o/r 1 && echo already=yes || echo already=no')"
+assert_contains "a review run going for the new head counts as asked" "$out" "already=yes"
+out="$(run_case "${ask_stubs}"'
+RUN_STATE=none agent_review_profile_request_already_sent o/r 1 && echo already=yes || echo already=no')"
+assert_contains "a hand-run request keeps the plain rule" "$out" "already=yes"
+out="$(run_case "${ask_stubs}"'
+RUN_STATE=unknown AGENT_REVIEW_REQUEST_PER_HEAD=1 agent_review_profile_request_already_sent o/r 1 && echo already=yes || echo already=no')"
+assert_contains "a run list that cannot be read counts as asked" "$out" "already=yes"
+
+printf '\n=== a late review of an earlier head clears the unavailable verdict (#1124) ===\n'
+# Fixed moments of the local day, so the cases do not depend on the hour they run at: the asks were counted at the
+# first seconds of today and the late review landed at noon.
+asks_ts="$(date -u -d 'today 00:00:30' +%Y-%m-%dT%H:%M:%SZ)"
+today_ts="$(date -u -d 'today 12:00:00' +%Y-%m-%dT%H:%M:%SZ)"
+snap='{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[{"author":{"login":"copilot-pull-request-reviewer"},"state":"COMMENTED","submittedAt":"'"${today_ts}"'","body":"Looks fine","commit":{"oid":"oldhead"}}]}}}}}'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+late_stubs='
+source "${WAIT_SCRIPT%/*}/lib/agent-review-profiles/copilot"
+agent_review_profile_id=copilot
+agent_review_copilot_success_issue_comment_for_head() { :; }
+agent_review_head_has_actionable_agent_review_on_head() { return 1; }
+agent_review_fresh_agent_on_head() { return 1; }
+agent_review_pr_has_quota_issue_comment_today() { return "${BILLING:-1}"; }
+agent_review_copilot_quota_write_cache 0 probe_expired "x" 0 0 "" "" "" 2
+printf "%s\\n" "${STAMP_TS:-${ASKS_TS}}" >"${AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE}.unanswered_at"
+[[ "${NO_STAMP:-0}" == 1 ]] && rm -f "${AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE}.unanswered_at"
+agent_review_agent_quota_unavailable_for_agent copilot && echo before=unavailable || echo before=available'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(SNAP="${snap}" run_case "${late_stubs}"'
+agent_review_quota_observe_agent_on_pr o/r 1 newhead "${SNAP}" "[]" || true
+agent_review_agent_quota_unavailable_for_agent copilot && echo after=unavailable || echo after=available')"
+assert_contains "Copilot starts the case unavailable" "$out" "before=unavailable"
+assert_contains "a Copilot review of an earlier head today makes it available again" "$out" "after=available"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(SNAP="${snap}" run_case "${late_stubs}"'
+agent_review_copilot_quota_write_cache 1 observed "billing failure later today"
+agent_review_quota_observe_agent_on_pr o/r 1 newhead "${SNAP}" "[]" || true
+agent_review_copilot_quota_read_cache || true
+echo exhausted=${agent_review_copilot_quota_exhausted_today:-?}')"
+assert_contains "a Copilot review from earlier today does not erase an exhaustion recorded since" "$out" "exhausted=1"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+late_tail='
+agent_review_quota_observe_agent_on_pr o/r 1 newhead "${SNAP}" "[]" || true
+agent_review_agent_quota_unavailable_for_agent copilot && echo after=unavailable || echo after=available'
+late_stamp_ts="$(date -u -d 'today 23:00:00' +%Y-%m-%dT%H:%M:%SZ)"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(SNAP="${snap}" STAMP_TS="${late_stamp_ts}" run_case "${late_stubs}${late_tail}")"
+assert_contains "a Copilot review from today but before the asks were counted does not clear the verdict" "$out" "after=unavailable"
+out="$(SNAP="${snap}" NO_STAMP=1 run_case "${late_stubs}${late_tail}")"
+assert_contains "with no stamp recorded a review of today still clears the verdict" "$out" "after=available"
+out="$(SNAP="${snap}" BILLING=0 run_case "${late_stubs}${late_tail}")"
+assert_contains "a billing comment on the PR keeps the verdict and goes to the billing check" "$out" "after=unavailable"
+out="$(run_case "${late_stubs}"'
+agent_review_quota_observe_agent_on_pr o/r 1 newhead "{}" "[]" || true
+agent_review_agent_quota_unavailable_for_agent copilot && echo after=unavailable || echo after=available')"
+assert_contains "with no review anywhere on the PR it stays unavailable" "$out" "after=unavailable"
+
+printf '\n=== the human-review stop names the CodeRabbit ask only when none was made (#1124) ===\n'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+stop_stubs='
+agent_review_reviewers_is_enabled() { [[ "$1" == coderabbit ]]; }
+agent_review_agent_signed_off_on_head() { return 1; }
+cmd_loop_track_outstanding_agent_reviews() { :; }
+cmd_loop_refresh_waiting_agents() { :; }
+cmd_loop_nothing_outstanding() { return 0; }
+agent_review_loop_set_stop() { :; }
+agent_review_coderabbit_head_state() { printf "%s\n" "${CR_STATE}"; }
+cmd_loop_coderabbit_answer_outstanding() { return "${ASK_OUTSTANDING:-1}"; }
+status="{\"head_sha\":\"abc1234\",\"human_review_summary\":\"x\"}"'
+for case_def in "none:1:yes" "rate_limited:1:yes" "in_progress:1:no" "unknown:1:no" "completed:1:no" "none:0:no"; do
+  IFS=: read -r cr_state ask_out want <<<"${case_def}"
+  # shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+  out="$(run_case "${stop_stubs}"'
+CR_STATE='"${cr_state}"' ASK_OUTSTANDING='"${ask_out}"' rc=0; cmd_loop_stop_for_human_review o/r 1 abc1234 "{}" "${status}" >/dev/null || rc=$?; echo rc=$rc')"
+  if [[ "${want}" == yes ]]; then
+    assert_contains "CodeRabbit state ${cr_state} with no ask pending names the ask command" "$out" "AGENT_REVIEW_HUMAN_REVIEW_CODERABBIT_NOT_ASKED"
+    if [[ "${cr_state}" == rate_limited ]]; then
+      assert_contains "a rate-limited CodeRabbit gets the confirm-clean ask" "$out" "--confirm-clean"
+    else
+      assert_contains "a head CodeRabbit never reviewed gets the PR comment as the ask" "$out" "comment @coderabbitai review on the PR"
+      assert_not_contains "and not a command that posts nothing for it" "$out" "--confirm-clean"
+    fi
+  else
+    assert_not_contains "CodeRabbit state ${cr_state} (ask pending ${ask_out}) does not say it was not asked" "$out" "AGENT_REVIEW_HUMAN_REVIEW_CODERABBIT_NOT_ASKED"
+  fi
+  assert_contains "the stop itself still ends with exit 16 for state ${cr_state}" "$out" "rc=16"
+done
+
+printf '\n=== the unanswered-ask stamp and the request path (#1124) ===\n'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+agent_review_copilot_quota_note_unanswered_ask "o/r#stamp"
+echo stamp=$(head -n 1 "${AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE}.unanswered_at")')"
+assert_contains "counting an unanswered ask records when it was counted" "$out" "stamp=20"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+agent_review_copilot_quota_note_unanswered_ask "o/r#a"
+printf "%s\n" "2000-01-01T00:00:00Z" >"${AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE}.unanswered_at"
+agent_review_copilot_quota_write_cache 0 timeline_probed "probe from another PR"
+echo stamp=$(head -n 1 "${AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE}.unanswered_at")')"
+assert_contains "an unrelated cache write does not move the stamp" "$out" "stamp=2000-01-01T00:00:00Z"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+agent_review_copilot_quota_ensure_state_dir
+# Publishing fails (mv cannot move the file in): the temporary file must not stay behind.
+mv() { return 1; }
+agent_review_copilot_quota_write_cache 0 probe_expired "x" 0 0 >/dev/null 2>&1 || true
+echo leftovers=$(find "${WORK_DIR}/cache" -maxdepth 1 -name "copilot.env.??????" | wc -l | tr -d " ")')"
+assert_contains "a cache write that fails leaves no temporary file" "$out" "leftovers=0"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+drop_stubs='
+source "${WAIT_SCRIPT%/*}/lib/agent-review-profiles/copilot"
+agent_review_repo_parts() { printf "o r\n"; }
+agent_review_graphql_request_snapshot() { printf "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"%s\"}}}}" "${REQ_HEAD:-h1}"; }
+agent_review_copilot_review_run_state() { printf "none\n"; }
+agent_review_copilot_review_delivered_in_snapshot_nodes() { return 1; }
+agent_review_copilot_review_requests_pending_in_snapshot() { return "${LISTED:-0}"; }
+agent_review_profile_request_already_sent() { return 1; }
+github_api_exec_with_rate_limit_retry() { shift 2; printf "CALL %s\n" "$*" >>"${WORK_DIR}/calls"; }'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${drop_stubs}"'
+unset -f agent_review_profile_request_already_sent
+source "${WAIT_SCRIPT%/*}/lib/agent-review-profiles/copilot"
+agent_review_copilot_review_requests_pending_in_snapshot() { return 0; }
+agent_review_copilot_review_delivered_in_snapshot_nodes() { return 1; }
+agent_review_copilot_head_ask_record o/r 5 h1
+REQ_HEAD=h1 AGENT_REVIEW_REQUEST_PER_HEAD=1 agent_review_profile_request_already_sent o/r 5 && echo same_head=sent || echo same_head=not_sent
+REQ_HEAD=h2 AGENT_REVIEW_REQUEST_PER_HEAD=1 agent_review_profile_request_already_sent o/r 5 >/dev/null 2>&1 && echo new_head=sent || echo new_head=not_sent')"
+assert_contains "a head already asked is not asked again by a later per-head ask" "$out" "same_head=sent"
+assert_contains "a new head is asked even while an old request is listed" "$out" "new_head=not_sent"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${drop_stubs}"'
+rm -f "${WORK_DIR}/calls"
+AGENT_REVIEW_REQUEST_PER_HEAD=1 agent_review_profile_request o/r 5
+cat "${WORK_DIR}/calls"')"
+assert_contains "a request still listed from an earlier head is removed first" "$out" "CALL gh api --method DELETE repos/o/r/pulls/5/requested_reviewers"
+assert_contains "and then asked for again" "$out" "CALL gh api --method POST repos/o/r/pulls/5/requested_reviewers"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${drop_stubs}"'
+rm -f "${WORK_DIR}/calls"
+AGENT_REVIEW_REQUEST_PER_HEAD=1 LISTED=1 agent_review_profile_request o/r 5
+cat "${WORK_DIR}/calls"')"
+assert_not_contains "nothing is removed when no request is listed" "$out" "DELETE"
+assert_contains "the request is still sent when none is listed" "$out" "CALL gh api --method POST"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${drop_stubs}"'
+rm -f "${WORK_DIR}/calls"
+agent_review_profile_request o/r 5
+cat "${WORK_DIR}/calls"')"
+assert_not_contains "a hand-run request never removes one" "$out" "DELETE"
+assert_contains "a hand-run request is still sent" "$out" "CALL gh api --method POST"
+
+printf '\n=== static: the loop orders and names these steps (#1124) ===\n'
+cooldown_body="$(awk '/^cmd_loop_handle_coderabbit_rate_limit\(\) \{/,/^}/' "${wait_script}")"
+# shellcheck disable=SC2016  # the expected text is literal script source
+assert_contains "the CodeRabbit cooldown poll refreshes the fallback waits" "${cooldown_body}" \
+  'cmd_loop_refresh_waiting_agents "${repo}" "${pr}" "${head}" "${snapshot}"'
+request_body="$(awk '/^cmd_request\(\) \{/,/^}/' "${wait_script}")"
+# shellcheck disable=SC2016  # the expected text is literal script source
+assert_contains "the loop's per-head ask tells the Copilot profile it is per head" "${request_body}" \
+  'AGENT_REVIEW_REQUEST_PER_HEAD="${4:-0}"'
+
+test_summary

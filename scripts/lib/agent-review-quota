@@ -215,7 +215,93 @@ agent_review_copilot_quota_read_cache() {
   return 0
 }
 
+# The per-head ask (AGENT_REVIEW_REQUEST_PER_HEAD=1) leaves a record of the head it asked for, next to the owner's
+# quota cache, so a second ask on the same head (a restarted loop, the early ask before exit 3 and the main loop) is no
+# new ask, and a request listed with no review run yet is a live request of this head, not a stale one of an earlier head.
+agent_review_head_ask_file() {
+  printf '%s.requested\n' "$(agent_review_copilot_quota_state_file)"
+}
+
+# agent_review_head_ask_recorded <agent> <repo> <pr> <head>
+agent_review_head_ask_recorded() {
+  local file
+
+  file="$(agent_review_head_ask_file)"
+  [[ -f "${file}" ]] && grep --fixed-strings --line-regexp --quiet -- "$1|$2#$3@$4" "${file}"
+}
+
+# agent_review_head_ask_record <agent> <repo> <pr> <head>
+agent_review_head_ask_record() {
+  local file
+
+  file="$(agent_review_head_ask_file)"
+  agent_review_copilot_quota_ensure_state_dir
+  printf '%s\n' "$1|$2#$3@$4" >>"${file}" 2>/dev/null || true
+}
+
+agent_review_copilot_head_ask_recorded() {
+  agent_review_head_ask_recorded copilot "$@"
+}
+
+agent_review_copilot_head_ask_record() {
+  agent_review_head_ask_record copilot "$@"
+}
+
+# Serializes every writer of the per-owner Copilot cache and its .counted ledger across loops (repository-helpers#1124):
+# an flock on <cache>.lock, waited on for up to AGENT_REVIEW_QUOTA_LOCK_WAIT_S seconds (default 10). The kernel drops the
+# lock when its holder dies, so there is no stale lock to break. The lock is re-entered by the same process (a note
+# that counts an ask holds it across its own cache write), and a lock that stays busy, or a host without flock, runs the
+# write unlocked with a notice rather than stalling.
+agent_review_copilot_quota_lock_depth=0
+agent_review_copilot_quota_lock_fd=''
+agent_review_copilot_quota_lock_acquire() {
+  local limit="${AGENT_REVIEW_QUOTA_LOCK_WAIT_S:-10}" fd
+
+  [[ "${limit}" =~ ^[0-9]+$ ]] || limit=10
+  if (( agent_review_copilot_quota_lock_depth > 0 )); then
+    agent_review_copilot_quota_lock_depth=$(( agent_review_copilot_quota_lock_depth + 1 ))
+    return 0
+  fi
+  if ! command -v flock >/dev/null 2>&1; then
+    if [[ "${agent_review_copilot_quota_flock_noted:-0}" != '1' ]]; then
+      agent_review_copilot_quota_flock_noted=1
+      printf 'wait-for-agent-review: flock is not installed - the Copilot quota cache is written without a lock\n' >&2
+    fi
+    return 1
+  fi
+  agent_review_copilot_quota_ensure_state_dir
+  exec {fd}>>"$(agent_review_copilot_quota_state_file).lock" || return 1
+  if ! flock --wait "${limit}" "${fd}"; then
+    exec {fd}>&-
+    printf 'wait-for-agent-review: Copilot quota cache lock busy after %ss - writing without it\n' "${limit}" >&2
+    return 1
+  fi
+  agent_review_copilot_quota_lock_fd="${fd}"
+  agent_review_copilot_quota_lock_depth=1
+  return 0
+}
+
+agent_review_copilot_quota_lock_release() {
+  (( agent_review_copilot_quota_lock_depth > 0 )) || return 0
+  agent_review_copilot_quota_lock_depth=$(( agent_review_copilot_quota_lock_depth - 1 ))
+  if (( agent_review_copilot_quota_lock_depth == 0 )) && [[ -n "${agent_review_copilot_quota_lock_fd}" ]]; then
+    exec {agent_review_copilot_quota_lock_fd}>&-
+    agent_review_copilot_quota_lock_fd=''
+  fi
+}
+
 agent_review_copilot_quota_write_cache() {
+  local rc=0 locked=0
+
+  if agent_review_copilot_quota_lock_acquire; then
+    locked=1
+  fi
+  agent_review_copilot_quota_write_cache_unlocked "$@" || rc=$?
+  (( locked == 0 )) || agent_review_copilot_quota_lock_release
+  return "${rc}"
+}
+
+agent_review_copilot_quota_write_cache_unlocked() {
   local -r exhausted_flag="$1"
   local -r source_tag="$2"
   local -r reason_text="${3:-}"
@@ -226,7 +312,7 @@ agent_review_copilot_quota_write_cache() {
   local timeline_slug_arg="${8:-}"
   local unanswered_arg="${9:-}"
   local state_file today checked_at reason_quoted evidence_quoted retry_quoted
-  local probe_at='' probe_attempted_flag=0 timeline_slug='' slug_quoted unanswered=0
+  local probe_at='' probe_attempted_flag=0 timeline_slug='' slug_quoted unanswered=0 tmp_file
 
   if [[ -z "${confirmed_flag}" ]]; then
     if [[ "${exhausted_flag}" == '1' ]]; then
@@ -250,6 +336,13 @@ agent_review_copilot_quota_write_cache() {
     unanswered="${agent_review_quota_cache_unanswered_asks:-0}"
   fi
   [[ "${unanswered}" =~ ^[0-9]+$ ]] || unanswered=0
+  # A caller read the cache before it took the lock, so its confirmed flag can be stale: a review another loop recorded
+  # meanwhile survives a new ask, an expiry and a timeline probe (they only carry a confirmation forward).
+  if [[ "${exhausted_flag}" != '1' && "${confirmed_flag}" != '1' ]] \
+    && [[ "${source_tag}" == 'probe_requested' || "${source_tag}" == 'probe_expired' || "${source_tag}" == 'timeline_probed' ]] \
+    && [[ "${agent_review_quota_cache_valid_date:-}" == "${today}" && "${agent_review_quota_cache_confirmed:-0}" == '1' ]]; then
+    confirmed_flag=1
+  fi
   # Unanswered asks carry forward from the file of the same day; only a review (confirmed) clears them, and an
   # expiry that counts one passes the new total.
   if [[ "${unanswered_arg}" =~ ^[0-9]+$ ]]; then
@@ -293,6 +386,7 @@ agent_review_copilot_quota_write_cache() {
     timeline_slug="${agent_review_copilot_quota_timeline_probed_slug:-}"
   fi
   agent_review_copilot_quota_ensure_state_dir
+  tmp_file="$(mktemp "${state_file}.XXXXXX")" || tmp_file="${state_file}.tmp.$$"
   checked_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   reason_quoted="$(agent_review_quota_quote_env_value "${reason_text}")"
   {
@@ -323,7 +417,14 @@ EOF
       retry_quoted="$(agent_review_quota_quote_env_value "${retry_after}")"
       printf 'retry_after=%s\n' "${retry_quoted}"
     fi
-  } >"${state_file}"
+  } >"${tmp_file}" || {
+    rm -f -- "${tmp_file}"
+    return 1
+  }
+  mv -f "${tmp_file}" "${state_file}" || {
+    rm -f -- "${tmp_file}"
+    return 1
+  }
   agent_review_copilot_quota_exhausted_today="${exhausted_flag}"
   if [[ "${confirmed_flag}" == '1' ]]; then
     agent_review_copilot_quota_confirmed_today=1
@@ -411,8 +512,20 @@ agent_review_copilot_quota_expire_stale_probe_requested() {
 # One Copilot ask went unanswered on a head (the loop's own wait for it ran out). Counts toward the day's unavailable
 # verdict unless Copilot already answered today, and ends an open daily probe so it is not counted a second time.
 agent_review_copilot_quota_note_unanswered_ask() {
+  local rc=0 locked=0
+
+  # The read, the ledger and the cache write are one step: two loops of one owner must not lose a count.
+  if agent_review_copilot_quota_lock_acquire; then
+    locked=1
+  fi
+  agent_review_copilot_quota_note_unanswered_ask_unlocked "$@" || rc=$?
+  (( locked == 0 )) || agent_review_copilot_quota_lock_release
+  return "${rc}"
+}
+
+agent_review_copilot_quota_note_unanswered_ask_unlocked() {
   local -r key="${1:-}"
-  local unanswered reason counted_file today
+  local unanswered reason counted_file today ledger_tmp
 
   agent_review_copilot_quota_read_cache || true
   # An exhaustion on record stays: this note only counts silence.
@@ -427,9 +540,12 @@ agent_review_copilot_quota_note_unanswered_ask() {
       return 0
     fi
     # Keep only today's lines (earlier days never match again), then add this one.
+    ledger_tmp="$(mktemp "${counted_file}.XXXXXX" 2>/dev/null)" || ledger_tmp="${counted_file}.tmp.$$"
     if { grep -F -- "${today} " "${counted_file}" 2>/dev/null || true; printf '%s %s\n' "${today}" "${key}"; } \
-      >"${counted_file}.tmp" 2>/dev/null; then
-      mv -f "${counted_file}.tmp" "${counted_file}" 2>/dev/null || true
+      >"${ledger_tmp}" 2>/dev/null; then
+      mv -f "${ledger_tmp}" "${counted_file}" 2>/dev/null || true
+    else
+      rm -f "${ledger_tmp}"
     fi
   fi
   unanswered="${agent_review_copilot_quota_unanswered_asks:-0}"
@@ -437,6 +553,9 @@ agent_review_copilot_quota_note_unanswered_ask() {
     unanswered=$(( unanswered + 1 ))
   fi
   reason="A Copilot review request went unanswered on a head (repository-helpers#1113)."
+  # When the count was made, on its own: the cache is rewritten by every probe and every PR of the owner, so its own
+  # stamp cannot say when the asks went unanswered. A late review must come after this to clear the verdict.
+  printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$(agent_review_copilot_quota_state_file).unanswered_at" 2>/dev/null || true
   agent_review_copilot_quota_write_cache 0 probe_expired "${reason}" \
     "${agent_review_copilot_quota_confirmed_today:-0}" 0 '' '' \
     "${agent_review_copilot_quota_timeline_probed_slug:-}" "${unanswered}"
@@ -1866,6 +1985,21 @@ agent_review_quota_request_state_on_pr() {
   )
 }
 
+# agent_review_quota_wait_ended_for_agent <agent>: true when <agent> is not to be waited on for this head, because its
+# wait already ran out here or because it is unavailable for the day (Copilot gone unanswered, repository-helpers#1124):
+# a request that stays listed on the PR must not hold the idle gate, the silent sign-off or the no-reviewer stop open.
+# The daily cache is owner-wide, so another PR's request never revives a wait here. A restarted loop starts with no
+# expired waits, but Copilot unavailable for the day stays unavailable (the verdict lives in that cache) until a review
+# lands: a late review clears it through the quota observation.
+agent_review_quota_wait_ended_for_agent() {
+  local -r agent="$1"
+
+  if [[ " ${agent_review_loop_wait_expired:-} " == *" ${agent} "* ]]; then
+    return 0
+  fi
+  agent_review_agent_quota_unavailable_for_agent "${agent}"
+}
+
 # agent_review_quota_manual_request_agent <repo> [pr] [snapshot] — prints the reviewer a manual `request` would reach
 # now, in escalation order (auto-reviewers excluded). Returns 2 with no output when a review of this PR is already
 # asked for and still coming, 3 when that cannot be read, 1 when none can be asked. A probe still open on another PR blocks `request` for that
@@ -1879,7 +2013,14 @@ agent_review_quota_manual_request_agent() {
     [[ -n "${agent}" && "${agent}" != 'coderabbit' ]] || continue
     agent_review_reviewers_is_enabled "${agent}" "${repo}" || continue
     state="$(agent_review_quota_request_state_on_pr "${agent}" "${repo}" "${pr}" "${snapshot}")"
-    [[ "${state}" != 'pending' ]] || return 2
+    if [[ "${state}" == 'pending' ]]; then
+      # A request whose wait on this head already ran out (a check still pending after its timeout, a request still
+      # listed with no answer) is not coming and must not hold the no-reviewer grace open (repository-helpers#1124).
+      if agent_review_quota_wait_ended_for_agent "${agent}"; then
+        continue
+      fi
+      return 2
+    fi
     [[ "${state}" != 'unknown' ]] || return 3
     if agent_review_agent_quota_probe_requested_for_agent "${agent}"; then
       [[ -n "${pr}" ]] || return 2
