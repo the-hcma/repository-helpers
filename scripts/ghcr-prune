@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# ghcr-prune [--apply] [--keep N] [--days D] [--delete-untagged] [--protect-tag TAG]...
+#   [--repo OWNER/NAME] [--package NAME]...
+# Delete old versions of the clu container packages on GHCR (repository-helpers#1101). The default is a dry run that
+# only lists what it would delete. Run daily by .github/workflows/ghcr-prune.yml. The choice of versions is
+# scripts/lib/ghcr-prune-plan.
+#
+# Environment: GITHUB_REPOSITORY (OWNER/NAME) names the owner and the package prefix; OWNER must be an organization,
+# because the API path is orgs/OWNER. GH_TOKEN is the credential (the workflow's GITHUB_TOKEN with packages: write and
+# the Admin role on each package). GHCR_PRUNE_GH names the gh wrapper and GHCR_PRUNE_NOW fixes the clock as
+# ISO 8601 (tests).
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+readonly gh_api="${GHCR_PRUNE_GH:-${script_dir}/gh-api}"
+readonly plan_bin="${script_dir}/lib/ghcr-prune-plan"
+
+command -v python3 >/dev/null 2>&1 \
+  || { printf 'ERROR: GHCR_PRUNE_MISSING_TOOL tool=python3\n' >&2; exit 2; }
+
+apply=0
+delete_untagged=()
+protect=()
+protected_tags=()
+keep=20
+days=14
+repository="${GITHUB_REPOSITORY:-}"
+packages=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --apply) apply=1; shift ;;
+    --keep) keep="${2:?--keep needs a number}"; shift 2 ;;
+    --days) days="${2:?--days needs a number}"; shift 2 ;;
+    --delete-untagged) delete_untagged=(--delete-untagged); shift ;;
+    --protect-tag)
+      [[ "${2:-}" =~ ^[A-Za-z0-9._-]+$ ]] \
+        || { printf 'ERROR: GHCR_PRUNE_USAGE --protect-tag needs a tag name\n' >&2; exit 2; }
+      protect+=(--protect-tag "$2"); protected_tags+=("$2"); shift 2 ;;
+    --repo) repository="${2:?--repo needs OWNER/NAME}"; shift 2 ;;
+    --package) packages+=("${2:?--package needs a name}"); shift 2 ;;
+    -h | --help) sed -n '2,/^set -euo/{/^set -euo/!s/^# \{0,1\}//p}' "${BASH_SOURCE[0]}"; exit 0 ;;
+    *) printf 'ERROR: GHCR_PRUNE_USAGE unknown argument %s\n' "$1" >&2; exit 2 ;;
+  esac
+done
+if [[ ! "$repository" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+  printf 'ERROR: GHCR_PRUNE_USAGE set GITHUB_REPOSITORY or --repo to OWNER/NAME\n' >&2
+  exit 2
+fi
+[[ "$keep" =~ ^[0-9]+$ && "$days" =~ ^[0-9]+$ ]] \
+  || { printf 'ERROR: GHCR_PRUNE_USAGE --keep and --days are whole numbers\n' >&2; exit 2; }
+# Leading zeros are dropped as text (08 is eight, not an octal error) and a value over nine digits is refused, because
+# bash arithmetic wraps a huge integer around and would silently shorten the retention.
+keep="${keep#"${keep%%[!0]*}"}"
+days="${days#"${days%%[!0]*}"}"
+keep="${keep:-0}"
+days="${days:-0}"
+if [[ ${#keep} -gt 9 || ${#days} -gt 9 ]]; then
+  printf 'ERROR: GHCR_PRUNE_USAGE --keep and --days are at most nine digits\n' >&2
+  exit 2
+fi
+[[ "$keep" -ge 1 ]] \
+  || { printf 'ERROR: GHCR_PRUNE_USAGE --keep is at least 1 (the newest tagged version always stays)\n' >&2; exit 2; }
+[[ ${#packages[@]} -gt 0 ]] || packages=(clu clu-full)
+owner="${repository%%/*}"
+repo_name="${repository##*/}"
+readonly owner repo_name
+
+deleted=0
+for pkg in "${packages[@]}"; do
+  # A package a workflow publishes is named <repo>/<image>; the slash is encoded in the API path.
+  base="orgs/${owner}/packages/container/${repo_name,,}%2F${pkg}/versions"
+  versions="$("$gh_api" api --paginate "${base}?per_page=100" --jq '.[]')" \
+    || { printf 'ERROR: GHCR_PRUNE_LIST_FAILED package=%s\n' "$pkg" >&2; exit 1; }
+  rows="$(printf '%s\n' "$versions" \
+    | "$plan_bin" --keep "$keep" --days "$days" "${delete_untagged[@]}" "${protect[@]}" --now "${GHCR_PRUNE_NOW:-}")" \
+    || { printf 'ERROR: GHCR_PRUNE_PLAN_FAILED package=%s\n' "$pkg" >&2; exit 1; }
+  printf '== %s ==\n' "$pkg"
+  [[ -z "$rows" ]] || printf '%s\n' "$rows"
+  # Untagged versions go first, then the tagged ones, so a failure or a timeout leaves the more valuable ones.
+  ids=()
+  while read -r action id reason _; do
+    [[ "$action" == delete && "$reason" == untagged ]] && ids+=("$id")
+  done <<<"$rows"
+  while read -r action id reason _; do
+    [[ "$action" == delete && "$reason" != untagged ]] && ids+=("$id")
+  done <<<"$rows"
+  for id in "${ids[@]}"; do
+    if [[ "$apply" -eq 1 ]]; then
+      # The list is a snapshot: read the tags again just before the delete, so a version that became latest (a
+      # publish, a retag, a rollback) or a protected tag since then is skipped.
+      current="$("$gh_api" api "${base}/${id}" --jq '(.metadata.container.tags // [])[]')" \
+        || { printf 'ERROR: GHCR_PRUNE_READ_FAILED package=%s version=%s\n' "$pkg" "$id" >&2; exit 1; }
+      current=$'\n'"${current}"$'\n'
+      skip=0
+      for tag in latest "${protected_tags[@]}"; do
+        [[ "$current" == *$'\n'"${tag}"$'\n'* ]] && skip=1
+      done
+      if [[ "$skip" -eq 1 ]]; then
+        printf 'NOTE: GHCR_PRUNE_SKIPPED package=%s version=%s reason=retagged\n' "$pkg" "$id"
+        continue
+      fi
+      "$gh_api" api --method DELETE "${base}/${id}" >/dev/null \
+        || { printf 'ERROR: GHCR_PRUNE_DELETE_FAILED package=%s version=%s\n' "$pkg" "$id" >&2; exit 1; }
+      printf 'NOTE: GHCR_PRUNE_DELETED package=%s version=%s\n' "$pkg" "$id"
+    fi
+    deleted=$((deleted + 1))
+  done
+done
+if [[ "$apply" -eq 1 ]]; then
+  printf 'NOTE: GHCR_PRUNE_DONE deleted=%d\n' "$deleted"
+else
+  printf 'NOTE: GHCR_PRUNE_DRY_RUN would_delete=%d (pass --apply to delete)\n' "$deleted"
+fi
