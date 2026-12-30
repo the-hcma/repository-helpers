@@ -271,7 +271,7 @@ Things that surprise people:
 - Ingestion lags by a few seconds, and the end-of-execution system rows can take up to three minutes: query about five minutes after the run ends.
 - Several lines can share one `TimeGenerated`, so the order is reliable only to the second.
 - `first` is a reserved word in the query language: name a variable `t0` or `t1`, not `first`.
-- A workspace with a daily ingestion cap (the template's default is small) stops ingesting when it is reached, and the tail of a run is lost without a message until the cap resets (09:00 UTC). A log that ends in the middle of a run is that, not a crash: check the cap before reading it as one.
+- A workspace with a daily ingestion cap (the template sets a small one) stops ingesting when it is reached, and the rest of that day's output is lost without a message. The reset hour is the workspace's own, not always 09:00 UTC: read it on the workspace's Daily Cap page, and look for the event the workspace records in its `Operation` table when the cap stops ingestion. A log that ends in the middle of a run may be that, so check the cap before concluding the run crashed.
 
 ## Cutting over the digest checkpoint
 
