@@ -461,5 +461,5 @@ output keyVaultName string = vault.name
 output keyVaultUri string = vaultUri
 output identityClientId string = identity.properties.clientId
 output identityPrincipalId string = identity.properties.principalId
-output jobImages array = [for (j, i) in jobs: '${j.name}=${j.image}']
+output jobImages array = [for (j, i) in jobs: '${job[i].name}=${j.image}']
 output jobNames array = [for (j, i) in jobs: job[i].name]
