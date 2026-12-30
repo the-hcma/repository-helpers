@@ -12,6 +12,8 @@
 #                                                      secret-audit | dep-updater)
 #   clu-azure-deploy doctor     -g RG                  run the GitHub connection check (clu-doctor) in Azure, as the
 #                                                      manual "doctor" job (it never runs on its own and costs nothing idle)
+#   clu-azure-deploy verify     -g RG                  start the doctor job, wait for it and exit 0 only when the
+#                                                      execution Succeeded (1: it Failed, Stopped or ran out of time)
 #   clu-azure-deploy runs       -g RG JOB              list recent executions of JOB
 #
 # Options:
@@ -26,8 +28,13 @@
 #                             Put the secrets with put-secret, then run again without --bootstrap.
 #   --operator OBJECT_ID      With --config, the object id that gets Key Vault Secrets Officer (az ad signed-in-user show
 #                             --query id -o tsv), so put-secret works; the configuration has no field for it.
+#   --verify                  With apply, run `verify` after the deployment and exit with its status, so a deploy that does
+#                             not work is not reported as done. Not with --bootstrap: the secrets are not in the vault yet.
 #   --prefix PREFIX           Resource name prefix used at deploy time (default clu).
 #   -h, --help                Show this help.
+#
+# verify waits up to CLU_VERIFY_TIMEOUT seconds (default 600) for the doctor execution, polling every CLU_VERIFY_INTERVAL
+# seconds (default 15).
 #
 # Every az call has a timeout. The script never prints secret values; put-secret uses `--file` and `--output none`
 # because `az keyvault secret set` otherwise echoes the stored value.
@@ -58,6 +65,41 @@ az_run() {
 
 # config_cleanup: the EXIT trap of a --config run. It removes the generated parameters and then runs the handler that
 # runner-bootstrap registered, which a plain `trap ... EXIT` here would replace (leaving the runner session behind).
+# verify_doctor <rg> <prefix>: start the manual doctor job and wait for the execution it created. Returns 0 only when the
+# execution Succeeded. The doctor's own PASS/FAIL lines are read from the execution's console log when Azure still serves
+# it (it often does not for a finished execution; the Log Analytics workspace always has it).
+verify_doctor() {
+  local -r rg="$1" prefix="$2"
+  local -r limit="${CLU_VERIFY_TIMEOUT:-600}" interval="${CLU_VERIFY_INTERVAL:-15}"
+  local execution status='' waited=0
+  [[ "$limit" =~ ^[0-9]+$ && "$interval" =~ ^[0-9]+$ ]] || die 'CLU_VERIFY_TIMEOUT and CLU_VERIFY_INTERVAL must be whole seconds'
+  execution="$(az_run containerapp job start --resource-group "$rg" --name "${prefix}-doctor" --query name --output tsv)"
+  [[ -n "$execution" ]] || die "az did not name the execution it started for ${prefix}-doctor"
+  printf 'Started %s-doctor execution %s; waiting up to %ss for it.\n' "$prefix" "$execution" "$limit"
+  while :; do
+    status="$(az_run containerapp job execution show --resource-group "$rg" --name "${prefix}-doctor" \
+      --job-execution-name "$execution" --query properties.status --output tsv)" || status='Unknown'
+    case "$status" in
+      Succeeded | Failed | Stopped | Degraded) break ;;
+    esac
+    if [[ "$waited" -ge "$limit" ]]; then
+      printf 'ERROR: WAIT_TIMEOUT what=doctor-execution execution=%s status=%s limit_s=%s\n' "$execution" "${status:-Unknown}" "$limit" >&2
+      return 1
+    fi
+    tool_run sleep "$interval"
+    waited=$((waited + interval))
+    [[ "$interval" -gt 0 ]] || waited=$((waited + 1))
+  done
+  az_run containerapp job logs show --resource-group "$rg" --name "${prefix}-doctor" --container doctor \
+    --execution "$execution" --format text 2>/dev/null || printf '(the console log of a finished execution is no longer served: read it from the Log Analytics workspace %s-logs)\n' "$prefix"
+  if [[ "$status" == Succeeded ]]; then
+    printf 'doctor %s: PASS (execution %s Succeeded)\n' "$prefix" "$execution"
+    return 0
+  fi
+  printf 'ERROR: DOCTOR_VERIFY_FAILED execution=%s status=%s\n' "$execution" "$status" >&2
+  return 1
+}
+
 config_cleanup() {
   local -r status=$?
   tool_run rm -rf -- "$cleanup_dir" || true
@@ -108,7 +150,7 @@ usage() {
 main() {
   local cmd='what-if'
   local -a generated_lines=()
-  local rg='' params='' name='' prefix='' config='' generated='' bootstrap=0 operator=''
+  local rg='' params='' name='' prefix='' config='' generated='' bootstrap=0 operator='' verify=0
   local -a positional=()
   local vault outputs file_prefix='' line
 
@@ -122,6 +164,7 @@ main() {
       -p | --params) params="${2:?$1 needs a value}"; shift 2 ;;
       -c | --config) config="${2:?$1 needs a value}"; shift 2 ;;
       --bootstrap) bootstrap=1; shift ;;
+      --verify) verify=1; shift ;;
       --operator) operator="${2:?$1 needs a value}"; shift 2 ;;
       -n | --name) name="${2:?$1 needs a value}"; shift 2 ;;
       --prefix) prefix="${2:?$1 needs a value}"; shift 2 ;;
@@ -131,6 +174,8 @@ main() {
     esac
   done
   [[ "$bootstrap" -eq 0 || -n "$config" ]] || die '--bootstrap needs --config'
+  [[ "$verify" -eq 0 || "$cmd" == apply ]] || die '--verify applies to apply only (use the verify command on its own)'
+  [[ "$verify" -eq 0 || "$bootstrap" -eq 0 ]] || die '--verify cannot run with --bootstrap: the secrets are not in the vault yet'
   [[ -z "$operator" || -n "$config" ]] || die '--operator needs --config (a parameters file sets operatorObjectId itself)'
   [[ -z "$operator" || "$operator" =~ ^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$ ]] || die '--operator wants an object id (a UUID)'
   if [[ -n "$config" ]]; then
@@ -178,7 +223,8 @@ main() {
       printf '\nImages deployed (job=image):\n'
       printf '%s\n' "$outputs" | tool_run jq --raw-output '.jobImages.value[]? | "  " + .' || true
       printf '\nNext: put the App private key into the vault (clu-azure-deploy put-secret -g %s --name %s --prefix %s github-app-private-key app-key.pem),\n' "$rg" "$name" "$prefix"
-      printf 'then run: clu-azure-deploy start -g %s --prefix %s github-repo-lint   and check docs/clu.md for the doctor run.\n' "$rg" "$prefix"
+      printf 'then run: clu-azure-deploy verify -g %s --prefix %s   (or deploy with --verify), and check docs/clu.md.\n' "$rg" "$prefix"
+      if [[ "$verify" -eq 1 ]]; then verify_doctor "$rg" "$prefix" || return 1; fi
       ;;
     put-secret)
       [[ ${#positional[@]} -eq 2 ]] || die 'usage: put-secret -g RG NAME FILE'
@@ -197,6 +243,7 @@ main() {
       az_run containerapp job start --resource-group "$rg" --name "${prefix}-doctor" --output none
       printf 'Started %s-doctor. Read its output with: az containerapp job logs show -g %s -n %s-doctor --container doctor\n' "$prefix" "$rg" "$prefix"
       ;;
+    verify) verify_doctor "$rg" "$prefix" ;;
     runs)
       [[ ${#positional[@]} -eq 1 ]] || die 'usage: runs -g RG JOB'
       az_run containerapp job execution list --resource-group "$rg" --name "${prefix}-${positional[0]}" \

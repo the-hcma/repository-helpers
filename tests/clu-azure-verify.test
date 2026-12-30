@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Tests for the post-deploy self-test (#1157): `clu-azure-deploy verify` and `apply --verify` start the doctor job, wait for
+# the execution and exit non-zero unless it Succeeded. Offline: az is a stub that replays a scripted list of statuses.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+
+readonly azure="${repo_dir}/etc/clu/brk-labs.example.json"
+mkdir -p "${tmp}/bin"
+cat >"${tmp}/bin/az" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$AZ_LOG"
+case " $* " in
+  *' containerapp job start '*) printf 'clulabs-doctor-x1abc\n' ;;
+  *' containerapp job execution show '*)
+    n="$(cat "$AZ_STATE" 2>/dev/null || printf 0)"
+    printf '%s\n' "$((n + 1))" >"$AZ_STATE"
+    IFS=, read -r -a seq <<<"$AZ_STATUSES"
+    last=$((${#seq[@]} - 1))
+    printf '%s\n' "${seq[$((n > last ? last : n))]}"
+    ;;
+  *' containerapp job logs show '*) [[ -n "${AZ_NO_LOGS:-}" ]] && exit 1; printf 'PASS  a permission\n' ;;
+  *' group create '*) printf '{}\n' ;;
+esac
+exit 0
+STUB
+chmod +x "${tmp}/bin/az"
+export AZ_LOG="${tmp}/az.log" AZ_STATE="${tmp}/az.state"
+
+assert_eq() { if [[ "$2" == "$3" ]]; then pass_case "$1"; else fail_case "$1 (got ${2}, want ${3})"; fi; }
+verify_cli() {
+  local statuses="$1"
+  shift
+  : >"$AZ_LOG"
+  rm -f "$AZ_STATE"
+  rc=0
+  out="$(AZ_STATUSES="$statuses" CLU_VERIFY_INTERVAL=0 CLU_VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-5}" \
+    PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" "$@" 2>&1)" || rc=$?
+}
+
+printf '\n=== verify: the execution is waited for ===\n'
+verify_cli 'Running,Running,Succeeded' verify -g rg-x --prefix clulabs
+assert_eq 'a doctor execution that ends Succeeded exits 0' "$rc" '0'
+assert_contains 'it says it waited for the execution it started' "$out" 'execution clulabs-doctor-x1abc'
+assert_contains 'it prints the doctor log' "$out" 'PASS  a permission'
+assert_contains 'it ends with a PASS line' "$out" 'doctor clulabs: PASS'
+assert_eq 'it polled until the status changed' "$(grep -c 'execution show' "$AZ_LOG")" '3'
+assert_contains 'it started the doctor job of the prefix' "$(<"$AZ_LOG")" '--name clulabs-doctor'
+
+printf '\n=== verify: a bad ending is a failure ===\n'
+for bad in Failed Stopped Degraded; do
+  verify_cli "Running,${bad}" verify -g rg-x --prefix clulabs
+  assert_eq "an execution that ends ${bad} exits 1" "$rc" '1'
+  assert_contains "the ${bad} ending is named on one ERROR line" "$out" "ERROR: DOCTOR_VERIFY_FAILED execution=clulabs-doctor-x1abc status=${bad}"
+done
+VERIFY_TIMEOUT=0 verify_cli 'Running' verify -g rg-x --prefix clulabs
+assert_eq 'an execution still Running at the limit exits 1' "$rc" '1'
+assert_contains 'the timeout is one machine-parseable line' "$out" 'ERROR: WAIT_TIMEOUT what=doctor-execution execution=clulabs-doctor-x1abc status=Running limit_s=0'
+AZ_NO_LOGS=1 verify_cli 'Succeeded' verify -g rg-x --prefix clulabs
+assert_eq 'a log az no longer serves does not fail a Succeeded execution' "$rc" '0'
+assert_contains 'it points at the Log Analytics workspace instead' "$out" 'clulabs-logs'
+rc=0
+out="$(CLU_VERIFY_TIMEOUT=abc PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" verify -g rg-x 2>&1)" || rc=$?
+assert_eq 'a timeout that is not whole seconds is refused' "$rc" '1'
+
+printf '\n=== apply --verify ===\n'
+verify_cli 'Succeeded' apply --config "$azure" --verify
+assert_eq 'apply --verify exits 0 when the doctor succeeds' "$rc" '0'
+assert_contains 'the verification runs after the deployment' "$out" 'doctor clulabs: PASS'
+verify_cli 'Failed' apply --config "$azure" --verify
+assert_eq 'apply --verify exits 1 when the doctor fails, so the deploy is not reported as done' "$rc" '1'
+verify_cli 'Succeeded' apply --config "$azure"
+assert_eq 'apply without --verify starts no doctor' "$(grep -c 'job start' "$AZ_LOG")" '0'
+verify_cli 'Succeeded' apply --config "$azure" --bootstrap --verify
+assert_eq '--verify with --bootstrap is refused' "$rc" '1'
+assert_contains 'the refusal says why' "$out" 'the secrets are not in the vault yet'
+assert_eq 'and nothing was deployed' "$(wc -c <"$AZ_LOG" | tr -d ' ')" '0'
+verify_cli 'Succeeded' what-if --config "$azure" --verify
+assert_eq '--verify with what-if is refused' "$rc" '1'
+
+test_summary
