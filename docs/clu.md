@@ -249,7 +249,7 @@ When one account owns both the approver token and the audit-log token, keep them
 
 ## Approver token
 
-An App cannot be a code owner, so every dep-updater pull request waits for a person. dep-updater now stops waiting once a PR is green and armed (`NOTE: AWAITING_OWNER_REVIEW`, listed under "Waiting for approval" in the report, never a failure). With an `approver` configured it also approves the PR itself, as a separate reviewer account that CODEOWNERS names (repository-helpers#1156). The merge still goes through the merge queue.
+An App cannot be a code owner, so every dep-updater pull request waits for a person. With the default `--merge-via gh`, dep-updater now stops waiting once a PR is green and armed (`NOTE: AWAITING_OWNER_REVIEW`, listed under "Waiting for approval" in the report, never a failure). With an `approver` configured it also approves the PR itself, as a separate reviewer account that CODEOWNERS names (repository-helpers#1156). The merge still goes through the merge queue.
 
 Configure it on the `dep-updater` job: `"approver": {"login": "<reviewer>", "token": {"source": "systemd-creds", "name": "clu-pr-approver-token", "file": "/var/lib/repository-helpers/creds/clu-pr-approver-token.cred"}, "warn_days": 14}`. Podman target only for now.
 
