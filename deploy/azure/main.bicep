@@ -104,6 +104,14 @@ param alertEmails array = []
 @description('Scheduled jobs whose failed runs do not alert, for a job whose non-zero exit is expected (a findings exit, a deliberately missing token).')
 param alertExcludeJobs array = []
 
+@description('Monthly budget on this resource group, in the currency of the billing account. 0 creates no budget.')
+@minValue(0)
+param budgetMonthlyAmount int = 0
+@description('Addresses (at most 5) that Cost Management emails when the actual cost passes 80% and 100% of the budget, or the forecast passes 100%. Empty creates no budget.')
+param budgetEmails array = []
+@description('First day of the month the budget starts in (yyyy-MM-01). Leave it out to start in the month of the deployment, then pin it to that month: a redeploy in a later month would otherwise send a new start date for the same budget, which Azure may refuse.')
+param budgetStartDate string = utcNow('yyyy-MM-01')
+
 var suffix = uniqueString(resourceGroup().id)
 var vaultName = take('${namePrefix}-kv-${suffix}', 24)
 var storageName = take(toLower('${namePrefix}st${suffix}'), 24)
@@ -463,3 +471,23 @@ output identityClientId string = identity.properties.clientId
 output identityPrincipalId string = identity.properties.principalId
 output jobImages array = [for (j, i) in jobs: '${job[i].name}=${j.image}']
 output jobNames array = [for (j, i) in jobs: job[i].name]
+
+// Monthly budget. The jobs bill only while they run, so the expected spend is small; the budget is the tripwire for what is
+// not expected (a job stuck in a loop, a log cap raised). Cost Management sends the emails itself and the budget does not
+// stop anything: it is visibility, not a limit.
+var budgetOn = budgetMonthlyAmount > 0 && !empty(budgetEmails)
+
+resource monthlyBudget 'Microsoft.Consumption/budgets@2023-05-01' = if (budgetOn) {
+  name: '${namePrefix}-monthly'
+  properties: {
+    category: 'Cost'
+    amount: budgetMonthlyAmount
+    timeGrain: 'Monthly'
+    timePeriod: { startDate: budgetStartDate }
+    notifications: {
+      actual80: { enabled: true, operator: 'GreaterThan', threshold: 80, thresholdType: 'Actual', contactEmails: budgetEmails }
+      actual100: { enabled: true, operator: 'GreaterThan', threshold: 100, thresholdType: 'Actual', contactEmails: budgetEmails }
+      forecast100: { enabled: true, operator: 'GreaterThan', threshold: 100, thresholdType: 'Forecasted', contactEmails: budgetEmails }
+    }
+  }
+}

@@ -240,6 +240,21 @@ The report email is the only signal a job gives, and it cannot report its own fa
 - **Log ingestion delay.** The rule reads logs, so an alert can arrive a few minutes after the failure. The 15 minute window is wider than the 5 minute step so a row that is ingested late is still seen, and the rule is stateful (`autoMitigate: true`): each failed execution fires one alert, which stays fired while its row is inside the window, so the overlapping evaluations do not email again. The alert resolves about 15 minutes later and Azure Monitor sends a second, "resolved" email for it, so expect two emails per failure.
 - **Not yet proven on a live instance.** The template compiles and the failed-execution query matches what the first instance logged, but nobody has seen an alert email arrive, and the missed-run query has not been run against a real workspace. The last box of the alerting group in #1157 is to fail a job on purpose on a throwaway copy and watch it arrive.
 
+### A monthly budget on Azure: `budget`
+
+The jobs bill only while they run, so the expected bill is small, and a number that is far above it is the sign of something wrong (a job stuck in a loop, a log cap that was raised). `budget` adds a Cost Management budget on the resource group that emails you before that gets expensive.
+
+```json
+"budget": { "monthly_amount": 50, "to": ["ops@example.com"] }
+```
+
+- **What it sends.** Cost Management emails the recipients when the actual cost of the month passes 80% and 100% of `monthly_amount`, and when the forecast for the month passes 100%. The amount is a whole number in the currency of the Azure billing account, and `to` takes at most 5 addresses (a Cost Management limit).
+- **Visibility, not a limit.** A budget stops nothing: the jobs keep running past 100%. It is the second signal after the failure alerts, for a cost that grows without anything failing.
+- **Delay.** A budget is slow by design. Cost data can take up to 72 hours to reach Cost Management on a pay-as-you-go subscription, budgets are then evaluated about every 24 hours, and the email follows within about an hour. A runaway job is therefore noticed a day or more later, not within minutes. Use the failure alerts for what must be seen at once.
+- **No budget block, no resource.** Without `budget` (or with an amount of 0 or no recipient in the template parameters) the template creates no budget. Deployments are incremental, so removing the block from an instance that already has a budget does not delete it: delete the `<prefix>-monthly` budget in the portal or with `az consumption budget delete`.
+- **Start date.** Without `start_date` the budget starts in the month of the deployment (the first day of that month, read from `utcNow` at deploy time). A redeploy in a later month would then send a different start date for the same budget, and Azure has refused a changed start date on an existing budget before, so after the first deploy pin it to that month: `"start_date": "2026-12-01"` (the first day of a month).
+- **Not yet proven on a live instance.** The template compiles and the parameters render, but no budget has been created in a real subscription, so whether a redeploy with an unchanged start date is accepted and whether the emails arrive are unconfirmed. The cost figure for the two daily jobs also still has to be measured from real runs (the last boxes of group 4 in #1157).
+
 ## Which organizations can have the audit-log digest
 
 The org audit-log REST API exists only for organizations on GitHub Enterprise Cloud. On a free or team plan it answers 404 to every token, whatever its scopes, so `audit-log-digest` has nothing to read there: set `jobs.audit-log-digest.enabled` to `false` in that instance's configuration instead of leaving it to report `AUDIT_LOG_NOT_CONFIGURED` every day. `gh api orgs/<org> --jq .plan.name` shows the plan.
