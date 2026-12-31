@@ -237,6 +237,16 @@ The report email is the only signal a job gives, and it cannot report its own fa
 - **Log ingestion delay.** The rule reads logs, so an alert can arrive a few minutes after the failure. The 15 minute window is wider than the 5 minute step so a row that is ingested late is still seen, and the rule is stateful (`autoMitigate: true`): each failed execution fires one alert, which stays fired while its row is inside the window, so the overlapping evaluations do not email again. The alert resolves about 15 minutes later and Azure Monitor sends a second, "resolved" email for it, so expect two emails per failure.
 - **Not yet proven on a live instance.** The template compiles and the failed-execution query matches what the first instance logged, but nobody has seen an alert email arrive, and the missed-run query has not been run against a real workspace. The last box of the alerting group in #1157 is to fail a job on purpose on a throwaway copy and watch it arrive.
 
+## Which organizations can have the audit-log digest
+
+The org audit-log REST API exists only for organizations on GitHub Enterprise Cloud. On a free or team plan it answers 404 to every token, whatever its scopes, so `audit-log-digest` has nothing to read there: set `jobs.audit-log-digest.enabled` to `false` in that instance's configuration instead of leaving it to report `AUDIT_LOG_NOT_CONFIGURED` every day. `gh api orgs/<org> --jq .plan.name` shows the plan.
+
+Where the audit log exists (an Enterprise Cloud organization, for example one in a separate GitHub enterprise), the digest needs the org owner's classic token with the `read:audit_log` scope, because a fine-grained token cannot carry that scope. The account must be an owner of the org, and the token must be authorized for SSO when the org enforces it.
+
+### One account, two tokens
+
+When one account owns both the approver token and the audit-log token, keep them as two tokens, each in its own credential: the approver token has one permission (Pull requests: read and write) and only reaches the dep-updater unit, the audit-log token has `read:audit_log` and only reaches the digest unit. Never reuse one token for both, because a token that can read the audit log and approve pull requests turns a leak of either job into both. Each has its own expiry, so renew them separately. The approver's expiry is mailed for you; the audit-log token is not yet.
+
 ## Approver token
 
 An App cannot be a code owner, so every dep-updater pull request waits for a person. dep-updater now stops waiting once a PR is green and armed (`NOTE: AWAITING_OWNER_REVIEW`, listed under "Waiting for approval" in the report, never a failure). With an `approver` configured it also approves the PR itself, as a separate reviewer account that CODEOWNERS names (repository-helpers#1156). The merge still goes through the merge queue.
