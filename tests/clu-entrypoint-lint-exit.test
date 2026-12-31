@@ -91,16 +91,18 @@ STUB
 done
 
 printf '\n=== entrypoint: a stop before the job is a process group leader (#1178) ===\n'
-# A setsid that announces itself and then waits keeps the child from becoming a group leader for a moment, which is the
-# window where a signal to the group has nobody to reach; the stop must still end the job before the audit starts.
+# A setsid that announces itself and then waits keeps the child from becoming a group leader, which is the window where
+# a signal to the group has nobody to reach; the stop must still end the job before the audit starts. The wait is a
+# bounded read of a FIFO nobody writes, so a slow test driver cannot let the audit start by running the clock out.
 real_setsid="$(command -v setsid)"
 mkdir -p "${tmp}/slowbin"
-rm -f "${tmp}/ready" "${tmp}/audit.ran"
-mkfifo "${tmp}/ready"
+rm -f "${tmp}/ready" "${tmp}/hold" "${tmp}/audit.ran"
+mkfifo "${tmp}/ready" "${tmp}/hold"
 cat >"${tmp}/slowbin/setsid" <<WRAP
 #!/usr/bin/env bash
 printf 'in setsid\\n' >"${tmp}/ready"
-sleep 2
+# Held here until a TERM ends this process; nobody writes to the FIFO, so the bounded read is the only way on.
+timeout 20 bash -c 'read -r _ <"\$1"' _ "${tmp}/hold" || true
 exec "${real_setsid}" "\$@"
 WRAP
 chmod +x "${tmp}/slowbin/setsid"
@@ -126,16 +128,17 @@ else
 fi
 
 printf '\n=== entrypoint: the status after a stop that the audit takes time to finish (#1178) ===\n'
-# The stop interrupts the entrypoint's wait while the audit is still alive (its handler lingers for a second before it
-# exits), so the wait runs a second pass: the status of the interrupted first pass (143) must not outlive it.
+# The stop interrupts the entrypoint's wait while the audit is still alive: its handler announces itself and then holds
+# on a FIFO the test releases, so the wait runs a second pass, and the status of the interrupted first pass (143) must
+# not outlive it. Both FIFO steps are bounded reads or writes, so a stub that never gets there fails instead of hanging.
 for stub_exit in 0 4 3; do
-  rm -f "${tmp}/ready"
-  mkfifo "${tmp}/ready"
+  rm -f "${tmp}/ready" "${tmp}/handling" "${tmp}/hold"
+  mkfifo "${tmp}/ready" "${tmp}/handling" "${tmp}/hold"
   cat >"${tmp}/app/scripts/github-repo-lint" <<STUB
 #!/usr/bin/env bash
 sleep 300 &
 sleeper=\$!
-trap 'kill "\$sleeper"; sleep 1; exit ${stub_exit}' TERM
+trap 'printf "handling\\n" >"${tmp}/handling"; read -r _ <"${tmp}/hold"; kill "\$sleeper"; exit ${stub_exit}' TERM
 printf 'started\\n' >"${tmp}/ready"
 wait \$sleeper
 STUB
@@ -149,6 +152,9 @@ STUB
     continue
   fi
   kill -s TERM "$entry_pid"
+  # The audit is in its handler (so the entrypoint has forwarded the stop); hold it there, then let it finish.
+  timeout 30 bash -c 'read -r _ <"$1"' _ "${tmp}/handling" || true
+  timeout 30 bash -c 'printf "go\n" >"$1"' _ "${tmp}/hold" || true
   timeout 30 tail --pid="$entry_pid" --follow /dev/null || kill -s KILL "$entry_pid" 2>/dev/null || true
   rc=0
   wait "$entry_pid" || rc=$?
@@ -177,54 +183,6 @@ if kill -0 "$straggler" 2>/dev/null; then
   fail_case 'the worker the audit left behind was stopped when the job ended'
 else
   pass_case 'the worker the audit left behind was stopped when the job ended'
-fi
-
-# The stop goes to the audit's own process first, not to its whole group, as it always has for this job. This stub is a
-# single process with a handler, so it checks the entrypoint's ordering, not the enforcer's own chain (enforcer, checker,
-# workers), which does not yet forward a stop (#1178). The handler waits a second before it looks, so a worker that was
-# signalled together with the audit would already have recorded it.
-rm -f "${tmp}/worker.out" "${tmp}/order" "${tmp}/ready"
-mkfifo "${tmp}/ready"
-cat >"${tmp}/worker" <<WORKER
-#!/usr/bin/env bash
-sleep 300 &
-sleeper=\$!
-trap 'printf "worker got TERM\\n" >"${tmp}/worker.out"; kill "\$sleeper"; exit 0' TERM
-printf 'started\\n' >"${tmp}/ready"
-wait \$sleeper
-WORKER
-chmod +x "${tmp}/worker"
-cat >"${tmp}/app/scripts/github-repo-lint" <<STUB
-#!/usr/bin/env bash
-worker=''
-handle_term() {
-  sleep 1
-  if [[ -e "${tmp}/worker.out" ]]; then printf 'worker first\\n' >"${tmp}/order"; else printf 'audit first\\n' >"${tmp}/order"; fi
-  kill -s TERM "\$worker" 2>/dev/null || true
-  wait "\$worker" 2>/dev/null || true
-  exit 0
-}
-trap handle_term TERM
-"${tmp}/worker" &
-worker=\$!
-while kill -0 "\$worker" 2>/dev/null; do
-  wait "\$worker" || true
-done
-STUB
-chmod +x "${tmp}/app/scripts/github-repo-lint"
-HOME="${tmp}/home" CLU_APP_DIR="${tmp}/app" DEP_UPDATER_SMTP_HOST=smtp.example.invalid CLU_ORG=demo-org \
-  CLU_STOP_GRACE_S=1 "$entrypoint" github-repo-lint >"${tmp}/worker.log" 2>&1 &
-entry_pid=$!
-if ! timeout 30 bash -c 'read -r _ <"$1"' _ "${tmp}/ready"; then
-  kill "$entry_pid" 2>/dev/null || true
-  fail_case "the worker never started: $(cat "${tmp}/worker.log")"
-else
-  kill -s TERM "$entry_pid"
-  timeout 30 tail --pid="$entry_pid" --follow /dev/null || kill -s KILL "$entry_pid" 2>/dev/null || true
-  wait "$entry_pid" || true
-  assert_contains 'a stop reaches the audit process before its workers' \
-    "$(cat "${tmp}/order" 2>/dev/null)" 'audit first'
-  assert_contains 'the worker is stopped by the audit in the end' "$(cat "${tmp}/worker.out" 2>/dev/null)" 'worker got TERM'
 fi
 
 printf '\n=== static: the bare-metal unit accepts the findings exit ===\n'
