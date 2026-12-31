@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Tests for the Azure operations runbook in docs/clu.md (#1157): every concrete claim it makes (timeouts, retries,
+# the identity name, the error lines, the commands) is checked against the template, the entrypoint and the deploy
+# script, so the runbook cannot drift from what they do.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+readonly template="${repo_dir}/deploy/azure/main.bicep"
+readonly entrypoint="${repo_dir}/scripts/clu-entrypoint"
+readonly deploy="${repo_dir}/scripts/clu-azure-deploy"
+doc="$(awk '/^## Operating the Azure instance/{on=1; next} /^## /{on=0} on' "${repo_dir}/docs/clu.md")"
+readonly doc
+bicep="$(<"$template")"
+readonly bicep
+assert_eq() { if [[ "$2" == "$3" ]]; then pass_case "$1"; else fail_case "$1 (got ${2}, want ${3})"; fi; }
+
+printf '\n=== the runbook section exists ===\n'
+assert_contains 'the section covers rotating the key' "$doc" '### Rotate the GitHub App private key without a gap'
+assert_contains 'the section covers what a failed run means' "$doc" '### What a failed run means'
+assert_contains 'the section covers redeploy, rollback and disabling a job' "$doc" \
+  '### Redeploy, roll back, run or disable one job'
+assert_contains 'the section covers the steps done outside the deploy' "$doc" \
+  '### Redo the steps an administrator does outside the deploy'
+
+printf '\n=== the timeouts and retries it quotes are the template'"'"'s ===\n'
+assert_contains 'retries are off in the template' "$bicep" 'replicaRetryLimit: 0'
+assert_contains 'the runbook says retries are off' "$doc" "\`replicaRetryLimit\` is 0"
+for row in 'audit-log-digest:4500:75' 'github-repo-lint:5400:90' 'secret-audit:9000:150' \
+  'dep-updater:16200:270' 'doctor:600:10'; do
+  IFS=: read -r job seconds minutes <<<"$row"
+  # The job's timeout is on its own line for the two plain rows and on a later line inside the block for the other two.
+  # The first timeout after the job's name is that job's own; a job with none must not borrow the next one's.
+  found="$(awk -v job="$job" -v sec="$seconds" '
+    index($0, "name: '"'"'" job "'"'"'") { on = 1 }
+    on && /name: '"'"'/ && !index($0, "name: '"'"'" job "'"'"'") { exit }
+    on && /timeout: [0-9]/ {
+      if ($0 ~ ("timeout: " sec "(,| *}?$)")) print "yes"
+      exit
+    }' "$template")"
+  assert_eq "the template gives ${job} a timeout of ${seconds} seconds" "$found" 'yes'
+  case "$job" in
+    audit-log-digest) phrase="${minutes} minutes for \`${job}\`" ;;
+    doctor) phrase="and ${minutes} for the manual \`${job}\`" ;;
+    github-repo-lint | secret-audit) phrase="${minutes} for \`${job}\`" ;;
+    dep-updater) phrase="${minutes} for \`${job}\`" ;;
+  esac
+  assert_contains "the runbook gives ${job} ${minutes} minutes" "$doc" "$phrase"
+done
+
+printf '\n=== the names and error lines it quotes exist ===\n'
+assert_contains 'the managed identity is named after the prefix' "$bicep" "name: '\${namePrefix}-id'"
+assert_contains 'the runbook names it <prefix>-id' "$doc" "\`<prefix>-id\`"
+assert_not_contains 'the template pins no secret version, so the jobs read the current one' "$bicep" 'SECRET_VERSION'
+assert_contains 'the runbook says no version is pinned' "$doc" "sets no \`AZURE_KEYVAULT_SECRET_VERSION\`"
+for err in CLU_ORG_NOT_CONFIGURED CLU_SECRET_UNREADABLE CLU_SIGNING_NOT_CONFIGURED; do
+  assert_contains "the entrypoint prints ${err}" "$(<"$entrypoint")" "$err"
+  assert_contains "the runbook names ${err}" "$doc" "$err"
+done
+assert_contains 'the entrypoint turns the findings exit into 0 with the note the runbook names' \
+  "$(<"$entrypoint")" 'NOTE: CLU_LINT_FINDINGS'
+assert_contains 'the runbook names the findings note' "$doc" 'NOTE: CLU_LINT_FINDINGS'
+mail_error="$(grep --recursive --no-filename --only-matching --fixed-strings 'GRAPH_MAIL_FAILED' \
+  "${repo_dir}/scripts/lib" | sort --unique)"
+assert_contains 'the mail error the runbook names exists in the Graph transport' "$mail_error" 'GRAPH_MAIL_FAILED'
+
+printf '\n=== the commands it uses exist ===\n'
+usage="$(sed -n '1,45p' "$deploy")"
+for sub in put-secret start runs verify; do
+  assert_contains "the deploy script has the ${sub} command" "$usage" "clu-azure-deploy ${sub}"
+  assert_contains "the runbook uses ${sub}" "$doc" "clu-azure-deploy ${sub}"
+done
+assert_contains 'the deploy script has the what-if command' "$usage" '[what-if]'
+assert_contains 'the deploy script has the apply command' "$usage" 'clu-azure-deploy apply'
+assert_contains 'the runbook uses what-if' "$doc" "\`what-if\`"
+assert_contains 'the runbook uses apply' "$doc" "\`apply"
+assert_contains 'the deploy script has the --verify option' "$usage" '--verify'
+assert_contains 'the runbook uses apply --verify' "$doc" 'apply --verify'
+assert_contains 'the operator option the runbook uses exists' "$usage" '--operator OBJECT_ID'
+
+printf '\n=== the examples run against the stack the runbook names ===\n'
+missing="$(printf '%s\n' "$doc" | rg --only-matching 'clu-azure-deploy (start|runs) [^`]*' |
+  rg --invert-match -- '--prefix clulabs' || true)"
+assert_eq 'every start and runs example carries --prefix clulabs' "$missing" ''
+assert_contains 'the rollback names a full image reference' "$doc" 'a bare tag is refused by the schema'
+schema="$(cat "${repo_dir}/schemas/clu.schema.json")"
+assert_contains 'the schema takes only a full image reference' "$schema" \
+  'A full image reference pinned by the 12-character commit tag or by digest'
+assert_contains 'the rotation says a Failed digest is a real failure' "$doc" \
+  'a Failed digest after a rotation is a real failure'
+digest_script="$(cat "${repo_dir}/scripts/audit-log-digest")"
+digest_report="$(cat "${repo_dir}/scripts/lib/audit-log-digest-report")"
+secret_lib="$(cat "${repo_dir}/scripts/lib/secret-audit")"
+secret_batch="$(cat "${repo_dir}/scripts/secret-audit-batch-run")"
+assert_contains 'a missing token is a clean exit in the digest' "$digest_script" "\"\$access\" != missing-token"
+assert_contains 'the runbook names the missing-token note' "$doc" 'NOTE: AUDIT_LOG_NOT_CONFIGURED'
+assert_contains 'the report prints that note' "$digest_report" 'NOTE: AUDIT_LOG_NOT_CONFIGURED'
+assert_contains 'secret-audit exit 183 is the leak status' "$secret_lib" 'secret_audit_trufflehog_leak_exit=183'
+assert_contains 'the batch run reports a 183 as SECRET_AUDIT_LEAK' "$secret_batch" 'SECRET_AUDIT_LEAK'
+assert_contains 'the rotation step exempts a secret-audit 183 from the rule that every job succeeds' "$doc" \
+  'that is a credential finding, so read its report instead of treating it as a rotation failure'
+assert_contains 'the rotation step starts only the jobs the instance deploys' "$doc" \
+  'start every scheduled job the instance deploys once'
+assert_contains 'the rotation step says a job stays until it is deleted' "$doc" \
+  'one created earlier stays until it is deleted'
+assert_contains 'the rotation step points at the section that explains it by name' "$doc" \
+  'as "Redeploy, roll back, run or disable one job" explains'
+assert_contains 'the runbook tells the operator to read the last ERROR line of a failed lint' "$doc" \
+  "Read the last \`ERROR:\` line of its output to see which"
+assert_contains 'the runbook says a 183 proves the key only without SECRET_AUDIT_SCAN_FAILED' "$doc" \
+  "only if the output has no \`ERROR: SECRET_AUDIT_SCAN_FAILED\` line"
+assert_contains 'the sweep returns 183 even when a token renewal failed' "$secret_lib" \
+  'could not renew the App token before cloning'
+assert_contains 'the template deploys dep-updater only when enabled' "$bicep" 'enableDepUpdater ? ['
+assert_eq 'the sample leaves dep-updater off' \
+  "$(jq -r '.jobs["dep-updater"].enabled' "${repo_dir}/etc/clu/brk-labs.example.json")" 'false'
+assert_contains 'the runbook keeps the old key file for the way back' "$doc" "Keep the old key's file until step 5"
+assert_contains 'the runbook says what to do when the old key file is gone' "$doc" 'If the old file is already gone'
+assert_contains 'the disable command names the resource group and job' "$doc" \
+  'az containerapp job delete --resource-group rg-clu-brk-labs --name clulabs-<job>'
+assert_contains 'the runbook says 183 is a finding and not a crash' "$doc" \
+  "\`secret-audit\` exit 183 is a finding, not a crash"
+
+test_summary

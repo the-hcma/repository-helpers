@@ -338,6 +338,49 @@ Things that surprise people:
 - `first` is a reserved word in the query language: name a variable `t0` or `t1`, not `first`.
 - A workspace with a daily ingestion cap (the template sets a small one) stops ingesting when it is reached, and the rest of that day's output is lost without a message. The reset hour is the workspace's own, not always 09:00 UTC: read it on the workspace's Daily Cap page, and look for the event the workspace records in its `Operation` table when the cap stops ingestion. A log that ends in the middle of a run may be that, so check the cap before concluding the run crashed.
 
+## Operating the Azure instance
+
+The commands below use the example resource group `rg-clu-brk-labs` and prefix `clulabs`. Nothing here has been run against a live instance yet except where it says so, and the Azure CLI commands that delete resources have not been exercised on this stack.
+
+### Rotate the GitHub App private key without a gap
+
+A GitHub App holds two private keys at once, and the jobs read the current version of the Key Vault secret each time they start (the template sets no `AZURE_KEYVAULT_SECRET_VERSION`), so a new key takes effect on the next run with nothing to restart.
+
+1. In the App settings, generate a new key. The old one stays valid.
+2. Store it as a new version of the same secret, from the downloaded file: `scripts/clu-azure-deploy put-secret -g rg-clu-brk-labs --prefix clulabs github-app-private-key /path/to/new-key.pem`. The value never goes on a command line or into a log. Keep the old key's file until step 5, because the way back below needs it.
+3. Run `scripts/clu-azure-deploy verify -g rg-clu-brk-labs --prefix clulabs`. A pass proves the new key mints an installation token and passes the permission probes of the doctor job.
+4. The doctor job does not do each job's own work, so start every scheduled job the instance deploys once (`secret-audit` and `dep-updater` are created only when their `enabled` was true at an `apply`, and the sample file leaves `dep-updater` off, so starting one that was never created fails; one created earlier stays until it is deleted, as "Redeploy, roll back, run or disable one job" explains) (`scripts/clu-azure-deploy start -g rg-clu-brk-labs --prefix clulabs github-repo-lint`, and the others the same way) and confirm with `runs` that it Succeeded, or wait for each one's next scheduled run. Every scheduled job must end Succeeded, `audit-log-digest` included: with no audit-log token it exits 0 and prints `NOTE: AUDIT_LOG_NOT_CONFIGURED`, so a Failed digest after a rotation is a real failure. The one exception is `secret-audit` ending Failed with exit 183: that is a credential finding, so read its report instead of treating it as a rotation failure. It proves the new key worked only if the output has no `ERROR: SECRET_AUDIT_SCAN_FAILED` line, because a sweep can find credentials in one repository and fail to renew the App token for another, and the finding then hides an incomplete scan: with that line present, treat the run as failed and fix it before deleting the old key.
+5. Only then delete the old key in the App settings, and delete both key files (the old and the new one) from the machine that held them.
+
+If the new key turns out to be wrong, the old one is still valid in GitHub: `put-secret` the old file again, which makes it the current version, and the next run uses it. If the old file is already gone, generate another key in the App settings and store that one the same way: Key Vault keeps the old versions, but `put-secret` can only send a file.
+
+### What a failed run means
+
+The container's exit status is the job's result. Retries are off (`replicaRetryLimit` is 0), so one non-zero exit is a `Failed` execution, and the system log shows it as `BackoffLimitExceeded`. A run that goes past its replica timeout is ended and logs `DeadlineExceeded`. The timeouts are 75 minutes for `audit-log-digest`, 90 for `github-repo-lint`, 150 for `secret-audit`, 270 for `dep-updater` and 10 for the manual `doctor`. The failed-execution alert watches both reasons.
+
+- **Findings are not a failure.** `github-repo-lint` exits 4 when it audited and found failing repositories, and the entrypoint ends the job 0 with `NOTE: CLU_LINT_FINDINGS`, so the execution is `Succeeded` and the findings are in the emailed report. A `Failed` `github-repo-lint` means the run broke somewhere other than by finding failing repositories: before the audit (mail or secret configuration, an `ERROR: CLU_...` line), in the audit or the App token, or afterwards in the report (for example `ERROR: GRAPH_MAIL_FAILED`). Read the last `ERROR:` line of its output to see which.
+- **`secret-audit` exit 183 is a finding, not a crash.** TruffleHog found matching credentials, the batch run reports `SECRET_AUDIT_LEAK` and keeps 183 as the job's exit status, so the execution is `Failed` and the failed-execution alert fires. Read the report email, treat each match as a leaked credential to revoke and rotate, and do not just start the job again.
+- **Any other non-zero exit is a crash** of that job. A configuration problem stops the job before it starts its work and prints one `ERROR: CLU_...` line (for example `CLU_ORG_NOT_CONFIGURED`, `CLU_SECRET_UNREADABLE` or `CLU_SIGNING_NOT_CONFIGURED`), so look for the last `ERROR:` line first.
+- **No execution at all** is a different failure: the missed-run alert fires for a scheduled job that left no system log row in 26 hours.
+
+To read a failed execution, take its name from `scripts/clu-azure-deploy runs -g rg-clu-brk-labs --prefix clulabs JOB`, then read its output from the Log Analytics workspace as described in "Reading the full log of an Azure run". The first line of the output names the build that ran (`clu <version> (<revision>) job=... target=...`), which tells you whether the failure is in the image you think you deployed. Once the cause is fixed, `start` the job again by hand.
+
+### Redeploy, roll back, run or disable one job
+
+There is no per-job deployment: `apply` deploys the whole template, and what has not changed is left alone. After a configuration change, preview it with `what-if` and deploy with `apply --verify`, so a deployment that leaves the doctor job failing does not look finished.
+
+- **Run one job now:** `scripts/clu-azure-deploy start -g rg-clu-brk-labs --prefix clulabs JOB`.
+- **Roll back a bad build.** The jobs run the `latest` image unless the configuration pins one, so a bad push to `main` reaches the next scheduled run. Set `target.image` (and `target.full_image` when `dep-updater` is enabled) to the full reference of the last good build (for example `ghcr.io/org/repo/clu:0123456789ab`, the image path with the 12-character commit tag, or `@sha256:` and a digest; a bare tag is refused by the schema) and run `apply`; the `job=image` lines it prints show what was installed. To follow `main` again, remove the two fields and run `apply`.
+- **Roll back a configuration change:** `apply` the previous configuration file.
+- **Disable a job on purpose.** The template has no pause switch. `secret-audit` and `dep-updater` are deployed only while their `enabled` is true, but a deployment is incremental, so setting it to false does not delete a job that already exists: delete it with `az containerapp job delete --resource-group rg-clu-brk-labs --name clulabs-<job>` (for example `clulabs-secret-audit`), check that it is gone with `az containerapp job list --resource-group rg-clu-brk-labs --query '[].name' --output tsv`, and the next `apply` with `enabled` true creates it again. `audit-log-digest` and `github-repo-lint` are always deployed. To stop a job's failures from alerting while it is expected to fail, list it in `alerts.exclude_jobs`.
+
+### Redo the steps an administrator does outside the deploy
+
+Two things are done by a person with the right to do them, not by the deploy, and either can need doing again.
+
+- **The mail grant (`mail.transport` `graph`).** The managed identity is named `<prefix>-id`, so a redeploy with the same prefix keeps it and the grant stays valid. A stack that was deleted and created again, or one deployed under a new prefix, has a new identity with a new `identityClientId` and `identityPrincipalId`: redo the Exchange registration and the mailbox-scoped role for it as described in "Mail from Azure without a password", and check that a send as another mailbox is refused. The sign that it is missing is `ERROR: GRAPH_MAIL_FAILED` with HTTP 403 in a job's log.
+- **The operator's Key Vault role.** The vault uses RBAC, so putting a secret needs the Secrets Officer role, which the deploy grants to the object id given as `--operator`. If `put-secret` is refused with a 403, run `apply -c CONFIG --operator "$(az ad signed-in-user show --query id -o tsv)"` again as the person who needs the role.
+
 ## Cutting over the digest checkpoint
 
 The audit-log digest keeps its checkpoint in the state directory. Before moving the digest from the bare-metal timer to `clu` (or to fresh state), stop the old timer so no writer is running, copy `audit-log-digest` state to the new state directory or share, run one delivery and confirm the email arrives, then disable the old timer. To roll back, stop the `clu` timer and re-enable the old one with the copied state. Starting from empty state re-sends the lookback window once.
