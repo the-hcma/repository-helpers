@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Approve a dep-updater pull request as a separate reviewer identity, and report when its token expires.
+
+Usage:
+  pr-approve approve --repo OWNER/NAME --pr N --head SHA --login LOGIN --token-file FILE [--warn-days N]
+  pr-approve check --login LOGIN --token-file FILE [--warn-days N]
+  pr-approve notify --login LOGIN --token-file FILE --state-file FILE --target NAME [--warn-days N] [--today YYYY-MM-DD]
+  pr-approve notified --state-file FILE --band BAND [--today YYYY-MM-DD]
+
+The token is read from FILE, sent only in an Authorization header and never printed, exported or put in argv. Output is
+`NOTE:` and `ERROR:` lines only. `approve` gives one review (event APPROVE, pinned to --head) after checking that the
+token belongs to --login, that --login is not the PR author, that the PR head still is --head and that the login has not
+approved that head already. The approval POST is never retried; the read calls are, a bounded number of times.
+`notify` decides whether an expiry email is due (bands: the warn threshold, 7 days, then daily from 3 days, and an
+expired or rejected token at once and then daily; each band once, remembered in --state-file) and, when it is, prints
+`BAND <name>` then the message body on stdout (exit 0); exit 3 means nothing is due. The caller sends the mail and then
+runs `notified`, so a failed send is retried at the next run. The message never contains the token.
+`check` only verifies the token and prints its remaining lifetime. A rejected token (401) is `ERROR: APPROVER_TOKEN_INVALID`
+and exit 0 for `approve` (the PR falls back to awaiting its owner), exit 1 for `check`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import email.utils
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+API = "https://api.github.com"
+TIMEOUT_S = 30
+ATTEMPTS = 3
+_REPO = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+_LOGIN = re.compile(r"^[A-Za-z0-9-]+(\[bot\])?$")
+EXPIRY_HEADER = "github-authentication-token-expiration"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: a request carries a credential."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+class Invalid(Exception):
+    """The token was rejected (HTTP 401)."""
+
+
+class Failure(Exception):
+    """Any other failure, already phrased for one ERROR line."""
+
+
+def read_token(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            token = handle.read().strip()
+    except OSError as exc:
+        raise Failure(f"APPROVER_TOKEN_UNREADABLE reason={exc.__class__.__name__}") from exc
+    if not token:
+        raise Failure("APPROVER_TOKEN_UNREADABLE reason=empty")
+    return token
+
+
+def request(token: str, method: str, path: str, body: dict[str, Any] | None, retry: bool) -> tuple[Any, Any]:
+    """Return (decoded JSON, headers). Retries only transient read failures; 401 raises Invalid."""
+    data = json.dumps(body).encode() if body is not None else None
+    attempts = ATTEMPTS if retry else 1
+    last = "unknown"
+    for attempt in range(attempts):
+        req = urllib.request.Request(API + path, data=data, method=method)  # nosec B310 - fixed https host
+        req.add_header("Authorization", "Bearer " + token)
+        req.add_header("Accept", "application/vnd.github+json")
+        req.add_header("X-GitHub-Api-Version", "2022-11-28")
+        req.add_header("User-Agent", "clu-pr-approve")
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with _OPENER.open(req, timeout=TIMEOUT_S) as resp:  # nosec B310 - fixed https host
+                raw = resp.read()
+                return (json.loads(raw) if raw else None), resp.headers
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise Invalid(f"http=401 path={path.split('?')[0]}") from exc
+            last = f"http={exc.code}"
+            if exc.code not in (408, 429) and exc.code < 500:
+                raise Failure(f"APPROVER_REQUEST_FAILED {last} path={path.split('?')[0]}") from exc
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            last = exc.__class__.__name__
+        if attempt + 1 < attempts:
+            time.sleep(2.0 * (attempt + 1))
+    raise Failure(f"APPROVER_REQUEST_FAILED reason={last} path={path.split('?')[0]}")
+
+
+def days_left(headers: Any, now: datetime.datetime) -> int | None:
+    """Whole days until the token expires, from GitHub's expiry header; None when it has none."""
+    value = headers.get(EXPIRY_HEADER)
+    if not value:
+        return None
+    try:
+        # "2026-12-30 18:00:00 UTC" (documented form); fall back to an RFC 2822 date.
+        text = value.strip().removesuffix(" UTC")
+        try:
+            expires = datetime.datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+        except ValueError:
+            expires = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    return int((expires - now).total_seconds() // 86400)
+
+
+def who_am_i(token: str, login: str, warn_days: int) -> int | None:
+    """Verify the token belongs to `login`; print the expiry note. Returns the days left, if known."""
+    user, headers = request(token, "GET", "/user", None, True)
+    actual = (user or {}).get("login", "")
+    if actual.lower() != login.lower():
+        raise Failure(f"APPROVER_LOGIN_MISMATCH expected={login} actual={actual or 'unknown'}")
+    left = days_left(headers, datetime.datetime.now(datetime.timezone.utc))
+    if left is not None and left <= warn_days:
+        print(f"NOTE: APPROVER_TOKEN_EXPIRES days={left} login={login}")
+    return left
+
+
+def approve(args: argparse.Namespace) -> int:
+    token = read_token(args.token_file)
+    try:
+        who_am_i(token, args.login, args.warn_days)
+        pull, _ = request(token, "GET", f"/repos/{args.repo}/pulls/{args.pr}", None, True)
+        author = ((pull or {}).get("user") or {}).get("login", "")
+        if author.lower() in (args.login.lower(), args.login.lower() + "[bot]"):
+            print(f"ERROR: APPROVER_IS_AUTHOR pr=#{args.pr} repo={args.repo} login={args.login}")
+            return 1
+        head = ((pull or {}).get("head") or {}).get("sha", "")
+        if head != args.head:
+            print(f"ERROR: APPROVER_HEAD_CHANGED pr=#{args.pr} repo={args.repo} expected={args.head} actual={head}")
+            return 1
+        reviews, _ = request(token, "GET", f"/repos/{args.repo}/pulls/{args.pr}/reviews?per_page=100", None, True)
+        for review in reviews or []:
+            same = ((review.get("user") or {}).get("login", "")).lower() == args.login.lower()
+            if same and review.get("state") == "APPROVED" and review.get("commit_id") == args.head:
+                print(f"NOTE: APPROVER_ALREADY_APPROVED pr=#{args.pr} repo={args.repo} head={args.head}")
+                return 0
+        request(
+            token,
+            "POST",
+            f"/repos/{args.repo}/pulls/{args.pr}/reviews",
+            {"commit_id": args.head, "event": "APPROVE", "body": "Approved by dep-updater: dependency update, checks green."},
+            False,
+        )
+    except Invalid as exc:
+        print(f"ERROR: APPROVER_TOKEN_INVALID reason={exc}")
+        return 0
+    except Failure as exc:
+        print(f"ERROR: {exc}")
+        return 1
+    print(f"NOTE: APPROVER_APPROVED pr=#{args.pr} repo={args.repo} head={args.head} login={args.login}")
+    return 0
+
+
+def check(args: argparse.Namespace) -> int:
+    try:
+        token = read_token(args.token_file)
+        left = who_am_i(token, args.login, args.warn_days)
+    except Invalid as exc:
+        print(f"ERROR: APPROVER_TOKEN_INVALID reason={exc}")
+        return 1
+    except Failure as exc:
+        print(f"ERROR: {exc}")
+        return 1
+    print(f"NOTE: APPROVER_TOKEN_OK login={args.login} days={'unknown' if left is None else left}")
+    return 0
+
+
+def _band(left: int | None, invalid: bool, warn_days: int) -> str:
+    if invalid or (left is not None and left < 0):
+        return "expired"
+    if left is None:
+        return "none"
+    if left <= 3:
+        return "daily"
+    if left <= 7:
+        return "7"
+    if left <= warn_days:
+        return str(warn_days)
+    return "none"
+
+
+def _load_state(path: str) -> dict[str, str]:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return {k: str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _today(args: argparse.Namespace) -> str:
+    return args.today or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def notify(args: argparse.Namespace) -> int:
+    invalid = False
+    left: int | None = None
+    try:
+        left = who_am_i(read_token(args.token_file), args.login, args.warn_days)
+    except Invalid:
+        invalid = True
+    except Failure as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    band = _band(left, invalid, args.warn_days)
+    if band == "none":
+        return 3
+    state = _load_state(args.state_file)
+    repeating = band in ("daily", "expired")
+    if state.get("band") == band and (not repeating or state.get("date") == _today(args)):
+        return 3
+    status = "has expired or was rejected" if band == "expired" else f"expires in {left} day(s)"
+    now = datetime.datetime.now(datetime.timezone.utc)
+    print(f"BAND {band}")
+    print(f"The clu approver token for {args.login} on {args.target} {status}.")
+    print(f"Checked: {now:%Y-%m-%d %H:%M} UTC (convert to your time zone; the exact expiry is in GitHub's token settings).")
+    print("Until it is renewed, dep-updater pull requests wait for the owner's review; nothing is lost.")
+    print("Renew: mint a new fine-grained token for the reviewer account, replace the credential, run clu-doctor,")
+    print("then revoke the old token. Steps: docs/clu.md, section 'Approver token'. This message never contains the token.")
+    return 0
+
+
+def notified(args: argparse.Namespace) -> int:
+    body = json.dumps({"band": args.band, "date": _today(args)})
+    try:
+        with open(args.state_file, "w", encoding="utf-8") as handle:
+            handle.write(body)
+    except OSError as exc:
+        print(f"ERROR: APPROVER_STATE_UNWRITABLE reason={exc.__class__.__name__}")
+        return 1
+    return 0
+
+
+def parse(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="pr-approve", description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    n = sub.add_parser("notified")
+    n.add_argument("--state-file", required=True)
+    n.add_argument("--band", required=True)
+    n.add_argument("--today")
+    for name in ("approve", "check", "notify"):
+        p = sub.add_parser(name)
+        p.add_argument("--login", required=True)
+        p.add_argument("--token-file", required=True)
+        p.add_argument("--warn-days", type=int, default=14)
+        if name == "notify":
+            p.add_argument("--state-file", required=True)
+            p.add_argument("--target", required=True)
+            p.add_argument("--today")
+        if name == "approve":
+            p.add_argument("--repo", required=True)
+            p.add_argument("--pr", required=True, type=int)
+            p.add_argument("--head", required=True)
+    args = parser.parse_args(argv)
+    if getattr(args, "login", None) and not _LOGIN.match(args.login):
+        parser.error("invalid --login")
+    if args.command == "approve" and not (_REPO.match(args.repo) and _SHA.match(args.head)):
+        parser.error("invalid --repo or --head")
+    return args
+
+
+def main(argv: list[str]) -> int:
+    args = parse(argv)
+    handlers = {"approve": approve, "check": check, "notify": notify, "notified": notified}
+    return handlers[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

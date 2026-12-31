@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Tests for the dep-updater approver (#1156): scripts/lib/pr-approve (one approve call, guards, expiry notes and
+# email bands), the awaiting-owner-review state of dep-updater, and the config and entrypoint wiring that keeps the
+# reviewer token out of every environment. Hermetic: the helper's HTTP layer is replaced in a Python harness.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+helper="${script_dir}/../scripts/lib/pr-approve"
+readonly helper
+work_dir="$(mktemp -d)"
+readonly work_dir
+trap 'rm -rf "${work_dir}"' EXIT
+secret='ghp_TESTSECRETTOKENVALUE123'
+printf '%s\n' "$secret" >"${work_dir}/token"
+head_sha="$(printf 'a%.0s' {1..40})"
+readonly head_sha
+
+# harness <scenario> -> prints the helper's stdout, then "rc=<n>" and "posts=<n>".
+harness() {
+  python3 -I - "$helper" "$work_dir/token" "$head_sha" "$1" "${2:-}" <<'PY'
+import importlib.machinery, importlib.util, sys, io, contextlib
+helper, token_file, head, scenario, extra = sys.argv[1:6]
+loader = importlib.machinery.SourceFileLoader("pr_approve", helper)
+spec = importlib.util.spec_from_loader("pr_approve", loader)
+mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)
+posts = []
+class H(dict):
+    def get(self, k, d=None): return dict.get(self, k.lower(), d)
+def fake(token, method, path, body, retry):
+    assert token == "ghp_TESTSECRETTOKENVALUE123"
+    if scenario == "invalid" and path == "/user": raise mod.Invalid("http=401 path=/user")
+    if path == "/user":
+        login = "other" if scenario == "wrong-login" else "reviewer"
+        exp = "2999-01-01 00:00:00 UTC" if scenario != "expiring" else extra
+        return {"login": login}, H({mod.EXPIRY_HEADER: exp})
+    if path.endswith("/reviews") and method == "POST":
+        posts.append(body); return {}, H()
+    if "/reviews" in path:
+        done = [{"user": {"login": "reviewer"}, "state": "APPROVED", "commit_id": head}] if scenario == "already" else []
+        return done, H()
+    author = "reviewer" if scenario == "author" else "app/conveyorx"
+    sha = "b" * 40 if scenario == "moved" else head
+    return {"user": {"login": author}, "head": {"sha": sha}}, H()
+mod.request = fake
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    rc = mod.main(["approve", "--repo", "o/r", "--pr", "7", "--head", head, "--login", "reviewer", "--token-file", token_file])
+print(out.getvalue(), end=""); print(f"rc={rc}"); print(f"posts={len(posts)}")
+PY
+}
+
+echo "=== approve: guards ==="
+out="$(harness ok)"
+assert_contains "a clean PR is approved" "$out" "NOTE: APPROVER_APPROVED pr=#7 repo=o/r"
+assert_contains "exactly one approval is posted" "$out" "posts=1"
+out="$(harness already)"
+assert_contains "a rerun on the same head is a no-op" "$out" "NOTE: APPROVER_ALREADY_APPROVED"
+assert_contains "a rerun posts nothing" "$out" "posts=0"
+out="$(harness moved)"
+assert_contains "a moved head is refused" "$out" "ERROR: APPROVER_HEAD_CHANGED"
+assert_contains "a moved head approves nothing" "$out" "posts=0"
+out="$(harness wrong-login)"
+assert_contains "a token of another login fails closed" "$out" "APPROVER_LOGIN_MISMATCH"
+assert_contains "a wrong login approves nothing" "$out" "posts=0"
+out="$(harness author)"
+assert_contains "the author cannot approve its own PR" "$out" "ERROR: APPROVER_IS_AUTHOR"
+out="$(harness invalid)"
+assert_contains "a rejected token is reported" "$out" "ERROR: APPROVER_TOKEN_INVALID"
+assert_contains "a rejected token does not fail the run" "$out" "rc=0"
+assert_contains "a rejected token approves nothing" "$out" "posts=0"
+out="$(harness expiring "2000-01-01 00:00:00 UTC")"
+assert_contains "an expired-by-date token is flagged" "$out" "NOTE: APPROVER_TOKEN_EXPIRES"
+assert_not_contains "the token never appears in the output" "$out" "$secret"
+
+echo "=== notify: expiry email bands ==="
+state="${work_dir}/state.json"
+notify_run() {
+  python3 -I - "$helper" "$work_dir/token" "$state" "$1" "$2" <<'PY'
+import importlib.machinery, importlib.util, sys, io, contextlib, datetime
+helper, tf, state, left, today = sys.argv[1:6]
+loader = importlib.machinery.SourceFileLoader("pr_approve", helper)
+spec = importlib.util.spec_from_loader("pr_approve", loader)
+mod = importlib.util.module_from_spec(spec); loader.exec_module(mod)
+mod.who_am_i = lambda token, login, warn: int(left)
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    rc = mod.main(["notify", "--login", "reviewer", "--token-file", tf, "--state-file", state, "--target", "tron", "--today", today])
+    if rc == 0:
+        mod.main(["notified", "--state-file", state, "--band", out.getvalue().splitlines()[0].split()[1], "--today", today])
+print(out.getvalue(), end=""); print(f"rc={rc}")
+PY
+}
+out="$(notify_run 30 2026-01-01)"
+assert_contains "a token far from expiry sends nothing" "$out" "rc=3"
+out="$(notify_run 14 2026-01-01)"
+assert_contains "the warn threshold sends once" "$out" "BAND 14"
+assert_not_contains "the email body never contains the token" "$out" "$secret"
+out="$(notify_run 13 2026-01-02)"
+assert_contains "a rerun in the same band sends nothing" "$out" "rc=3"
+out="$(notify_run 7 2026-01-08)"
+assert_contains "the 7 day threshold sends once" "$out" "BAND 7"
+out="$(notify_run 3 2026-01-12)"
+assert_contains "from 3 days it sends daily" "$out" "BAND daily"
+out="$(notify_run 2 2026-01-12)"
+assert_contains "the daily band sends once per day" "$out" "rc=3"
+out="$(notify_run 1 2026-01-13)"
+assert_contains "the daily band sends again the next day" "$out" "BAND daily"
+out="$(notify_run -1 2026-01-14)"
+assert_contains "an expired token sends at once" "$out" "BAND expired"
+
+echo "=== static: wiring ==="
+entry="${script_dir}/../scripts/clu-entrypoint"
+env_lib="${script_dir}/../scripts/lib/clu-env"
+if rg --quiet 'APPROVER' "$entry"; then
+  fail_case "clu-entrypoint must not export or read the approver token"
+else
+  pass_case "clu-entrypoint never handles the approver token (it is not in load_secret_files)"
+fi
+assert_contains "the token is not written to the shared env file" "$(<"$env_lib")" 'not in ("CLU_GIT_SIGNING_KEY_FILE", "CLU_APPROVER_TOKEN_FILE")'
+assert_contains "the installer mounts the token on the dep-updater unit" "$(<"${script_dir}/../scripts/setup-clu-podman")" 'CLU_APPROVER_TOKEN_FILE'
+assert_contains "dep-updater prints the awaiting-owner-review note" "$(<"${script_dir}/../scripts/dep-updater")" 'NOTE: AWAITING_OWNER_REVIEW pr=#'
+assert_contains "the batch report lists PRs waiting for approval" "$(<"${script_dir}/../scripts/dep-updater-batch-run")" 'Waiting for approval:'
+
+echo "=== config: approver block ==="
+cfg="${work_dir}/cfg.json"
+python3 -I - "${script_dir}/../etc/clu/the-hcma.example.json" "$cfg" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1]))
+c["jobs"]["dep-updater"].update({"enabled": True, "image": "full", "git_user_name": "clu bot", "git_user_email": "clu@example.com", "schedule": "0 3 * * *",
+    "signing_key": {"source": "systemd-creds", "name": "signing-key", "file": "/var/lib/x/signing.cred"}})
+c["jobs"]["dep-updater"]["approver"] = {"login": "reviewer-bot", "token": {"source": "systemd-creds", "name": "approver-token", "file": "/var/lib/x/approver.cred"}}
+json.dump(c, open(sys.argv[2], "w"), sort_keys=True)
+PY
+if "${script_dir}/../scripts/clu-config" check "$cfg" >"${work_dir}/check.out" 2>&1; then
+  pass_case "a configuration with an approver validates"
+else
+  fail_case "a configuration with an approver validates: $(head -3 "${work_dir}/check.out")"
+fi
+"${script_dir}/../scripts/clu-config" render "$cfg" --out "${work_dir}/env.out" >/dev/null 2>&1 || true
+env_out="$(cat "${work_dir}/env.out" 2>/dev/null || true)"
+assert_contains "the login reaches the env file" "$env_out" "CLU_APPROVER_LOGIN=reviewer-bot"
+assert_not_contains "the token path is not in the shared env file" "$env_out" "CLU_APPROVER_TOKEN_FILE"
+python3 -I - "$cfg" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1])); c["jobs"]["dep-updater"]["approver"]["token"] = "ghp_inline"
+json.dump(c, open(sys.argv[1], "w"), sort_keys=True)
+PY
+if "${script_dir}/../scripts/clu-config" check "$cfg" >/dev/null 2>&1; then
+  fail_case "an inline token is refused"
+else
+  pass_case "an inline token is refused"
+fi
+
+test_summary

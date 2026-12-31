@@ -237,6 +237,24 @@ The report email is the only signal a job gives, and it cannot report its own fa
 - **Log ingestion delay.** The rule reads logs, so an alert can arrive a few minutes after the failure. The 15 minute window is wider than the 5 minute step so a row that is ingested late is still seen, and the rule is stateful (`autoMitigate: true`): each failed execution fires one alert, which stays fired while its row is inside the window, so the overlapping evaluations do not email again. The alert resolves about 15 minutes later and Azure Monitor sends a second, "resolved" email for it, so expect two emails per failure.
 - **Not yet proven on a live instance.** The template compiles and the failed-execution query matches what the first instance logged, but nobody has seen an alert email arrive, and the missed-run query has not been run against a real workspace. The last box of the alerting group in #1157 is to fail a job on purpose on a throwaway copy and watch it arrive.
 
+## Approver token
+
+An App cannot be a code owner, so every dep-updater pull request waits for a person. dep-updater now stops waiting once a PR is green and armed (`NOTE: AWAITING_OWNER_REVIEW`, listed under "Waiting for approval" in the report, never a failure). With an `approver` configured it also approves the PR itself, as a separate reviewer account that CODEOWNERS names (repository-helpers#1156). The merge still goes through the merge queue.
+
+Configure it on the `dep-updater` job: `"approver": {"login": "<reviewer>", "token": {"source": "systemd-creds", "name": "approver-token", "file": "/var/lib/repository-helpers/creds/approver-token.cred"}, "warn_days": 14}`. Podman target only for now.
+
+### Mint the token
+
+The reviewer account needs write access on the in-scope repositories and a CODEOWNERS entry. Sign in as that account and open the pre-filled form (the repositories cannot be pre-filled and you still click Generate token): `https://github.com/settings/personal-access-tokens/new?name=clu-approver&description=clu+dep-updater+approver&target_name=<org>&expires_in=30&pull_requests=write`. Choose "Only select repositories" and pick the in-scope ones, keep Pull requests: Read and write as the only permission, and use the shortest expiry the org allows. If the org requires approval of fine-grained tokens, the token stays pending until an owner approves it.
+
+### Store it on the podman host
+
+Never paste the token into a chat, issue, log, argument list or environment variable. On the host, read it without echo and encrypt it straight into the credential file: `read -rs T && printf '%s' "$T" | sudo systemd-creds encrypt --name=approver-token - /var/lib/repository-helpers/creds/approver-token.cred; unset T`. Then rerun `setup-clu-podman --config FILE` once, and `clu-doctor` shows the login and the days left.
+
+### Renew, and what expiry looks like
+
+Mint a new token the same way, re-create the credential (the next run loads it at unit start), run `clu-doctor`, then revoke the old token in GitHub. The run prints `NOTE: APPROVER_TOKEN_EXPIRES days=N` at or below `warn_days`, and `dep-updater-batch-run` emails once at `warn_days`, once at 7 days and daily from 3 days; an expired or rejected token (`ERROR: APPROVER_TOKEN_INVALID`, a `clu-doctor` FAIL) mails at once and then daily. Meanwhile PRs simply wait for the owner and nothing is lost. The email never contains the token.
+
 ## Rotation
 
 Both hosts rotate the same way (GitHub Apps hold two keys at once): generate a new key in the App settings, put it where the job reads it (replace the file on the podman host atomically, or `put-secret` a new version in Key Vault), run `doctor`, then run each job that reads a key once (`clu-azure-deploy start` and `runs` in Azure, `systemctl --user start` on a podman host) and confirm it finished successfully. Delete the old key only after that: `doctor` exercises the `github-repo-lint` path only, and in Azure it reports that the run started, not that it finished. No image rebuild or restart is involved. See [github-app-auth.md](./github-app-auth.md#rotation).
