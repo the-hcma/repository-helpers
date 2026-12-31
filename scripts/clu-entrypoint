@@ -166,35 +166,45 @@ job_extra_args() {
   printf '%s' "${!var:-}"
 }
 
-# signal_job_group SIGNAL PID: sends SIGNAL to the process group led by PID. Until the child has run through env and
-# setsid there is no such group (the kill fails with ESRCH), so the signal goes to the process itself then, which is
-# what the child still is, and nothing is lost to the race.
-signal_job_group() {
-  kill -s "$1" -- "-$2" 2>/dev/null || kill -s "$1" -- "$2" 2>/dev/null || true
+# signal_job SIGNAL PID MODE: forwards a stop to the job. MODE `group` sends SIGNAL to the process group led by PID,
+# MODE `leader` to the process PID alone. Until the child has run through env and setsid there is no group (the kill
+# fails with ESRCH), so the signal goes to the process itself then, which is what the child still is, and nothing is
+# lost to the race.
+signal_job() {
+  if [[ "$3" == group ]]; then
+    kill -s "$1" -- "-$2" 2>/dev/null || kill -s "$1" -- "$2" 2>/dev/null || true
+  else
+    kill -s "$1" -- "$2" 2>/dev/null || true
+  fi
 }
 
-# run_job_in_group COMMAND [args...]: runs COMMAND as a child in its own session (setsid), so its process id is also its
-# process group id, and returns its own exit status. TERM and INT (what `podman stop` and an Azure stop send to this
-# process) are forwarded to the whole group, so the processes the job started in it (the enforcer, its checker and its
-# parallel workers) hear the stop too, and the wait goes on until the child has exited, because its own cleanup and
-# report must finish. What is still running in the group afterwards gets TERM and a grace period (CLU_STOP_GRACE_S,
-# default 30 s), then KILL (#1178). A command that moves itself to another process group is not reached by either: GNU
-# `timeout`, which runs every throttled `gh` attempt, does that, so those attempts end through the job's own stop
-# handler (the enforcer's `rp_audit_parallel_abort` walks its descendants) or at their own attempt timeout. Callers add
-# their own EXIT trap; this function only owns INT and TERM and puts them back.
+# run_job_in_group MODE COMMAND [args...]: runs COMMAND as a child in its own session (setsid), so its process id is also
+# its process group id, and returns its own exit status. TERM and INT (what `podman stop` and an Azure stop send to this
+# process) are forwarded to the job: with MODE `group` to every process of the group at once (dep-updater-batch-run
+# stops its own workers and tools that way); with MODE `leader` to the job's own process only, because the enforcer's
+# stop handler (`rp_audit_parallel_abort`) has to run before its workers die: it walks their descendants, and a group
+# signal that kills the worker subshells first leaves their `timeout` and `gh` children, which sit in other process
+# groups, orphaned out of its reach. Either way the wait goes on until the child has exited, because its own cleanup
+# and report must finish, and what is still running in the group afterwards gets TERM and a grace period
+# (CLU_STOP_GRACE_S, default 30 s), then KILL (#1178). A command that moves itself to another process group is not
+# reached by the sweep: GNU `timeout`, which runs every throttled `gh` attempt, does that, so those attempts end through
+# the enforcer's handler or at their own attempt timeout. Callers add their own EXIT trap; this function only owns INT
+# and TERM and puts them back.
 run_job_in_group() {
+  local -r mode="$1"
+  shift
   local child status child_status waited pending_signal
   child=''
   pending_signal=''
   status=0
   # A signal that lands before the child exists is remembered and forwarded as soon as it does.
-  trap 'pending_signal=INT; [[ -z "$child" ]] || signal_job_group INT "$child"' INT
-  trap 'pending_signal=TERM; [[ -z "$child" ]] || signal_job_group TERM "$child"' TERM
+  trap 'pending_signal=INT; [[ -z "$child" ]] || signal_job INT "$child" "$mode"' INT
+  trap 'pending_signal=TERM; [[ -z "$child" ]] || signal_job TERM "$child" "$mode"' TERM
   # A background command of a non-interactive shell starts with INT ignored, so the child gets its default back; setsid
   # makes it the leader of a new session, so its process id is also its group id.
   env --default-signal=INT,TERM setsid "$@" &
   child=$!
-  [[ -z "$pending_signal" ]] || signal_job_group "$pending_signal" "$child"
+  [[ -z "$pending_signal" ]] || signal_job "$pending_signal" "$child" "$mode"
   # A forwarded signal interrupts `wait` while the child is still cleaning up, so keep waiting until it has exited, and
   # then read its own status, not the 128+n of the interrupted wait.
   while :; do
@@ -226,11 +236,12 @@ run_job_in_group() {
 }
 
 # run_lint_job [args...]: the github-repo-lint enforcer, with its findings exit (4) turned into 0 (#1095). It runs
-# through run_job_in_group, so a stop reaches the enforcer, its checker and its parallel workers, and the wait goes on
-# until the enforcer has exited, which keeps its own cleanup and report on a stop the way the old `exec` did.
+# through run_job_in_group in `leader` mode: a stop reaches the enforcer, whose own handler stops its workers and their
+# in-flight calls, the wait goes on until it has exited (its cleanup and report stay on a stop, as with the old `exec`),
+# and whatever it left running in the group is then stopped.
 run_lint_job() {
   local lint_rc=0
-  run_job_in_group "${app_dir}/scripts/github-repo-lint" --enforcer "$@" || lint_rc=$?
+  run_job_in_group leader "${app_dir}/scripts/github-repo-lint" --enforcer "$@" || lint_rc=$?
   if [[ "$lint_rc" -eq 4 ]]; then
     printf 'NOTE: CLU_LINT_FINDINGS job=github-repo-lint exit=4 (findings are in the report; the job ends 0)\n' >&2
     return 0
@@ -257,7 +268,7 @@ run_dep_updater_with_cache_cleanup() {
   clu_cache_dir="$cache_dir"
   trap 'rm -rf -- "$clu_cache_dir"' EXIT
   # The cache must not go before the job's group is empty, which run_job_in_group guarantees before it returns.
-  run_job_in_group "${app_dir}/scripts/dep-updater-batch-run" "$@"
+  run_job_in_group group "${app_dir}/scripts/dep-updater-batch-run" "$@"
 }
 
 # log_image_revision <job>: the first line of every scheduled run says which image build ran it, so an execution in
