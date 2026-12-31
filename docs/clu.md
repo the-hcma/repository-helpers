@@ -249,7 +249,7 @@ The reviewer account needs write access on the in-scope repositories and a CODEO
 
 ### Store it on the podman host
 
-Never paste the token into a chat, issue, log, argument list or environment variable. On the host, read it without echo and encrypt it straight into the credential file: `read -rs T && printf '%s' "$T" | sudo systemd-creds encrypt --user --name=clu-pr-approver-token - /var/lib/repository-helpers/creds/clu-pr-approver-token.cred; unset T`. Then rerun `setup-clu-podman --config FILE` once. The next dep-updater run prints the login's days left when it is at or below `warn_days`; `clu-doctor` reports the token only when it runs with the dep-updater unit's mounts and environment.
+Never paste the token into a chat, issue, log, argument list or environment variable. On the host, read it without echo and encrypt it straight into the credential file: `read -rs T && printf '%s' "$T" | systemd-creds encrypt --user --name=clu-pr-approver-token - /var/lib/repository-helpers/creds/clu-pr-approver-token.cred; unset T`. Then rerun `setup-clu-podman --config FILE` once. The next dep-updater run prints the login's days left when it is at or below `warn_days`; `clu-doctor` reports the token only when it runs with the dep-updater unit's mounts and environment.
 
 ### Renew, and what expiry looks like
 
