@@ -109,7 +109,7 @@ param alertExcludeJobs array = []
 param budgetMonthlyAmount int = 0
 @description('Addresses (at most 5) that Cost Management emails when the actual cost passes 80% and 100% of the budget, or the forecast passes 100%. Empty creates no budget.')
 param budgetEmails array = []
-@description('First day of the month the budget starts in (yyyy-MM-01). Leave it out to start in the month of the deployment.')
+@description('First day of the month the budget starts in (yyyy-MM-01). Leave it out to start in the month of the deployment, then pin it to that month: a redeploy in a later month would otherwise send a new start date for the same budget, which Azure may refuse.')
 param budgetStartDate string = utcNow('yyyy-MM-01')
 
 var suffix = uniqueString(resourceGroup().id)
