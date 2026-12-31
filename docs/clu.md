@@ -253,17 +253,21 @@ An App cannot be a code owner, so every dep-updater pull request waits for a per
 
 Configure it on the `dep-updater` job: `"approver": {"login": "<reviewer>", "token": {"source": "systemd-creds", "name": "clu-pr-approver-token", "file": "/var/lib/repository-helpers/creds/clu-pr-approver-token.cred"}, "warn_days": 14}`. Podman target only for now.
 
+### What the token can do
+
+The token is a mounted file that only `scripts/lib/pr-approve` reads, and the job's environment holds its path, never its value. The file is still readable by the job's own user, so dependency code that dep-updater runs (install scripts, `build.rs`) could read it, and whoever holds it can approve pull requests in the repositories it reaches. Keep it to one permission and the in-scope repositories, prefer a dedicated reviewer account, and renew it before it expires.
+
 ### Mint the token
 
 The reviewer account needs write access on the in-scope repositories and a CODEOWNERS entry. Sign in as that account and open the pre-filled form (the repositories cannot be pre-filled and you still click Generate token): `https://github.com/settings/personal-access-tokens/new?name=clu-approver&description=clu+dep-updater+approver&target_name=<org>&expires_in=30&pull_requests=write`. Choose "Only select repositories" and pick the in-scope ones, keep Pull requests: Read and write as the only permission, and use the shortest expiry the org allows. If the org requires approval of fine-grained tokens, the token stays pending until an owner approves it.
 
 ### Store it on the podman host
 
-Never paste the token into a chat, issue, log, argument list or environment variable. On the host, read it without echo and encrypt it straight into the credential file: `read -rs T && printf '%s' "$T" | systemd-creds encrypt --user --name=clu-pr-approver-token - /var/lib/repository-helpers/creds/clu-pr-approver-token.cred; unset T`. Then rerun `setup-clu-podman --config FILE` once. The next dep-updater run prints the login's days left when it is at or below `warn_days`; `clu-doctor` reports the token only when it runs with the dep-updater unit's mounts and environment.
+Never paste the token into a chat, issue, log, argument list or environment variable. On the host, read it without echo and encrypt it straight into the credential file: `read -rs T && printf '%s' "$T" | systemd-creds encrypt --user --name=clu-pr-approver-token - /var/lib/repository-helpers/creds/clu-pr-approver-token.cred; unset T`. Then rerun `setup-clu-podman --config FILE` once. The expiry email is the dependable signal: the batch run checks the token on every run. A run that approves a PR also prints `NOTE: APPROVER_TOKEN_EXPIRES`, and `clu-doctor` reports the token only when it runs with the dep-updater unit's mounts and environment.
 
 ### Renew, and what expiry looks like
 
-Mint a new token the same way, re-create the credential (the next run loads it at unit start), run `clu-doctor`, then revoke the old token in GitHub. The run prints `NOTE: APPROVER_TOKEN_EXPIRES days=N` at or below `warn_days`, and `dep-updater-batch-run` emails once at `warn_days`, once at 7 days and daily from 3 days; an expired or rejected token (`ERROR: APPROVER_TOKEN_INVALID`, a `clu-doctor` FAIL) mails at once and then daily. Meanwhile PRs simply wait for the owner and nothing is lost. The email never contains the token.
+Mint a new token the same way, re-create the credential (the next run loads it at unit start), run `clu-doctor`, then revoke the old token in GitHub. A run that approves a PR prints `NOTE: APPROVER_TOKEN_EXPIRES days=N` at or below `warn_days`, and `dep-updater-batch-run` checks the token on every run and emails once at `warn_days`, once at 7 days and daily from 3 days; an expired or rejected token (`ERROR: APPROVER_TOKEN_INVALID`, a `clu-doctor` FAIL) mails at once and then daily. A token file that is missing or empty, or a token for another login, is mailed the same way as an expired one. Meanwhile PRs simply wait for the owner and nothing is lost. The email never contains the token.
 
 ## Rotation
 
