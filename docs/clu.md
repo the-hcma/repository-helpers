@@ -241,7 +241,7 @@ The report email is the only signal a job gives, and it cannot report its own fa
 
 An App cannot be a code owner, so every dep-updater pull request waits for a person. dep-updater now stops waiting once a PR is green and armed (`NOTE: AWAITING_OWNER_REVIEW`, listed under "Waiting for approval" in the report, never a failure). With an `approver` configured it also approves the PR itself, as a separate reviewer account that CODEOWNERS names (repository-helpers#1156). The merge still goes through the merge queue.
 
-Configure it on the `dep-updater` job: `"approver": {"login": "<reviewer>", "token": {"source": "systemd-creds", "name": "approver-token", "file": "/var/lib/repository-helpers/creds/approver-token.cred"}, "warn_days": 14}`. Podman target only for now.
+Configure it on the `dep-updater` job: `"approver": {"login": "<reviewer>", "token": {"source": "systemd-creds", "name": "clu-pr-approver-token", "file": "/var/lib/repository-helpers/creds/clu-pr-approver-token.cred"}, "warn_days": 14}`. Podman target only for now.
 
 ### Mint the token
 
@@ -249,7 +249,7 @@ The reviewer account needs write access on the in-scope repositories and a CODEO
 
 ### Store it on the podman host
 
-Never paste the token into a chat, issue, log, argument list or environment variable. On the host, read it without echo and encrypt it straight into the credential file: `read -rs T && printf '%s' "$T" | sudo systemd-creds encrypt --name=approver-token - /var/lib/repository-helpers/creds/approver-token.cred; unset T`. Then rerun `setup-clu-podman --config FILE` once, and `clu-doctor` shows the login and the days left.
+Never paste the token into a chat, issue, log, argument list or environment variable. On the host, read it without echo and encrypt it straight into the credential file: `read -rs T && printf '%s' "$T" | sudo systemd-creds encrypt --user --name=clu-pr-approver-token - /var/lib/repository-helpers/creds/clu-pr-approver-token.cred; unset T`. Then rerun `setup-clu-podman --config FILE` once. The next dep-updater run prints the login's days left when it is at or below `warn_days`; `clu-doctor` reports the token only when it runs with the dep-updater unit's mounts and environment.
 
 ### Renew, and what expiry looks like
 
