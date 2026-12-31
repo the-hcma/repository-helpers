@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Tests for the approver token's expiry mail (approver_expiry_mail in dep-updater-batch-run) and the clu-doctor probe
+# (#1156). The mail function is extracted and run against stubs: the state is recorded only after a successful send,
+# the subject carries the band, and a failed send is reported and does not abort. Hermetic: no network, no mail.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+batch_run="${script_dir}/../scripts/dep-updater-batch-run"
+doctor="${script_dir}/../scripts/clu-doctor"
+work_dir="$(mktemp -d)"
+readonly batch_run doctor work_dir
+trap 'rm -rf "${work_dir}"' EXIT
+
+fn() { awk -v n="$1" '$0 == n "() {" { p = 1 } p { print } p && $0 == "}" { exit }' "$2"; }
+
+# mail_run <notify output> <send exit> -> what the function printed, then the recorded calls.
+mail_run() {
+  : >"${work_dir}/calls"
+  {
+    printf '%s\n' 'set -uo pipefail' "HOME=${work_dir}/home" 'repo_dir=/repo' 'subject_prefix="[b]"' 'batch_from_header=from'
+    printf 'notify_out=%q\nsend_rc=%q\ncalls=%q\n' "$1" "$2" "${work_dir}/calls"
+    cat <<'STUBS'
+export CLU_APPROVER_TOKEN_FILE=/x CLU_APPROVER_LOGIN=reviewer DEP_UPDATER_REPORT_TO=to DEP_UPDATER_REPORT_FROM=fr
+runner_exec_stdout() { while [[ "$1" != -- ]]; do shift; done; shift; "$@"; }
+python3() {
+  case "$3" in
+    notify) printf '%s\n' "$notify_out" ;;
+    notified) printf 'notified %s\n' "$*" >>"$calls" ;;
+  esac
+}
+repo_helpers_email_write_multipart() { printf 'SUBJECT=%s\n' "$4" >>"$calls"; printf 'mail body'; }
+repo_helpers_smtp_send() { cat >/dev/null; return "$send_rc"; }
+STUBS
+    fn approver_expiry_mail "$batch_run"
+    printf '%s\n' 'approver_expiry_mail; echo "rc=$?"'
+  } >"${work_dir}/mail.sh"
+  bash "${work_dir}/mail.sh" 2>&1
+  cat "${work_dir}/calls"
+}
+
+printf '\n=== expiry mail ===\n'
+out="$(mail_run $'BAND 7\nGENERATION 2027-01-05\nbody' 0)"
+assert_contains "the subject carries the band" "$out" "SUBJECT=[b] approver token expiry (7)"
+assert_contains "the band is recorded after a successful send" "$out" "--band 7"
+out="$(mail_run $'BAND 7\nGENERATION 2027-01-05\nbody' 1)"
+assert_contains "a failed send is reported" "$out" "ERROR: APPROVER_EXPIRY_MAIL_FAILED band=7"
+assert_not_contains "a failed send records nothing, so the next run retries" "$out" "notified"
+assert_contains "a failed send does not abort" "$out" "rc=0"
+
+printf '\n=== clu-doctor approver probe ===\n'
+probe_run() {
+  {
+    printf '%s\n' 'set -uo pipefail' "script_dir=${script_dir}/../scripts" 'failures=0'
+    printf 'stub_rc=%q\n' "$1"
+    cat <<'STUBS'
+runner_exec_stdout() { while [[ "$1" != -- ]]; do shift; done; shift; "$@"; }
+python3() { if (( stub_rc == 0 )); then echo 'NOTE: APPROVER_TOKEN_OK login=reviewer days=200'; else echo 'ERROR: APPROVER_TOKEN_INVALID reason=http=401'; fi; return "$stub_rc"; }
+STUBS
+    fn approver_probe "$doctor"
+    # shellcheck disable=SC2016  # the script text is written to a file and expanded there, not here
+    printf '%s\n' 'approver_probe; echo "failures=$failures"'
+  } >"${work_dir}/probe.sh"
+  CLU_APPROVER_TOKEN_FILE="${2:-}" CLU_APPROVER_LOGIN="${3:-}" bash "${work_dir}/probe.sh" 2>&1
+}
+out="$(probe_run 0 /x reviewer)"
+assert_contains "a working token is a PASS" "$out" "PASS  approver token"
+assert_contains "a working token does not fail the doctor" "$out" "failures=0"
+out="$(probe_run 1 /x reviewer)"
+assert_contains "a rejected token is a FAIL" "$out" "FAIL  approver token"
+assert_contains "a rejected token counts as a failure" "$out" "failures=1"
+out="$(probe_run 0 "" reviewer)"
+assert_contains "a login with no token file says the token is not visible here" "$out" "token is mounted on the dep-updater unit only"
+assert_contains "that does not fail the doctor" "$out" "failures=0"
+out="$(probe_run 0 "" "")"
+assert_contains "no approver configured is an INFO" "$out" "INFO  approver token"
+assert_contains "no approver does not fail the doctor" "$out" "failures=0"
+
+test_summary

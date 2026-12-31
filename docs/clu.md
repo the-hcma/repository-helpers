@@ -240,6 +240,38 @@ The report email is the only signal a job gives, and it cannot report its own fa
 - **Log ingestion delay.** The rule reads logs, so an alert can arrive a few minutes after the failure. The 15 minute window is wider than the 5 minute step so a row that is ingested late is still seen, and the rule is stateful (`autoMitigate: true`): each failed execution fires one alert, which stays fired while its row is inside the window, so the overlapping evaluations do not email again. The alert resolves about 15 minutes later and Azure Monitor sends a second, "resolved" email for it, so expect two emails per failure.
 - **Not yet proven on a live instance.** The template compiles and the failed-execution query matches what the first instance logged, but nobody has seen an alert email arrive, and the missed-run query has not been run against a real workspace. The last box of the alerting group in #1157 is to fail a job on purpose on a throwaway copy and watch it arrive.
 
+## Which organizations can have the audit-log digest
+
+The org audit-log REST API exists only for organizations on GitHub Enterprise Cloud. On a free or team plan it answers 404 to every token, whatever its scopes, so `audit-log-digest` has nothing to read there: set `jobs.audit-log-digest.enabled` to `false` in that instance's configuration instead of leaving it to report `AUDIT_LOG_NOT_CONFIGURED` every day. `gh api orgs/<org> --jq .plan.name` shows the plan.
+
+Where the audit log exists (an Enterprise Cloud organization, for example one in a separate GitHub enterprise), the digest needs an org owner's token: a classic token with the `read:audit_log` scope, or a fine-grained token with the organization permission Administration: read (GitHub's audit-log API accepts either). The account must be an owner of the org, and the token must be authorized for SSO when the org enforces it.
+
+### One account, two tokens
+
+When one account owns both the approver token and the audit-log token, keep them as two tokens, each in its own credential: the approver token has one permission (Pull requests: read and write) and only reaches the dep-updater unit, the audit-log token has `read:audit_log` and only reaches the digest unit. Never reuse one token for both, because a token that can read the audit log and approve pull requests turns a leak of either job into both. Each has its own expiry, so renew them separately. The approver's expiry is mailed for you; the audit-log token is not yet.
+
+## Approver token
+
+An App cannot be a code owner, so every dep-updater pull request waits for a person. With the default `--merge-via gh`, dep-updater now stops waiting once a PR is green and armed (`NOTE: AWAITING_OWNER_REVIEW`, listed under "Waiting for approval" in the report, never a failure). With an `approver` configured it also approves the PR itself, as a separate reviewer account that CODEOWNERS names (repository-helpers#1156). The merge still goes through the merge queue.
+
+Configure it on the `dep-updater` job: `"approver": {"login": "<reviewer>", "token": {"source": "systemd-creds", "name": "clu-pr-approver-token", "file": "/var/lib/repository-helpers/creds/clu-pr-approver-token.cred"}, "warn_days": 14}`. Podman target only for now.
+
+### What the token can do
+
+The token is a mounted file that only `scripts/lib/pr-approve` reads, and the job's environment holds its path, never its value. The file is still readable by the job's own user, so dependency code that dep-updater runs (install scripts, `build.rs`) could read it, and whoever holds it can approve pull requests in the repositories it reaches. Keep it to one permission and the in-scope repositories, prefer a dedicated reviewer account, and renew it before it expires.
+
+### Mint the token
+
+The reviewer account needs write access on the in-scope repositories and a CODEOWNERS entry. Sign in as that account and open the pre-filled form (the repositories cannot be pre-filled and you still click Generate token): `https://github.com/settings/personal-access-tokens/new?name=clu-approver&description=clu+dep-updater+approver&target_name=<org>&expires_in=30&pull_requests=write`. Choose "Only select repositories" and pick the in-scope ones, keep Pull requests: Read and write as the only permission, and use the shortest expiry the org allows. If the org requires approval of fine-grained tokens, the token stays pending until an owner approves it.
+
+### Store it on the podman host
+
+Never paste the token into a chat, issue, log, argument list or environment variable. On the host, read it without echo and encrypt it straight into the credential file: `read -rs T && printf '%s' "$T" | systemd-creds encrypt --user --name=clu-pr-approver-token - /var/lib/repository-helpers/creds/clu-pr-approver-token.cred; unset T`. Then rerun `setup-clu-podman --config FILE` once. A plain `clu-doctor` run does not see the token (it is mounted on the dep-updater unit only) and says so. The expiry email is the dependable signal: the batch run checks the token on every run. A run that approves a PR also prints `NOTE: APPROVER_TOKEN_EXPIRES`, and `clu-doctor` reports the token only when it runs with the dep-updater unit's mounts and environment.
+
+### Renew, and what expiry looks like
+
+Mint a new token the same way, re-create the credential (the next run loads it at unit start), then confirm it with a one-off check that reads it the way the unit does: `systemd-creds decrypt --user --name=clu-pr-approver-token FILE - | python3 -I scripts/lib/pr-approve check --login LOGIN --token-file /dev/stdin` (it prints the login and the days left, and never the token), and only then revoke the old token in GitHub. A run that approves a PR prints `NOTE: APPROVER_TOKEN_EXPIRES days=N` at or below `warn_days`, and `dep-updater-batch-run` checks the token on every run and emails once at `warn_days`, once at 7 days and daily from 3 days; an expired or rejected token (`ERROR: APPROVER_TOKEN_INVALID`, a `clu-doctor` FAIL) mails at once and then daily. A token file that is missing or empty, or a token for another login, is mailed the same way as an expired one. Meanwhile PRs simply wait for the owner and nothing is lost. The email never contains the token.
+
 ## Rotation
 
 Both hosts rotate the same way (GitHub Apps hold two keys at once): generate a new key in the App settings, put it where the job reads it (replace the file on the podman host atomically, or `put-secret` a new version in Key Vault), run `doctor`, then run each job that reads a key once (`clu-azure-deploy start` and `runs` in Azure, `systemctl --user start` on a podman host) and confirm it finished successfully. Delete the old key only after that: `doctor` exercises the `github-repo-lint` path only, and in Azure it reports that the run started, not that it finished. No image rebuild or restart is involved. See [github-app-auth.md](./github-app-auth.md#rotation).

@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""Approve a dep-updater pull request as a separate reviewer identity, and report when its token expires.
+
+Usage:
+  pr-approve approve --repo OWNER/NAME --pr N --head SHA --login LOGIN --token-file FILE [--warn-days N]
+  pr-approve check --login LOGIN --token-file FILE [--warn-days N]
+  pr-approve notify --login LOGIN --token-file FILE --state-file FILE --target NAME [--warn-days N] [--today YYYY-MM-DD]
+  pr-approve notified --state-file FILE --band BAND [--generation STAMP] [--today YYYY-MM-DD]
+
+The token is read from FILE, sent only in an Authorization header and never printed, exported or put in argv. Output is
+`NOTE:` and `ERROR:` lines only. `approve` gives one review (event APPROVE, pinned to --head) after checking that the
+token belongs to --login, that --login is not the PR author, that the PR head still is --head and that the login has not
+approved that head already. The approval POST is never retried; the read calls are, a bounded number of times.
+`notify` decides whether an expiry email is due (bands: the warn threshold, 7 days, then daily from 3 days, and an
+expired or rejected token at once and then daily; each band once, remembered in --state-file) and, when it is, prints
+`BAND <name>` then the message body on stdout (exit 0); exit 3 means nothing is due. The caller sends the mail and then
+runs `notified`, so a failed send is retried at the next run. The message never contains the token.
+`check` only verifies the token and prints its remaining lifetime. A rejected token (401) is `ERROR: APPROVER_TOKEN_INVALID`
+and exit 0 for `approve` (the PR falls back to awaiting its owner), exit 1 for `check`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime
+import email.utils
+import http.client
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+GITHUB_API_ROOT = "https://api.github.com"
+HTTP_TIMEOUT_SECONDS = 25
+HTTP_READ_TRIES = 3
+DAY_SECONDS = 24 * 60 * 60
+REVIEWS_PER_PAGE = 100
+REVIEW_PAGES_MAX = 10
+_REPO_SLUG = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_COMMIT_ID = re.compile(r"^[0-9a-f]{40}$")
+_ACCOUNT_LOGIN = re.compile(r"^[A-Za-z0-9-]+(\[bot\])?$")
+EXPIRY_HEADER = "github-authentication-token-expiration"
+
+
+class _NoCredentialRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: a request carries a credential."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoCredentialRedirect)
+
+
+class _Transient(Exception):
+    """A failure worth another try on a read."""
+
+
+class Invalid(Exception):
+    """The token was rejected (HTTP 401)."""
+
+
+class Failure(Exception):
+    """Any other failure, already phrased for one ERROR line."""
+
+
+# The expiry GitHub reported for the token last checked: a non-secret stamp of the token generation, so a replacement
+# token starts its own notification cycle even when its warning band equals the old token's.
+_last_expiry = ""
+
+
+def read_token(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            token = handle.read().strip()
+    except (OSError, UnicodeError) as exc:
+        raise Failure(f"APPROVER_TOKEN_UNREADABLE reason={exc.__class__.__name__}") from exc
+    if not token:
+        raise Failure("APPROVER_TOKEN_UNREADABLE reason=empty")
+    return token
+
+
+def _send(token: str, method: str, path: str, data: bytes | None) -> tuple[Any, Any]:
+    """One HTTP exchange. Raises Invalid on 401, Failure (non-retryable) on a client error, OSError-ish otherwise."""
+    req = urllib.request.Request(GITHUB_API_ROOT + path, data=data, method=method)  # nosec B310 - fixed https host
+    req.add_header("Authorization", "Bearer " + token)
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("X-GitHub-Api-Version", "2022-11-28")
+    req.add_header("User-Agent", "clu-pr-approve")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    route = path.split("?")[0]
+    try:
+        with _NO_REDIRECT_OPENER.open(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:  # nosec B310 - fixed https host
+            raw = resp.read()
+            return (json.loads(raw) if raw else None), resp.headers
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            raise Invalid(f"http=401 path={route}") from exc
+        if exc.code not in (408, 429) and exc.code < 500:
+            raise Failure(f"APPROVER_REQUEST_FAILED http={exc.code} path={route}") from exc
+        raise _Transient(f"http={exc.code}") from exc
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+        raise _Transient(exc.__class__.__name__) from exc
+
+
+def request(token: str, method: str, path: str, body: dict[str, Any] | None, retry: bool) -> tuple[Any, Any]:
+    """Return (decoded JSON, headers). Retries only transient read failures; 401 raises Invalid."""
+    data = json.dumps(body).encode() if body is not None else None
+    tries = HTTP_READ_TRIES if retry else 1
+    last = "unknown"
+    for attempt in range(tries):
+        try:
+            return _send(token, method, path, data)
+        except _Transient as exc:
+            last = str(exc)
+        if attempt + 1 < tries:
+            time.sleep(2.0 * (attempt + 1))
+    raise Failure(f"APPROVER_REQUEST_FAILED reason={last} path={path.split('?')[0]}")
+
+
+def days_left(headers: Any, now: datetime.datetime) -> int | None:
+    """Whole days until the token expires, from GitHub's expiry header; None when it has none."""
+    value = headers.get(EXPIRY_HEADER)
+    if not value:
+        return None
+    try:
+        # "2026-12-30 18:00:00 UTC" (documented form); fall back to an RFC 2822 date.
+        text = value.strip().removesuffix(" UTC")
+        try:
+            expires = datetime.datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+        except ValueError:
+            try:
+                # "2026-12-30 10:00:00 -0800" (GitHub also sends a numeric offset).
+                expires = datetime.datetime.strptime(value.strip(), "%Y-%m-%d %H:%M:%S %z")
+            except ValueError:
+                expires = email.utils.parsedate_to_datetime(value)
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError):
+        return None
+    return int((expires - now).total_seconds() // DAY_SECONDS)
+
+
+def who_am_i(token: str, login: str, warn_days: int) -> int | None:
+    """Verify the token belongs to `login`; print the expiry note. Returns the days left, if known."""
+    global _last_expiry
+    user, headers = request(token, "GET", "/user", None, True)
+    actual = (user or {}).get("login", "")
+    if actual.lower() != login.lower():
+        raise Failure(f"APPROVER_LOGIN_MISMATCH expected={login} actual={actual or 'unknown'}")
+    _last_expiry = (headers.get(EXPIRY_HEADER) or "").strip()
+    return days_left(headers, datetime.datetime.now(datetime.timezone.utc))
+
+
+def expiry_note(left: int | None, login: str, warn_days: int) -> None:
+    """The one-line warning (stdout) for approve and check; notify keeps its stdout for the email."""
+    if left is not None and left <= warn_days:
+        print(f"NOTE: APPROVER_TOKEN_EXPIRES days={left} login={login}")
+
+
+def _review_on_head(token: str, args: argparse.Namespace, state: str) -> bool:
+    """Whether this login has a review in `state` on the head, reading every page of the reviews."""
+    for page in range(1, REVIEW_PAGES_MAX + 1):
+        path = f"/repos/{args.repo}/pulls/{args.pr}/reviews?per_page={REVIEWS_PER_PAGE}&page={page}"
+        reviews, _ = request(token, "GET", path, None, True)
+        for review in reviews or []:
+            same = ((review.get("user") or {}).get("login", "")).lower() == args.login.lower()
+            if same and review.get("state") == state and review.get("commit_id") == args.head:
+                return True
+        if len(reviews or []) < REVIEWS_PER_PAGE:
+            return False
+    raise Failure(f"APPROVER_REVIEWS_TOO_MANY pr=#{args.pr} repo={args.repo}")
+
+
+def _is_dep_update(pull: Any, repo: str) -> bool:
+    """Only the job's own dependency PRs: a bot author, a dep-updates/* branch and a head in this repository (no fork)."""
+    head = (pull or {}).get("head") or {}
+    return (
+        ((pull or {}).get("user") or {}).get("type") == "Bot"
+        and str(head.get("ref", "")).startswith("dep-updates/")
+        and str((head.get("repo") or {}).get("full_name", "")).lower() == repo.lower()
+    )
+
+
+def _refusal(pull: Any, args: argparse.Namespace) -> str | None:
+    """The ERROR line that stops an approval, or None when the PR may be approved."""
+    author = ((pull or {}).get("user") or {}).get("login", "")
+    if author.lower() in (args.login.lower(), args.login.lower() + "[bot]"):
+        return f"ERROR: APPROVER_IS_AUTHOR pr=#{args.pr} repo={args.repo} login={args.login}"
+    if not _is_dep_update(pull, args.repo):
+        return f"ERROR: APPROVER_NOT_A_DEP_UPDATE pr=#{args.pr} repo={args.repo} author={author}"
+    head = ((pull or {}).get("head") or {}).get("sha", "")
+    if head != args.head:
+        return f"ERROR: APPROVER_HEAD_CHANGED pr=#{args.pr} repo={args.repo} expected={args.head} actual={head}"
+    return None
+
+
+def approve(args: argparse.Namespace) -> int:
+    try:
+        token = read_token(args.token_file)
+        expiry_note(who_am_i(token, args.login, args.warn_days), args.login, args.warn_days)
+        pull, _ = request(token, "GET", f"/repos/{args.repo}/pulls/{args.pr}", None, True)
+        refusal = _refusal(pull, args)
+        if refusal:
+            print(refusal)
+            return 1
+        if _review_on_head(token, args, "APPROVED"):
+            print(f"NOTE: APPROVER_ALREADY_APPROVED pr=#{args.pr} repo={args.repo} head={args.head}")
+            return 0
+        if _review_on_head(token, args, "DISMISSED"):
+            # The owner dismissed the approval of this head: it stays decided, nothing is posted again.
+            print(f"NOTE: APPROVER_APPROVAL_DISMISSED pr=#{args.pr} repo={args.repo} head={args.head}")
+            return 0
+        body = {"commit_id": args.head, "event": "APPROVE", "body": "Approved by dep-updater: dependency update, checks green."}
+        request(token, "POST", f"/repos/{args.repo}/pulls/{args.pr}/reviews", body, False)
+    except Invalid as exc:
+        print(f"ERROR: APPROVER_TOKEN_INVALID reason={exc}")
+        return 0
+    except Failure as exc:
+        print(f"ERROR: {exc}")
+        return 1
+    print(f"NOTE: APPROVER_APPROVED pr=#{args.pr} repo={args.repo} head={args.head} login={args.login}")
+    return 0
+
+
+def check(args: argparse.Namespace) -> int:
+    try:
+        token = read_token(args.token_file)
+        left = who_am_i(token, args.login, args.warn_days)
+        expiry_note(left, args.login, args.warn_days)
+    except Invalid as exc:
+        print(f"ERROR: APPROVER_TOKEN_INVALID reason={exc}")
+        return 1
+    except Failure as exc:
+        print(f"ERROR: {exc}")
+        return 1
+    print(f"NOTE: APPROVER_TOKEN_OK login={args.login} days={'unknown' if left is None else left}")
+    return 0
+
+
+def _band(left: int | None, invalid: bool, warn_days: int) -> str:
+    if invalid or (left is not None and left < 0):
+        return "expired"
+    if left is None:
+        return "none"
+    if left > warn_days:
+        return "none"
+    if left <= 3:
+        return "daily"
+    return "7" if left <= 7 and warn_days > 7 else str(warn_days)
+
+
+def _load_state(path: str) -> dict[str, str]:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return {k: str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _today(args: argparse.Namespace) -> str:
+    return args.today or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def _email_lines(args: argparse.Namespace, left: int | None, band: str) -> list[str]:
+    """The body of the expiry email: what happened, what it means and every step to renew. Never the token."""
+    status = "has expired or was rejected" if band == "expired" else f"expires in {left} day(s)"
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return [
+        f"The clu approver token for {args.login} on {args.target} {status}.",
+        f"Checked {now:%Y-%m-%d %H:%M} UTC. The exact expiry is shown in GitHub under Settings, Developer settings, Personal access tokens.",
+        "Until it is renewed, dep-updater pull requests wait for their code owner to approve them; nothing is lost.",
+        "",
+        "To renew:",
+        f"1. Signed in as {args.login}, open https://github.com/settings/personal-access-tokens/new and create a fine-grained token:",
+        "   resource owner = the organization, only the repositories in clu's scope, and one permission: Pull requests, read and write.",
+        "   Use the shortest expiry the organization allows. If the organization approves tokens, wait for that approval.",
+        "2. On the host, replace the credential without echoing the token (never paste it anywhere):",
+        "   read -rs T && printf '%s' \"$T\" | systemd-creds encrypt --user --name=<credential name> - <credential file>; unset T",
+        "   (the credential name and file are the ones in the approver block of the clu configuration).",
+        "3. The next dep-updater run loads it at unit start; no reinstall is needed, and the expiry emails stop once the new token is seen.",
+        "4. Revoke the old token in GitHub.",
+        "Full runbook: the 'Approver token' section of docs/clu.md in repository-helpers.",
+    ]
+
+
+def notify(args: argparse.Namespace) -> int:
+    global _last_expiry
+    invalid = False
+    left: int | None = None
+    _last_expiry = ""
+    try:
+        left = who_am_i(read_token(args.token_file), args.login, args.warn_days)
+    except Invalid:
+        invalid = True
+    except Failure as exc:
+        # A credential that is missing, empty or for another login is as broken as an expired one: mail it.
+        if not str(exc).startswith(("APPROVER_TOKEN_UNREADABLE", "APPROVER_LOGIN_MISMATCH")):
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        invalid = True
+    band = _band(left, invalid, args.warn_days)
+    if band == "none":
+        # A renewed token starts over: forget the bands already mailed, so the next expiry warns again.
+        with contextlib.suppress(OSError):
+            os.unlink(args.state_file)
+        return 3
+    state = _load_state(args.state_file)
+    repeating = band in ("daily", "expired")
+    generation = _last_expiry or "unknown"
+    if (
+        state.get("band") == band
+        and state.get("generation", "unknown") == generation
+        and (not repeating or state.get("date") == _today(args))
+    ):
+        return 3
+    print(f"BAND {band}")
+    print(f"GENERATION {generation}")
+    for line in _email_lines(args, left, band):
+        print(line)
+    return 0
+
+
+def notified(args: argparse.Namespace) -> int:
+    body = json.dumps({"band": args.band, "date": _today(args), "generation": args.generation})
+    try:
+        with open(args.state_file, "w", encoding="utf-8") as handle:
+            handle.write(body)
+    except OSError as exc:
+        print(f"ERROR: APPROVER_STATE_UNWRITABLE reason={exc.__class__.__name__}")
+        return 1
+    return 0
+
+
+def parse(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="pr-approve", description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    n = sub.add_parser("notified")
+    n.add_argument("--state-file", required=True)
+    n.add_argument("--generation", default="unknown")
+    n.add_argument("--band", required=True)
+    n.add_argument("--today")
+    for name in ("approve", "check", "notify"):
+        p = sub.add_parser(name)
+        p.add_argument("--login", required=True)
+        p.add_argument("--token-file", required=True)
+        p.add_argument("--warn-days", type=int, default=14)
+        if name == "notify":
+            p.add_argument("--state-file", required=True)
+            p.add_argument("--target", required=True)
+            p.add_argument("--today")
+        if name == "approve":
+            p.add_argument("--repo", required=True)
+            p.add_argument("--pr", required=True, type=int)
+            p.add_argument("--head", required=True)
+    args = parser.parse_args(argv)
+    if getattr(args, "login", None) and not _ACCOUNT_LOGIN.match(args.login):
+        parser.error("invalid --login")
+    if args.command == "approve" and not (_REPO_SLUG.match(args.repo) and _COMMIT_ID.match(args.head)):
+        parser.error("invalid --repo or --head")
+    return args
+
+
+def main(argv: list[str]) -> int:
+    args = parse(argv)
+    handlers = {"approve": approve, "check": check, "notify": notify, "notified": notified}
+    return handlers[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

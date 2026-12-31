@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Tests for dep-updater's awaiting-owner-review state (#1156): a PR that is green and armed but blocked only by the
+# review requirement ends the merge wait as a state (one NOTE line, success), not a WAIT_TIMEOUT failure.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+dep_updater="${script_dir}/../scripts/dep-updater"
+readonly dep_updater
+
+# fn <name>: the function body from the script.
+fn() { awk -v n="$1" '$0 == n "() {" { p = 1 } p { print } p && $0 == "}" { exit }' "$dep_updater"; }
+
+run_state() {
+  local -r view_out="$1"
+  (
+    # shellcheck disable=SC2034  # read by the dep-updater functions evaluated below
+    repo_owner=o repo_name=r
+    # shellcheck disable=SC2034  # read by dep_updater_approve_pr, which returns early with no approver set
+    dep_script_dir=/nonexistent
+    # shellcheck disable=SC2329  # called by the evaluated dep-updater functions
+    log() { printf '%s\n' "$*"; }
+    # shellcheck disable=SC2329  # called by the evaluated dep-updater functions
+    dep_runner_gh_stdout() { printf '%s' "$view_out"; }
+    # shellcheck disable=SC2329  # called by the evaluated dep-updater functions
+    ci_conclusion_for_pr() { printf '%s' "${ci_out:-success}"; }
+    eval "$(fn gh_pr_awaiting_owner_review)"
+    eval "$(fn dep_updater_handle_awaiting_review)"
+    eval "$(fn dep_updater_approve_pr)"
+    if head="$(gh_pr_awaiting_owner_review 5)"; then
+      dep_updater_handle_awaiting_review 5 "$head"
+      echo "awaiting=yes"
+    else
+      echo "awaiting=no"
+    fi
+  )
+}
+
+echo "=== awaiting owner review ==="
+out="$(run_state 'REVIEW_REQUIRED|BLOCKED|abc123|true')"
+assert_contains "a review-blocked PR is awaiting" "$out" "awaiting=yes"
+assert_contains "the note names the PR, repo and head" "$out" "NOTE: AWAITING_OWNER_REVIEW pr=#5 repo=o/r head=abc123"
+out="$(run_state 'APPROVED|CLEAN|abc123|true')"
+assert_contains "an approved PR is not awaiting" "$out" "awaiting=no"
+out="$(ci_out=pending run_state 'REVIEW_REQUIRED|BLOCKED|abc123|true')"
+assert_contains "a review-blocked PR whose CI is not green is not awaiting" "$out" "awaiting=no"
+out="$(run_state 'REVIEW_REQUIRED|BEHIND|abc123|true')"
+assert_contains "a PR blocked by something else is not awaiting" "$out" "awaiting=no"
+out="$(run_state 'REVIEW_REQUIRED|BLOCKED|abc123|false')"
+assert_contains "a PR whose auto-merge is not armed is not awaiting" "$out" "awaiting=no"
+out="$(run_state '')"
+assert_contains "an unreadable state is not awaiting" "$out" "awaiting=no"
+
+echo "=== the approver ==="
+# approve_run <helper output> <ci conclusion> -> the handler's note and its exit status (0 = approved, keep watching).
+approve_run() {
+  local -r helper_text="$1" ci_state="$2"
+  (
+    stub_out="$helper_text"
+    stub_ci="$ci_state"
+    # shellcheck disable=SC2034  # read by the dep-updater functions evaluated below
+    repo_owner=o repo_name=r dep_script_dir=/nonexistent
+    # shellcheck disable=SC2034  # the approver configuration the function reads
+    CLU_APPROVER_TOKEN_FILE=/x CLU_APPROVER_LOGIN=reviewer
+    # shellcheck disable=SC2329  # called by the evaluated dep-updater functions
+    log() { printf '%s\n' "$*"; }
+    # shellcheck disable=SC2329  # called by the evaluated dep-updater functions
+    ci_conclusion_for_pr() { printf '%s' "$stub_ci"; }
+    # shellcheck disable=SC2329  # stands in for the runner that starts the python helper
+    runner_exec_stdout() { while [[ "$1" != -- ]]; do shift; done; shift; "$@"; }
+    # shellcheck disable=SC2329  # stands in for the python helper
+    python3() { printf '%s\n' "$stub_out"; }
+    eval "$(fn dep_updater_handle_awaiting_review)"
+    eval "$(fn dep_updater_approve_pr)"
+    rc=0
+    dep_updater_handle_awaiting_review 5 abc123 || rc=$?
+    echo "rc=${rc}"
+  )
+}
+out="$(approve_run 'NOTE: APPROVER_APPROVED pr=#5' success)"
+assert_contains "an approved head is noted approved=1" "$out" "head=abc123 approved=1"
+assert_contains "an approved PR keeps the merge wait going" "$out" "rc=0"
+out="$(approve_run 'NOTE: APPROVER_ALREADY_APPROVED pr=#5' success)"
+assert_contains "an already approved head keeps the merge wait going" "$out" "rc=0"
+out="$(approve_run 'ERROR: APPROVER_TOKEN_INVALID reason=http=401' success)"
+assert_contains "a rejected token leaves the PR awaiting (approved=0)" "$out" "approved=0"
+assert_contains "a rejected token ends the wait as a state" "$out" "rc=1"
+out="$(approve_run 'NOTE: APPROVER_APPROVED pr=#5' failure)"
+assert_contains "a PR whose CI is not green is never approved" "$out" "approved=0"
+
+echo "=== static: approve once per head ==="
+# shellcheck disable=SC2016  # the literal $awaiting_head must stay unexpanded: it is the source text being asserted
+assert_contains "the loop remembers the head it already tried" "$(fn merge_pr_via_gh_single)" 'approve_tried_head="$awaiting_head"'
+assert_contains "a second poll on the same head ends the wait as a state" "$(fn merge_pr_via_gh_single)" 'reason=approval-not-counted'
+
+echo "=== static: the merge wait uses it ==="
+# shellcheck disable=SC2016  # the literal $pr_num must stay unexpanded: it is the source text being asserted
+assert_contains "the merge loop checks for the awaiting state before timing out" "$(fn merge_pr_via_gh_single)" 'gh_pr_awaiting_owner_review "$pr_num"'
+
+echo "=== the merge loop runs the awaiting state ==="
+loop_dir="$(mktemp -d)"
+trap 'rm -rf "${loop_dir}"' EXIT
+# loop_run <helper output>: runs the real merge_pr_via_gh_single against stubs and prints what it logged.
+loop_run() {
+  printf 0 >"${loop_dir}/clock"
+  {
+    printf '%s\n' 'set -uo pipefail' 'repo_owner=o; repo_name=r; merge_timeout_min=3; no_wait_ci=0; dep_script_dir=/nonexistent'
+    printf 'stub_out=%q\n' "$1"
+    printf 'clock=%q\n' "${loop_dir}/clock"
+    fn merge_pr_via_gh_single
+    fn dep_updater_handle_awaiting_review
+    fn dep_updater_approve_pr
+    cat <<'STUBS'
+log() { printf '%s\n' "$*"; }
+die() { printf 'ERROR: %s\n' "$*"; exit 1; }
+record_first_failure() { :; }
+wait_timeout_error() { printf 'WAIT_TIMEOUT %s\n' "$*"; }
+dep_updater_now_epoch() { cat "$clock"; }
+sleep() { printf '%s' "$(( $(cat "$clock") + $1 ))" >"$clock"; }
+dep_updater_refresh_app_token() { :; }
+ci_conclusion_for_pr() { printf success; }
+ci_rollup_decimal_or() { printf '%s' "$2"; }
+gh_pr_merged_for_number() { printf false; }
+gh_pr_merge_queue_removals() { printf 'none|'; }
+gh_pr_awaiting_owner_review() { printf abc123; }
+dep_runner_gh_stdout() { return 0; }
+runner_exec_stdout() { while [[ "$1" != -- ]]; do shift; done; shift; "$@"; }
+python3() { printf '%s\n' "$stub_out"; }
+CLU_APPROVER_TOKEN_FILE=/x
+CLU_APPROVER_LOGIN=reviewer
+rc=0
+merge_pr_via_gh_single 7 || rc=$?
+echo "rc=$rc"
+STUBS
+  } >"${loop_dir}/run.sh"
+  timeout 30 bash "${loop_dir}/run.sh" 2>&1 || true
+}
+out="$(loop_run 'ERROR: APPROVER_TOKEN_INVALID reason=http=401')"
+assert_contains "an unapproved PR ends the merge wait as a state" "$out" "rc=0"
+assert_not_contains "an unapproved PR is not a timeout" "$out" "WAIT_TIMEOUT"
+out="$(loop_run 'NOTE: APPROVER_APPROVED pr=#7')"
+assert_contains "an approval GitHub does not count ends the wait as a state" "$out" "reason=approval-not-counted"
+assert_not_contains "that is not a timeout either" "$out" "WAIT_TIMEOUT"
+assert_count_equals "the approval is attempted once for the head" "$out" "approved=1" 1
+
+test_summary
