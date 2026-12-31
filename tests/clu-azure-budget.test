@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Tests for the Azure monthly budget (#1157): the `budget` block of clu-config, its Bicep parameters, and the template that
+# turns them into a Cost Management budget. Offline: `az bicep` only compiles the template.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+
+readonly cli="${repo_dir}/scripts/clu-config"
+readonly azure="${repo_dir}/etc/clu/brk-labs.example.json"
+readonly tron="${repo_dir}/etc/clu/the-hcma.example.json"
+readonly template="${repo_dir}/deploy/azure/main.bicep"
+run_cli() { rc=0; out="$(python3 -I "$cli" "$@" 2>&1)" || rc=$?; }
+expect_rc() { if [[ "$rc" -eq "$2" ]]; then pass_case "$1"; else fail_case "$1 (rc=${rc}: ${out})"; fi; }
+assert_eq() { if [[ "$2" == "$3" ]]; then pass_case "$1"; else fail_case "$1 (got ${2}, want ${3})"; fi; }
+
+printf '\n=== clu-config: the budget block ===\n'
+run_cli check "$azure"
+expect_rc 'the Azure sample with a budget is valid' 0
+jq --sort-keys 'del(.budget)' "$azure" >"${tmp}/none.json"
+run_cli check "${tmp}/none.json"
+expect_rc 'a configuration with no budget block is still valid' 0
+jq --sort-keys '.budget.monthly_amount = 0' "$azure" >"${tmp}/zero.json"
+run_cli check "${tmp}/zero.json"
+expect_rc 'a budget of 0 is refused' 1
+jq --sort-keys '.budget.monthly_amount = 12.5' "$azure" >"${tmp}/fraction.json"
+run_cli check "${tmp}/fraction.json"
+expect_rc 'a fractional amount is refused' 1
+jq --sort-keys '.budget.to = []' "$azure" >"${tmp}/empty-to.json"
+run_cli check "${tmp}/empty-to.json"
+expect_rc 'an empty recipient list is refused' 1
+jq --sort-keys '.budget.to = ["a@example.com","b@example.com","c@example.com","d@example.com","e@example.com","f@example.com"]' \
+  "$azure" >"${tmp}/six.json"
+run_cli check "${tmp}/six.json"
+expect_rc 'more than the 5 recipients Cost Management accepts is refused' 1
+jq --sort-keys '.budget.to = ["not-an-address"]' "$azure" >"${tmp}/bad-to.json"
+run_cli check "${tmp}/bad-to.json"
+expect_rc 'a recipient that is not an email address is refused' 1
+jq --sort-keys '.budget.to = ["z@example.com","a@example.com"]' "$azure" >"${tmp}/unsorted.json"
+run_cli check "${tmp}/unsorted.json"
+expect_rc 'an unsorted recipient list is refused' 1
+assert_contains 'the unsorted recipients are named' "$out" '$.budget.to: list is not sorted'
+jq --sort-keys '.budget = {"to": ["ops@example.com"]}' "$azure" >"${tmp}/no-amount.json"
+run_cli check "${tmp}/no-amount.json"
+expect_rc 'a budget with no amount is refused' 1
+jq --sort-keys '.budget = {"monthly_amount": 50}' "$azure" >"${tmp}/no-to.json"
+run_cli check "${tmp}/no-to.json"
+expect_rc 'a budget with no recipients is refused' 1
+jq --sort-keys '.budget.extra = 1' "$azure" >"${tmp}/extra.json"
+run_cli check "${tmp}/extra.json"
+expect_rc 'an unknown budget key is refused' 1
+jq --sort-keys '.budget = {"monthly_amount": 50, "to": ["ops@example.com"]}' "$tron" >"${tmp}/podman-budget.json"
+run_cli check "${tmp}/podman-budget.json"
+expect_rc 'a budget on a podman target is refused' 1
+assert_contains 'the podman refusal says a budget needs Azure' "$out" 'needs an Azure target'
+
+printf '\n=== clu-config bicepparam: the budget parameters ===\n'
+run_cli bicepparam "$azure" --out "${tmp}/with.bicepparam"
+expect_rc 'the Azure sample renders its parameters' 0
+params="$(<"${tmp}/with.bicepparam")"
+assert_contains 'the amount reaches budgetMonthlyAmount' "$params" 'param budgetMonthlyAmount = 50'
+assert_contains 'the recipients reach budgetEmails' "$params" "param budgetEmails = ['ops@example.com']"
+run_cli bicepparam "${tmp}/none.json" --out "${tmp}/without.bicepparam"
+expect_rc 'a configuration with no budget renders its parameters' 0
+assert_not_contains 'no budget block means no amount parameter' "$(<"${tmp}/without.bicepparam")" 'budgetMonthlyAmount'
+assert_not_contains 'no budget block means no recipient parameter' "$(<"${tmp}/without.bicepparam")" 'budgetEmails'
+
+printf '\n=== static: the template creates the budget only when there is an amount and somewhere to send it ===\n'
+bicep="$(<"$template")"
+assert_contains 'the amount defaults to none' "$bicep" 'param budgetMonthlyAmount int = 0'
+assert_contains 'the recipients default to none' "$bicep" 'param budgetEmails array = []'
+assert_contains 'the budget needs an amount and a recipient' "$bicep" \
+  'var budgetOn = budgetMonthlyAmount > 0 && !empty(budgetEmails)'
+assert_contains 'the budget starts in the month of the deployment unless told otherwise' "$bicep" \
+  "param budgetStartDate string = utcNow('yyyy-MM-01')"
+assert_contains 'the budget is monthly' "$bicep" "timeGrain: 'Monthly'"
+
+printf '\n=== az bicep: the template compiles and conditions the budget ===\n'
+if command -v az >/dev/null 2>&1 && az bicep version >/dev/null 2>&1; then
+  rc=0
+  az bicep build --file "$template" --stdout >"${tmp}/main.json" 2>"${tmp}/build.err" || rc=$?
+  expect_rc 'the template compiles' 0
+  count="$(jq '[.resources[] | select(.type == "Microsoft.Consumption/budgets")] | length' "${tmp}/main.json")"
+  assert_eq 'the template has exactly one budget' "$count" '1'
+  cond="$(jq -r '.resources[] | select(.type == "Microsoft.Consumption/budgets") | .condition' "${tmp}/main.json")"
+  assert_eq 'the budget is created only when budgetOn' "$cond" "[variables('budgetOn')]"
+  kinds="$(jq -c '.resources[] | select(.type == "Microsoft.Consumption/budgets") | [.properties.notifications[] | [.threshold, .thresholdType]] | sort' "${tmp}/main.json")"
+  assert_eq 'the notifications are the three the docs promise' "$kinds" '[[80,"Actual"],[100,"Actual"],[100,"Forecasted"]]'
+  mkdir -p "${tmp}/rel"
+  rc=0
+  python3 -I "$cli" bicepparam "$azure" --out "${tmp}/rel/params.bicepparam" --template "$template" >/dev/null || rc=$?
+  expect_rc 'the sample parameters render against the template' 0
+  rc=0
+  (cd "${tmp}/rel" && az bicep build-params --file params.bicepparam --stdout) \
+    >"${tmp}/params.json" 2>"${tmp}/params.err" || rc=$?
+  expect_rc 'the sample parameters compile against the template' 0
+  assert_eq 'the compiled parameters carry the amount' \
+    "$(jq -c '.parametersJson | fromjson | .parameters.budgetMonthlyAmount.value' "${tmp}/params.json")" '50'
+  assert_eq 'the compiled parameters carry the recipients' \
+    "$(jq -c '.parametersJson | fromjson | .parameters.budgetEmails.value' "${tmp}/params.json")" '["ops@example.com"]'
+else
+  printf '[SKIP] az bicep is not installed, so the template was not compiled\n'
+fi
+
+test_summary
