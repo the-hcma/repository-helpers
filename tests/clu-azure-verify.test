@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# Tests for the post-deploy self-test (#1157): `clu-azure-deploy verify` and `apply --verify` start the doctor job, wait for
+# the execution and exit non-zero unless it Succeeded. Offline: az is a stub that replays a scripted list of statuses.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+
+readonly azure="${repo_dir}/etc/clu/brk-labs.example.json"
+mkdir -p "${tmp}/bin"
+cat >"${tmp}/bin/az" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$AZ_LOG"
+case " $* " in
+  *' containerapp job start '*)
+    printf 'clulabs-doctor-x1abc\n'
+    [[ -n "${AZ_START_FAILS:-}" ]] && exit 1
+    ;;
+  *' containerapp job execution show '*)
+    if [[ -n "${AZ_SHOW_FAILS:-}" ]]; then
+      f="$(cat "$AZ_STATE.fails" 2>/dev/null || printf 0)"
+      if [[ "$f" -lt "$AZ_SHOW_FAILS" ]]; then
+        printf '%s\n' "$((f + 1))" >"$AZ_STATE.fails"
+        printf 'AuthorizationFailed: the caller may not read the execution\n' >&2
+        exit 1
+      fi
+    fi
+    n="$(cat "$AZ_STATE" 2>/dev/null || printf 0)"
+    printf '%s\n' "$((n + 1))" >"$AZ_STATE"
+    IFS=, read -r -a seq <<<"$AZ_STATUSES"
+    last=$((${#seq[@]} - 1))
+    printf '%s\n' "${seq[$((n > last ? last : n))]}"
+    ;;
+  *' containerapp job logs show '*) [[ -n "${AZ_NO_LOGS:-}" ]] && exit 1; printf 'PASS  a permission\n' ;;
+  *' group create '*) printf '{}\n' ;;
+esac
+exit 0
+STUB
+chmod +x "${tmp}/bin/az"
+export AZ_LOG="${tmp}/az.log" AZ_STATE="${tmp}/az.state"
+
+mkdir -p "${tmp}/sleepbin"
+cat >"${tmp}/sleepbin/sleep" <<'SLEEP'
+#!/usr/bin/env bash
+printf '%s\n' "$1" >>"$SLEEP_LOG"
+printf '%s\n' "$(($(cat "$CLOCK_FILE" 2>/dev/null || printf 0) + $1))" >"$CLOCK_FILE"
+SLEEP
+cat >"${tmp}/sleepbin/clock" <<'CLOCK'
+#!/usr/bin/env bash
+cat "$CLOCK_FILE" 2>/dev/null || printf 0
+CLOCK
+chmod +x "${tmp}/sleepbin/sleep" "${tmp}/sleepbin/clock"
+export SLEEP_LOG="${tmp}/sleep.log" CLOCK_FILE="${tmp}/clock"
+assert_eq() { if [[ "$2" == "$3" ]]; then pass_case "$1"; else fail_case "$1 (got ${2}, want ${3})"; fi; }
+verify_cli() {
+  local statuses="$1"
+  shift
+  : >"$AZ_LOG"
+  rm -f "$AZ_STATE" "$AZ_STATE.fails"
+  printf 0 >"$CLOCK_FILE"
+  rc=0
+  out="$(AZ_STATUSES="$statuses" CLU_VERIFY_SLEEP="${tmp}/sleepbin/sleep" CLU_VERIFY_CLOCK="${tmp}/sleepbin/clock" CLU_VERIFY_INTERVAL=1 CLU_VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-5}" \
+    PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" "$@" 2>&1)" || rc=$?
+}
+
+printf '\n=== verify: the execution is waited for ===\n'
+verify_cli 'Running,Running,Succeeded' verify -g rg-x --prefix clulabs
+assert_eq 'a doctor execution that ends Succeeded exits 0' "$rc" '0'
+assert_contains 'it says it waited for the execution it started' "$out" 'execution clulabs-doctor-x1abc'
+assert_contains 'it prints the doctor log' "$out" 'PASS  a permission'
+assert_contains 'it ends with a PASS line' "$out" 'doctor clulabs: PASS'
+assert_eq 'it polled until the status changed' "$(grep -c 'execution show' "$AZ_LOG")" '3'
+assert_contains 'it started the doctor job of the prefix' "$(<"$AZ_LOG")" '--name clulabs-doctor'
+
+printf '\n=== verify: a bad ending is a failure ===\n'
+for bad in Failed Stopped Degraded; do
+  verify_cli "Running,${bad}" verify -g rg-x --prefix clulabs
+  assert_eq "an execution that ends ${bad} exits 1" "$rc" '1'
+  assert_contains "the ${bad} ending is named on one ERROR line" "$out" "ERROR: DOCTOR_VERIFY_FAILED execution=clulabs-doctor-x1abc status=${bad}"
+done
+VERIFY_TIMEOUT=0 verify_cli 'Running' verify -g rg-x --prefix clulabs
+assert_eq 'an execution still Running at the limit exits 1' "$rc" '1'
+assert_contains 'the timeout is one machine-parseable line' "$out" 'ERROR: WAIT_TIMEOUT what=doctor-execution execution=clulabs-doctor-x1abc status=Running limit_s=0'
+AZ_NO_LOGS=1 verify_cli 'Succeeded' verify -g rg-x --prefix clulabs
+assert_eq 'a log az no longer serves does not fail a Succeeded execution' "$rc" '0'
+assert_contains 'it points at the Log Analytics workspace instead' "$out" 'clulabs-logs'
+assert_not_contains 'a log that is not served prints no command-failure report' "$out" 'command:   '
+AZ_SHOW_FAILS=2 verify_cli 'Succeeded' verify -g rg-x --prefix clulabs
+assert_eq 'a status poll that fails twice and is retried still ends Succeeded' "$rc" '0'
+assert_not_contains 'a status poll that fails and is retried prints no command-failure report' "$out" 'command:   '
+AZ_SHOW_FAILS=99 VERIFY_TIMEOUT=0 verify_cli 'Succeeded' verify -g rg-x --prefix clulabs
+assert_eq 'an execution show that keeps failing ends in the timeout, not a hang' "$rc" '1'
+assert_contains 'and names the Unknown status' "$out" 'status=Unknown'
+assert_contains 'and shows the error Azure gave on the final poll' "$out" 'AuthorizationFailed: the caller may not read the execution'
+rc=0
+out="$(CLU_VERIFY_TIMEOUT=08 CLU_VERIFY_INTERVAL=09 AZ_STATUSES=Succeeded PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" verify -g rg-x --prefix clulabs 2>&1)" || rc=$?
+assert_eq 'a value with a leading zero is read as decimal, not octal' "$rc" '0'
+rc=0
+out="$(CLU_VERIFY_TIMEOUT=abc PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" verify -g rg-x 2>&1)" || rc=$?
+assert_eq 'a timeout that is not whole seconds is refused' "$rc" '1'
+assert_contains 'the refusal names both variables' "$out" 'CLU_VERIFY_TIMEOUT and CLU_VERIFY_INTERVAL must be whole seconds'
+
+printf '\n=== verify: the wait is bounded ===\n'
+# A stub sleep records what it was asked for and returns at once, so no case here depends on the clock or the host.
+: >"$SLEEP_LOG"
+VERIFY_TIMEOUT=0 verify_cli 'Running' verify -g rg-x --prefix clulabs
+assert_eq 'a Running execution at a limit of 0 ends in the timeout without sleeping' "$(wc -c <"$SLEEP_LOG" | tr -d ' ')" '0'
+rc=0
+rm -f "$AZ_STATE"
+: >"$AZ_LOG"
+: >"$SLEEP_LOG"
+printf 0 >"$CLOCK_FILE"
+out="$(AZ_STATUSES=Running,Succeeded CLU_VERIFY_INTERVAL=30 CLU_VERIFY_TIMEOUT=7 CLU_VERIFY_SLEEP="${tmp}/sleepbin/sleep" CLU_VERIFY_CLOCK="${tmp}/sleepbin/clock" PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" \
+  bash "${repo_dir}/scripts/clu-azure-deploy" verify -g rg-x --prefix clulabs 2>&1)" || rc=$?
+assert_eq 'an interval of 30 with 7 seconds left sleeps exactly 7' "$(head -n1 "$SLEEP_LOG")" '7'
+assert_eq 'and the run still ends in the execution result' "$rc" '0'
+for bad in 0 00; do
+  rc=0
+  out="$(CLU_VERIFY_INTERVAL=$bad PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" verify -g rg-x 2>&1)" || rc=$?
+  assert_eq "an interval of ${bad} is refused" "$rc" '1'
+done
+assert_contains 'the refusal says a short poll would hammer the API' "$out" 'must be at least 1 second'
+rc=0
+out="$(CLU_VERIFY_TIMEOUT=abc AZ_STATUSES=Succeeded PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" what-if --config "$azure" 2>&1)" || rc=$?
+assert_eq 'a bad limit in the environment does not stop a command that never verifies' "$rc" '0'
+
+printf '\n=== verify: a wait that cannot sleep stops ===\n'
+for how in verify 'apply --config'; do
+  : >"$AZ_LOG"
+  rm -f "$AZ_STATE"
+  rc=0
+  if [[ "$how" == verify ]]; then args=(verify -g rg-x --prefix clulabs); else args=(apply --config "$azure" --verify); fi
+  out="$(AZ_STATUSES=Running CLU_VERIFY_SLEEP="${tmp}/no-such-sleep" PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" \
+    bash "${repo_dir}/scripts/clu-azure-deploy" "${args[@]}" 2>&1)" || rc=$?
+  assert_eq "a missing sleep command stops ${how} with exit 1" "$rc" '1'
+  assert_contains "and ${how} prints one VERIFY_SLEEP_FAILED line" "$out" 'ERROR: VERIFY_SLEEP_FAILED command='
+  assert_eq "and ${how} polled the execution once, not in a loop" "$(grep -c 'execution show' "$AZ_LOG")" '1'
+done
+
+printf '\n=== the doctor job fails its execution when a check fails ===\n'
+# The doctor's exit status on a failing probe is exercised with stubs in tests/clu-doctor.test (denied and API-error probes
+# exit non-zero); here only the wiring is checked: the failure block returns 1 and the entrypoint execs the doctor.
+failure_block="$(awk '/failures. -gt 0/{f=1} f{print} f&&/return 1/{exit}' "${repo_dir}/scripts/clu-doctor")"
+assert_contains 'a failed required probe prints CLU_DOCTOR_FAILED and then returns 1' "$failure_block" 'CLU_DOCTOR_FAILED'
+assert_contains 'and that same block ends in return 1' "$failure_block" 'return 1'
+assert_contains 'and the entrypoint execs it, so the container exit status is the doctor result' \
+  "$(<"${repo_dir}/scripts/clu-entrypoint")" "exec \"\${app_dir}/scripts/clu-doctor\""
+
+printf '\n=== verify: a clock that does not give whole seconds stops the wait ===\n'
+printf '#!/usr/bin/env bash\nexit 1\n' >"${tmp}/sleepbin/badclock"
+printf '#!/usr/bin/env bash\nprintf "not-a-number\\n"\n' >"${tmp}/sleepbin/textclock"
+# A clock that answers the first read and then fails (or prints text), to reach the read made inside the wait.
+for mode in fails text; do
+  cat >"${tmp}/sleepbin/laterclock-${mode}" <<LATER
+#!/usr/bin/env bash
+n="\$(cat "${tmp}/laterclock.count" 2>/dev/null || printf 0)"
+printf '%s\n' "\$((n + 1))" >"${tmp}/laterclock.count"
+if [[ "\$n" -eq 0 ]]; then printf '0\n'; exit 0; fi
+if [[ "${mode}" == fails ]]; then exit 1; fi
+printf 'later-text\n'
+LATER
+  chmod +x "${tmp}/sleepbin/laterclock-${mode}"
+done
+chmod +x "${tmp}/sleepbin/badclock" "${tmp}/sleepbin/textclock"
+for kind in badclock textclock; do
+  for how in verify apply; do
+    : >"$AZ_LOG"
+    rm -f "$AZ_STATE"
+    rc=0
+    if [[ "$how" == verify ]]; then args=(verify -g rg-x --prefix clulabs); else args=(apply --config "$azure" --verify); fi
+    out="$(AZ_STATUSES=Running CLU_VERIFY_SLEEP="${tmp}/sleepbin/sleep" CLU_VERIFY_CLOCK="${tmp}/sleepbin/${kind}" \
+      PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" "${args[@]}" 2>&1)" || rc=$?
+    assert_eq "a ${kind} stops ${how} with exit 1" "$rc" '1'
+    assert_contains "and ${kind} under ${how} prints one VERIFY_CLOCK_FAILED line" "$out" 'ERROR: VERIFY_CLOCK_FAILED command='
+  done
+done
+
+for mode in fails text; do
+  for how in verify apply; do
+    : >"$AZ_LOG"
+    rm -f "$AZ_STATE" "${tmp}/laterclock.count"
+    rc=0
+    if [[ "$how" == verify ]]; then args=(verify -g rg-x --prefix clulabs); else args=(apply --config "$azure" --verify); fi
+    out="$(AZ_STATUSES=Running CLU_VERIFY_SLEEP="${tmp}/sleepbin/sleep" CLU_VERIFY_CLOCK="${tmp}/sleepbin/laterclock-${mode}" \
+      PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" "${args[@]}" 2>&1)" || rc=$?
+    assert_eq "a clock that ${mode} after the first read stops ${how} with exit 1" "$rc" '1'
+    assert_contains "and it names the execution it was waiting for under ${how} (${mode})" "$out" 'ERROR: VERIFY_CLOCK_FAILED command='
+    assert_contains "and the mid-wait stop under ${how} (${mode}) carries the execution" "$out" 'execution=clulabs-doctor-x1abc'
+    assert_eq "and ${how} (${mode}) polled the execution once before the clock failed" "$(grep -c 'execution show' "$AZ_LOG")" '1'
+  done
+done
+
+printf '\n=== verify: the limits are range-checked before any arithmetic ===\n'
+for big in 18446744073709551616 9999999999; do
+  : >"$AZ_LOG"
+  rc=0
+  out="$(CLU_VERIFY_TIMEOUT=$big PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" apply --config "$azure" --verify 2>&1)" || rc=$?
+  assert_eq "a limit of ${big} is refused" "$rc" '1'
+  assert_eq "and ${big} is refused before anything is deployed" "$(wc -c <"$AZ_LOG" | tr -d ' ')" '0'
+done
+assert_contains 'the refusal names the 9-digit bound' "$out" 'at most 9 digits'
+for bad in 0 abc; do
+  rc=0
+  out="$(CLU_AZ_TIMEOUT=$bad PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" verify -g rg-x 2>&1)" || rc=$?
+  assert_eq "a CLU_AZ_TIMEOUT of ${bad} is refused when verifying" "$rc" '1'
+done
+assert_contains 'the refusal says why a zero timeout is not allowed' "$out" 'at least 1'
+rc=0
+out="$(CLU_AZ_TIMEOUT=0 PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" what-if --config "$azure" 2>&1)" || rc=$?
+assert_eq 'a CLU_AZ_TIMEOUT of 0 does not stop a command that never verifies' "$rc" '0'
+
+printf '\n=== apply --verify ===\n'
+verify_cli 'Succeeded' apply --config "$azure" --verify
+assert_eq 'apply --verify exits 0 when the doctor succeeds' "$rc" '0'
+assert_contains 'the verification runs after the deployment' "$out" 'doctor clulabs: PASS'
+assert_eq 'the deployment call comes before the doctor start' \
+  "$(grep -n 'group create\|job start' "$AZ_LOG" | cut -d: -f2- | awk '{print $2 $3}' | paste -sd, -)" 'groupcreate,jobstart'
+verify_cli 'Failed' apply --config "$azure" --verify
+assert_eq 'apply --verify exits 1 when the doctor fails, so the deploy is not reported as done' "$rc" '1'
+AZ_START_FAILS=1 verify_cli 'Succeeded' apply --config "$azure" --verify
+assert_eq 'apply --verify fails when the start call names an execution but exits non-zero' "$rc" '1'
+assert_not_contains 'and no doctor PASS is printed for it' "$out" 'PASS'
+verify_cli 'Succeeded' apply --config "$azure"
+assert_eq 'apply without --verify exits 0' "$rc" '0'
+assert_eq 'apply without --verify starts no doctor' "$(grep -c 'job start' "$AZ_LOG")" '0'
+verify_cli 'Succeeded' apply --config "$azure" --bootstrap --verify
+assert_eq '--verify with --bootstrap is refused' "$rc" '1'
+assert_contains 'the refusal says why' "$out" 'the secrets are not in the vault yet'
+assert_eq 'and nothing was deployed' "$(wc -c <"$AZ_LOG" | tr -d ' ')" '0'
+verify_cli 'Succeeded' what-if --config "$azure" --verify
+assert_eq '--verify with what-if is refused' "$rc" '1'
+verify_cli 'Succeeded' start -g rg-x --prefix clulabs --verify audit-log-digest
+assert_eq '--verify with start is refused' "$rc" '1'
+assert_eq 'and starts nothing' "$(wc -c <"$AZ_LOG" | tr -d ' ')" '0'
+rc=0
+out="$(CLU_VERIFY_TIMEOUT=abc AZ_STATUSES=Succeeded PATH="${tmp}/bin:${PATH}" TMPDIR="$tmp" bash "${repo_dir}/scripts/clu-azure-deploy" apply --config "$azure" --verify 2>&1)" || rc=$?
+assert_eq 'a bad CLU_VERIFY_TIMEOUT is refused before anything is deployed' "$rc" '1'
+assert_eq 'and az was never called' "$(grep -c 'group create' "$AZ_LOG" 2>/dev/null || true)" '0'
+test_summary
