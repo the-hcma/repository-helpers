@@ -166,6 +166,41 @@ job_extra_args() {
   printf '%s' "${!var:-}"
 }
 
+# run_lint_job [args...]: the github-repo-lint enforcer, with its findings exit (4) turned into 0 (#1095). It runs as a
+# child, so TERM and INT (what `podman stop` and an Azure stop send to this process) are forwarded to it and the wait
+# goes on until it has exited, which keeps its own cleanup and report on a stop the way the old `exec` did.
+run_lint_job() {
+  local child lint_rc=0 wait_status pending_signal
+  child=''
+  pending_signal=''
+  # A signal that lands before the child exists is remembered and forwarded as soon as it does.
+  trap 'pending_signal=INT; [[ -z "$child" ]] || kill -s INT -- "$child" 2>/dev/null || true' INT
+  trap 'pending_signal=TERM; [[ -z "$child" ]] || kill -s TERM -- "$child" 2>/dev/null || true' TERM
+  env --default-signal=INT,TERM "${app_dir}/scripts/github-repo-lint" --enforcer "$@" &
+  child=$!
+  [[ -z "$pending_signal" ]] || kill -s "$pending_signal" -- "$child" 2>/dev/null || true
+  # A forwarded signal interrupts `wait` (status 128+n) while the audit is still running, so each pass starts from a
+  # clean status and the loop goes on until the audit is gone; the last pass reads its own status.
+  while :; do
+    lint_rc=0
+    wait "$child" || lint_rc=$?
+    if kill -0 "$child" 2>/dev/null; then
+      continue
+    fi
+    # The interrupted wait did not reap it: read the real status (127 means an earlier wait already did).
+    wait_status=0
+    wait "$child" 2>/dev/null || wait_status=$?
+    [[ "$wait_status" -eq 127 ]] || lint_rc="$wait_status"
+    break
+  done
+  trap - INT TERM
+  if [[ "$lint_rc" -eq 4 ]]; then
+    printf 'NOTE: CLU_LINT_FINDINGS job=github-repo-lint exit=4 (findings are in the report; the job ends 0)\n' >&2
+    return 0
+  fi
+  return "$lint_rc"
+}
+
 # run_dep_updater_with_cache_cleanup [args...]: the tool caches (uv 1.8 GB, npm) are only caches, so they live in
 # one directory under the job's temp workspace that is removed when the job ends, whatever the exit status (#1139).
 # The pnpm store is left where pnpm puts it: a resumed worktree keeps the node_modules of the store it was installed
@@ -263,7 +298,12 @@ main() {
     audit-log-digest) exec "${app_dir}/scripts/audit-log-digest" "$@" ;;
     # --enforcer keeps the timer job (App auth, GITHUB_REPO_LINT_ORG, the report) whatever arguments follow; without
     # it a forwarded option such as --include-private would run the one-shot audit instead.
-    github-repo-lint) exec "${app_dir}/scripts/github-repo-lint" --enforcer "$@" ;;
+    github-repo-lint)
+      # Exit 4 is "audited, repositories failed the checks" (#1095): the report email carries the findings, so the
+      # job ends 0 and a failed run (podman unit, Azure execution, alert) means the audit itself broke.
+      run_lint_job "$@"
+      return
+      ;;
     secret-audit) exec "${app_dir}/scripts/secret-audit-batch-run" "$@" ;;
     dep-updater)
       if ! command -v cargo >/dev/null 2>&1; then

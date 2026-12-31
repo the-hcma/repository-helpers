@@ -385,7 +385,7 @@ resource failedJobAlert 'Microsoft.Insights/scheduledQueryRules@2022-06-15' = if
   location: location
   properties: {
     displayName: '${namePrefix}: a scheduled job execution failed'
-    description: 'A clu job execution ended with BackoffLimitExceeded or DeadlineExceeded. A findings exit (github-repo-lint) counts too: exclude a job with alerts.exclude_jobs when its non-zero exit is expected.'
+    description: 'A clu job execution ended with BackoffLimitExceeded or DeadlineExceeded. github-repo-lint ends 0 when it only found failing repositories (the entrypoint maps its exit 4), so it alerts only when the audit itself broke; exclude a job with alerts.exclude_jobs when its non-zero exit is expected.'
     enabled: true
     // Stateful: one alert per execution (fired once, resolved when its row leaves the window), so the
     // overlapping 15 minute window does not email again on every 5 minute evaluation.
