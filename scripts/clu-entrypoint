@@ -166,69 +166,24 @@ job_extra_args() {
   printf '%s' "${!var:-}"
 }
 
-# run_lint_job [args...]: the github-repo-lint enforcer, with its findings exit (4) turned into 0 (#1095). It runs as a
-# child, so TERM and INT (what `podman stop` and an Azure stop send to this process) are forwarded to it and the wait
-# goes on until it has exited, which keeps its own cleanup and report on a stop the way the old `exec` did.
-run_lint_job() {
-  local child lint_rc=0 wait_status pending_signal
+# run_job_in_group COMMAND [args...]: runs COMMAND as a child in its own session (setsid), so its process id is also its
+# process group id, and returns its own exit status. TERM and INT (what `podman stop` and an Azure stop send to this
+# process) are forwarded to the whole group, so a worker or a tool the job started hears the stop too, and the wait goes
+# on until the child has exited, because its own cleanup and report must finish. What is still running in the group
+# afterwards gets TERM and a grace period (CLU_STOP_GRACE_S, default 30 s), then KILL (#1178). Callers add their own
+# EXIT trap; this function only owns INT and TERM and puts them back.
+run_job_in_group() {
+  local child status child_status waited
   child=''
-  pending_signal=''
-  # A signal that lands before the child exists is remembered and forwarded as soon as it does.
-  trap 'pending_signal=INT; [[ -z "$child" ]] || kill -s INT -- "$child" 2>/dev/null || true' INT
-  trap 'pending_signal=TERM; [[ -z "$child" ]] || kill -s TERM -- "$child" 2>/dev/null || true' TERM
-  env --default-signal=INT,TERM "${app_dir}/scripts/github-repo-lint" --enforcer "$@" &
-  child=$!
-  [[ -z "$pending_signal" ]] || kill -s "$pending_signal" -- "$child" 2>/dev/null || true
-  # A forwarded signal interrupts `wait` (status 128+n) while the audit is still running, so each pass starts from a
-  # clean status and the loop goes on until the audit is gone; the last pass reads its own status.
-  while :; do
-    lint_rc=0
-    wait "$child" || lint_rc=$?
-    if kill -0 "$child" 2>/dev/null; then
-      continue
-    fi
-    # The interrupted wait did not reap it: read the real status (127 means an earlier wait already did).
-    wait_status=0
-    wait "$child" 2>/dev/null || wait_status=$?
-    [[ "$wait_status" -eq 127 ]] || lint_rc="$wait_status"
-    break
-  done
-  trap - INT TERM
-  if [[ "$lint_rc" -eq 4 ]]; then
-    printf 'NOTE: CLU_LINT_FINDINGS job=github-repo-lint exit=4 (findings are in the report; the job ends 0)\n' >&2
-    return 0
-  fi
-  return "$lint_rc"
-}
-
-# run_dep_updater_with_cache_cleanup [args...]: the tool caches (uv 1.8 GB, npm) are only caches, so they live in
-# one directory under the job's temp workspace that is removed when the job ends, whatever the exit status (#1139).
-# The pnpm store is left where pnpm puts it: a resumed worktree keeps the node_modules of the store it was installed
-# from, and a store at another path makes pnpm ask to purge them, which fails without a terminal.
-# A cache left by a run that was killed outright (kill -9, power loss) is swept at the next start once it is half a day
-# old. The job runs as a child in its own session (setsid) and TERM/INT are forwarded to its whole process group,
-# because `podman stop` signals this process and an `exec` would leave no shell to remove the directory. The cache
-# goes only after the group is empty (what is left after a grace period is killed). CARGO_HOME and RUSTUP_HOME are not
-# caches (the toolchain and cargo-outdated are installed there by the image), so they stay.
-run_dep_updater_with_cache_cleanup() {
-  local cache_dir child status child_status waited
-  find "$TMPDIR" -maxdepth 1 -type d -name 'clu-cache.*' -mmin +720 -exec rm -rf {} + 2>/dev/null || true
-  cache_dir="$(mktemp --directory "${TMPDIR}/clu-cache.XXXXXX")"
-  export UV_CACHE_DIR="${UV_CACHE_DIR:-${cache_dir}/uv}"
-  export npm_config_cache="${npm_config_cache:-${cache_dir}/npm}"
-  export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${cache_dir}/xdg}"
-  child=''
-  clu_cache_dir="$cache_dir"
-  trap 'rm -rf -- "$clu_cache_dir"' EXIT
+  status=0
   trap '[[ -z "$child" ]] || kill -s INT -- "-$child" 2>/dev/null || true' INT
   trap '[[ -z "$child" ]] || kill -s TERM -- "-$child" 2>/dev/null || true' TERM
   # A background command of a non-interactive shell starts with INT ignored, so the child gets its default back; setsid
   # makes it the leader of a new session, so its process id is also its group id.
-  env --default-signal=INT,TERM setsid "${app_dir}/scripts/dep-updater-batch-run" "$@" &
+  env --default-signal=INT,TERM setsid "$@" &
   child=$!
-  # A forwarded signal interrupts `wait` while the child is still cleaning up, so keep waiting until it has exited
-  # (the cache must not go before it does), and then read its own status, not the 128+n of the interrupted wait.
-  status=0
+  # A forwarded signal interrupts `wait` while the child is still cleaning up, so keep waiting until it has exited, and
+  # then read its own status, not the 128+n of the interrupted wait.
   while :; do
     wait "$child" || status=$?
     if kill -0 "$child" 2>/dev/null; then
@@ -252,7 +207,43 @@ run_dep_updater_with_cache_cleanup() {
     done
     kill -s KILL -- "-$child" 2>/dev/null || true
   fi
+  trap - INT TERM
   return "$status"
+}
+
+# run_lint_job [args...]: the github-repo-lint enforcer, with its findings exit (4) turned into 0 (#1095). It runs
+# through run_job_in_group, so a stop reaches the enforcer, its checker and its parallel workers, and the wait goes on
+# until the enforcer has exited, which keeps its own cleanup and report on a stop the way the old `exec` did.
+run_lint_job() {
+  local lint_rc=0
+  run_job_in_group "${app_dir}/scripts/github-repo-lint" --enforcer "$@" || lint_rc=$?
+  if [[ "$lint_rc" -eq 4 ]]; then
+    printf 'NOTE: CLU_LINT_FINDINGS job=github-repo-lint exit=4 (findings are in the report; the job ends 0)\n' >&2
+    return 0
+  fi
+  return "$lint_rc"
+}
+
+# run_dep_updater_with_cache_cleanup [args...]: the tool caches (uv 1.8 GB, npm) are only caches, so they live in
+# one directory under the job's temp workspace that is removed when the job ends, whatever the exit status (#1139).
+# The pnpm store is left where pnpm puts it: a resumed worktree keeps the node_modules of the store it was installed
+# from, and a store at another path makes pnpm ask to purge them, which fails without a terminal.
+# A cache left by a run that was killed outright (kill -9, power loss) is swept at the next start once it is half a day
+# old. The job runs as a child in its own session (setsid) and TERM/INT are forwarded to its whole process group,
+# because `podman stop` signals this process and an `exec` would leave no shell to remove the directory. The cache
+# goes only after the group is empty (what is left after a grace period is killed). CARGO_HOME and RUSTUP_HOME are not
+# caches (the toolchain and cargo-outdated are installed there by the image), so they stay.
+run_dep_updater_with_cache_cleanup() {
+  local cache_dir
+  find "$TMPDIR" -maxdepth 1 -type d -name 'clu-cache.*' -mmin +720 -exec rm -rf {} + 2>/dev/null || true
+  cache_dir="$(mktemp --directory "${TMPDIR}/clu-cache.XXXXXX")"
+  export UV_CACHE_DIR="${UV_CACHE_DIR:-${cache_dir}/uv}"
+  export npm_config_cache="${npm_config_cache:-${cache_dir}/npm}"
+  export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${cache_dir}/xdg}"
+  clu_cache_dir="$cache_dir"
+  trap 'rm -rf -- "$clu_cache_dir"' EXIT
+  # The cache must not go before the job's group is empty, which run_job_in_group guarantees before it returns.
+  run_job_in_group "${app_dir}/scripts/dep-updater-batch-run" "$@"
 }
 
 # log_image_revision <job>: the first line of every scheduled run says which image build ran it, so an execution in

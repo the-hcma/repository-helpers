@@ -25,6 +25,20 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "${tmp}/app/scripts" "${tmp}/home"
 ln -s "${repo_dir}/scripts/lib" "${tmp}/app/scripts/lib"
+# The job runs in its own session. setsid is in util-linux, which is keg-only on a Mac with Homebrew.
+mkdir -p "${tmp}/fakebin"
+if ! command -v setsid >/dev/null 2>&1; then
+  for candidate in /opt/homebrew/opt/util-linux/bin/setsid /usr/local/opt/util-linux/bin/setsid; do
+    if [[ -x "$candidate" ]]; then ln -s "$candidate" "${tmp}/fakebin/setsid"; break; fi
+  done
+fi
+if [[ ! -x "${tmp}/fakebin/setsid" ]] && ! command -v setsid >/dev/null 2>&1; then
+  printf '[SKIP] setsid (util-linux) is not installed, so the audit job cannot run\n'
+  test_summary
+  exit 0
+fi
+export PATH="${tmp}/fakebin:${PATH}"
+unset CLU_STOP_GRACE_S
 
 printf '\n=== entrypoint: github-repo-lint exit codes ===\n'
 for code in 4 1 2 0; do
@@ -81,6 +95,59 @@ STUB
   assert_status "the status after a stop is the audit's own, with 4 mapped to 0 (audit exits ${stub_exit})" \
     "$rc" "$expected_rc"
 done
+
+printf '\n=== entrypoint: the whole process group of the audit is stopped (#1178) ===\n'
+# A worker the audit leaves behind when it exits is stopped by the entrypoint (TERM, a 1 s grace, then KILL).
+cat >"${tmp}/app/scripts/github-repo-lint" <<STUB
+#!/usr/bin/env bash
+sleep 300 &
+printf '%s\\n' "\$!" >"${tmp}/straggler.pid"
+exit 0
+STUB
+chmod +x "${tmp}/app/scripts/github-repo-lint"
+rc=0
+HOME="${tmp}/home" CLU_APP_DIR="${tmp}/app" DEP_UPDATER_SMTP_HOST=smtp.example.invalid CLU_ORG=demo-org \
+  CLU_STOP_GRACE_S=1 "$entrypoint" github-repo-lint >"${tmp}/straggler.log" 2>&1 || rc=$?
+assert_status 'a clean audit that leaves a worker behind still ends 0' "$rc" 0
+straggler="$(cat "${tmp}/straggler.pid")"
+if kill -0 "$straggler" 2>/dev/null; then
+  kill -s KILL "$straggler" 2>/dev/null || true
+  fail_case 'the worker the audit left behind was stopped when the job ended'
+else
+  pass_case 'the worker the audit left behind was stopped when the job ended'
+fi
+
+# A worker below the audit hears the stop too: the audit does nothing on TERM and waits for its worker, which records it.
+rm -f "${tmp}/worker.out"
+cat >"${tmp}/worker" <<WORKER
+#!/usr/bin/env bash
+sleep 300 &
+sleeper=\$!
+trap 'printf "worker got TERM\\n" >"${tmp}/worker.out"; kill "\$sleeper"; exit 0' TERM
+printf 'started\\n' >"${tmp}/ready"
+wait \$sleeper
+WORKER
+chmod +x "${tmp}/worker"
+cat >"${tmp}/app/scripts/github-repo-lint" <<STUB
+#!/usr/bin/env bash
+trap ':' TERM
+"${tmp}/worker" &
+wait \$!
+STUB
+chmod +x "${tmp}/app/scripts/github-repo-lint"
+HOME="${tmp}/home" CLU_APP_DIR="${tmp}/app" DEP_UPDATER_SMTP_HOST=smtp.example.invalid CLU_ORG=demo-org \
+  CLU_STOP_GRACE_S=1 "$entrypoint" github-repo-lint >"${tmp}/worker.log" 2>&1 &
+entry_pid=$!
+if ! timeout 30 bash -c 'read -r _ <"$1"' _ "${tmp}/ready"; then
+  kill "$entry_pid" 2>/dev/null || true
+  fail_case "the worker never started: $(cat "${tmp}/worker.log")"
+else
+  kill -s TERM "$entry_pid"
+  timeout 30 tail --pid="$entry_pid" --follow /dev/null || kill -s KILL "$entry_pid" 2>/dev/null || true
+  wait "$entry_pid" || true
+  assert_contains 'TERM sent to the entrypoint reaches a worker below the audit' \
+    "$(cat "${tmp}/worker.out" 2>/dev/null)" 'worker got TERM'
+fi
 
 printf '\n=== static: the bare-metal unit accepts the findings exit ===\n'
 assert_contains 'the unit lists exit 4 as success' \
