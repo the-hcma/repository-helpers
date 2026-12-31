@@ -225,7 +225,7 @@ One admin step is needed in the tenant that owns the mailbox, after the first de
 The report email is the only signal a job gives, and it cannot report its own failure (a broken mail send, a job that never starts). `alerts.to` adds a second path that does not depend on the report mailbox: Azure Monitor emails those addresses when a scheduled job execution fails.
 
 ```json
-"alerts": { "exclude_jobs": ["github-repo-lint"], "to": ["ops@example.com"] }
+"alerts": { "to": ["ops@example.com"] }
 ```
 
 - **What it watches.** A log alert rule reads `ContainerAppSystemLogs_CL` every 5 minutes over a 15 minute window for `Reason_s` of `BackoffLimitExceeded` or `DeadlineExceeded` (a job that runs past its replica timeout) on the scheduled jobs. A failed execution leaves the first row a few seconds after its container exits, and a successful one leaves `Completed` instead (seen on the first Azure instance), so the alert does not wait for the replica timeout. Each failed execution is its own alert, named by `JobName_s` and `ExecutionName_s`, and the email comes from an action group with the common alert schema.
