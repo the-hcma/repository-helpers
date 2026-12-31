@@ -194,7 +194,7 @@ scripts/setup-audit-log-digest                    # install the daily 11:00 UTC 
 
 | Script | Purpose | Typical invocation |
 | --- | --- | --- |
-| `scripts/dev/approve-pending-deployments` | Approve WAITING GitHub environments (`github-repo-lint`, `dep-updater`) | `scripts/dev/approve-pending-deployments --pr <n>` |
+| `scripts/dev/approve-pending-deployments` | Approve WAITING GitHub environments (`github-repo-lint`) | `scripts/dev/approve-pending-deployments --pr <n>` |
 | `scripts/dev/check-signed-commits` | Fail when GitHub does not report every PR commit as verified; part of the required CI check | `scripts/dev/check-signed-commits --repo OWNER/NAME --pr <n> --head <sha>` |
 | `scripts/dev/desloppify` | Run the canonical `desloppify` quality gate locally (ratchet or full mode); forwards unrecognized options, non-wrapper `--mode`/`--profile` values, extra positional args, and bare non-directory subcommands to the next `desloppify` on `PATH` (or fails naming the wrapper). Wrapper-only forms (such as bare `--help` or an existing directory with only wrapper flags) still run the wrapper; omit `scripts/dev` from `PATH` for unambiguous CLI resolution (#1010) | `scripts/dev/desloppify [--mode full] [repo_dir]` |
 | `scripts/dev/post-pr-submission-checks` | Poll required checks; print agent-friendly failure logs; re-run a run whose runner was never acquired within a budget (`CI_RUNNER_RERUN_MAX`, repository-helpers#922) | `scripts/dev/post-pr-submission-checks --pr <n>` |
