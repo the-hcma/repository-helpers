@@ -241,7 +241,7 @@ The report email is the only signal a job gives, and it cannot report its own fa
 
 The org audit-log REST API exists only for organizations on GitHub Enterprise Cloud. On a free or team plan it answers 404 to every token, whatever its scopes, so `audit-log-digest` has nothing to read there: set `jobs.audit-log-digest.enabled` to `false` in that instance's configuration instead of leaving it to report `AUDIT_LOG_NOT_CONFIGURED` every day. `gh api orgs/<org> --jq .plan.name` shows the plan.
 
-Where the audit log exists (an Enterprise Cloud organization, for example one in a separate GitHub enterprise), the digest needs the org owner's classic token with the `read:audit_log` scope, because a fine-grained token cannot carry that scope. The account must be an owner of the org, and the token must be authorized for SSO when the org enforces it.
+Where the audit log exists (an Enterprise Cloud organization, for example one in a separate GitHub enterprise), the digest needs an org owner's token: a classic token with the `read:audit_log` scope, or a fine-grained token with the organization permission Administration: read (GitHub's audit-log API accepts either). The account must be an owner of the org, and the token must be authorized for SSO when the org enforces it.
 
 ### One account, two tokens
 
