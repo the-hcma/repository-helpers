@@ -25,6 +25,14 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "${tmp}/app/scripts" "${tmp}/home"
 ln -s "${repo_dir}/scripts/lib" "${tmp}/app/scripts/lib"
+# shellcheck disable=SC1091  # sibling test lib
+source "${script_dir}/lib/setsid-path"
+if ! setsid_path_prepare "$tmp"; then
+  printf '[SKIP] setsid (util-linux) is not installed, so the audit job cannot run\n'
+  test_summary
+  exit 0
+fi
+unset CLU_STOP_GRACE_S
 
 printf '\n=== entrypoint: github-repo-lint exit codes ===\n'
 for code in 4 1 2 0; do
@@ -81,6 +89,137 @@ STUB
   assert_status "the status after a stop is the audit's own, with 4 mapped to 0 (audit exits ${stub_exit})" \
     "$rc" "$expected_rc"
 done
+
+printf '\n=== entrypoint: a stop before the job is a process group leader (#1178) ===\n'
+# A setsid that announces itself and then waits keeps the child from becoming a group leader, which is the window where
+# a signal to the group has nobody to reach; the stop must still end the job before the audit starts. The wait is a
+# bounded read of a FIFO nobody writes, so a slow test driver cannot let the audit start by running the clock out.
+mkdir -p "${tmp}/slowbin"
+rm -f "${tmp}/ready" "${tmp}/hold" "${tmp}/audit.ran"
+mkfifo "${tmp}/ready" "${tmp}/hold"
+cat >"${tmp}/slowbin/setsid" <<WRAP
+#!/usr/bin/env bash
+printf 'in setsid\\n' >"${tmp}/ready"
+# Held here until a TERM ends this process; nobody writes to the FIFO, so the bounded read is the only way on, and when
+# it runs out the job is not started at all (exit 99), so a stop that never arrived fails the status check below.
+timeout 20 bash -c 'read -r _ <"\$1"' _ "${tmp}/hold" || true
+exit 99
+WRAP
+chmod +x "${tmp}/slowbin/setsid"
+printf '#!/usr/bin/env bash\nprintf ran >"%s"\nexit 0\n' "${tmp}/audit.ran" >"${tmp}/app/scripts/github-repo-lint"
+chmod +x "${tmp}/app/scripts/github-repo-lint"
+PATH="${tmp}/slowbin:${PATH}" HOME="${tmp}/home" CLU_APP_DIR="${tmp}/app" DEP_UPDATER_SMTP_HOST=smtp.example.invalid \
+  CLU_ORG=demo-org "$entrypoint" github-repo-lint >"${tmp}/early.log" 2>&1 &
+entry_pid=$!
+if ! timeout 30 bash -c 'read -r _ <"$1"' _ "${tmp}/ready"; then
+  kill "$entry_pid" 2>/dev/null || true
+  fail_case "the job never reached setsid: $(cat "${tmp}/early.log")"
+else
+  kill -s TERM "$entry_pid"
+  timeout 30 tail --pid="$entry_pid" --follow /dev/null || kill -s KILL "$entry_pid" 2>/dev/null || true
+  rc=0
+  wait "$entry_pid" || rc=$?
+  assert_status 'a TERM before the job leads its group ends the job with the signal status' "$rc" 143
+  if [[ -e "${tmp}/audit.ran" ]]; then
+    fail_case 'the audit did not start after an early TERM'
+  else
+    pass_case 'the audit did not start after an early TERM'
+  fi
+fi
+
+printf '\n=== entrypoint: the status after a stop that the audit takes time to finish (#1178) ===\n'
+# The stop interrupts the entrypoint's wait while the audit is still alive: its handler announces itself and then holds
+# on a FIFO the test releases, so the wait runs a second pass, and the status of the interrupted first pass (143) must
+# not outlive it. Both FIFO steps are bounded reads or writes, so a stub that never gets there fails instead of hanging.
+# The audit also checks, once released, that its own worker is still alive: a stop sent to the whole group would have
+# killed it, so the audit ends 77 and the status assertions fail (the lint job's stop goes to the audit alone).
+for stub_exit in 0 4 3; do
+  rm -f "${tmp}/ready" "${tmp}/handling" "${tmp}/hold"
+  mkfifo "${tmp}/ready" "${tmp}/handling" "${tmp}/hold"
+  cat >"${tmp}/app/scripts/github-repo-lint" <<STUB
+#!/usr/bin/env bash
+sleep 300 &
+sleeper=\$!
+trap 'printf "handling\\n" >"${tmp}/handling"; read -r _ <"${tmp}/hold"; st=\$(ps -o stat= -p "\$sleeper" 2>/dev/null || true); if [[ -z "\$st" || "\$st" == Z* ]]; then exit 77; fi; kill "\$sleeper"; exit ${stub_exit}' TERM
+printf 'started\\n' >"${tmp}/ready"
+wait \$sleeper
+STUB
+  chmod +x "${tmp}/app/scripts/github-repo-lint"
+  HOME="${tmp}/home" CLU_APP_DIR="${tmp}/app" DEP_UPDATER_SMTP_HOST=smtp.example.invalid CLU_ORG=demo-org \
+    "$entrypoint" github-repo-lint >"${tmp}/slow.log" 2>&1 &
+  entry_pid=$!
+  if ! timeout 30 bash -c 'read -r _ <"$1"' _ "${tmp}/ready"; then
+    kill "$entry_pid" 2>/dev/null || true
+    fail_case "the audit stub never started (audit exits ${stub_exit}): $(cat "${tmp}/slow.log")"
+    continue
+  fi
+  kill -s TERM "$entry_pid"
+  # The audit is in its handler (so the entrypoint has forwarded the stop); hold it there, then let it finish.
+  timeout 30 bash -c 'read -r _ <"$1"' _ "${tmp}/handling" || true
+  timeout 30 bash -c 'printf "go\n" >"$1"' _ "${tmp}/hold" || true
+  timeout 30 tail --pid="$entry_pid" --follow /dev/null || kill -s KILL "$entry_pid" 2>/dev/null || true
+  rc=0
+  wait "$entry_pid" || rc=$?
+  expected_rc="$stub_exit"
+  [[ "$stub_exit" -ne 4 ]] || expected_rc=0
+  assert_status "a stop the audit finishes slowly still returns its own status (audit exits ${stub_exit})" \
+    "$rc" "$expected_rc"
+done
+
+printf '\n=== entrypoint: the whole process group of the audit is stopped (#1178) ===\n'
+# A worker the audit leaves behind when it exits is stopped by the entrypoint: TERM, the grace period (1 s here), then
+# KILL. The worker ignores TERM once it has said so on a FIFO, and the audit exits only after reading that, so the case
+# passes only through the final KILL.
+rm -f "${tmp}/straggler.ready" "${tmp}/straggler.pid"
+mkfifo "${tmp}/straggler.ready"
+cat >"${tmp}/app/scripts/github-repo-lint" <<STUB
+#!/usr/bin/env bash
+( trap '' TERM; printf 'ready\\n' >"${tmp}/straggler.ready"; exec sleep 300 ) &
+printf '%s\\n' "\$!" >"${tmp}/straggler.pid"
+read -r _ <"${tmp}/straggler.ready" || true
+exit 0
+STUB
+chmod +x "${tmp}/app/scripts/github-repo-lint"
+rc=0
+HOME="${tmp}/home" CLU_APP_DIR="${tmp}/app" DEP_UPDATER_SMTP_HOST=smtp.example.invalid CLU_ORG=demo-org \
+  CLU_STOP_GRACE_S=1 timeout 60 "$entrypoint" github-repo-lint >"${tmp}/straggler.log" 2>&1 || rc=$?
+assert_status 'a clean audit that leaves a worker behind still ends 0' "$rc" 0
+straggler="$(cat "${tmp}/straggler.pid")"
+# The KILL has been sent; give the process a bounded moment to go, and count a zombie (not yet reaped) as gone.
+timeout 10 tail --pid="$straggler" --follow /dev/null || true
+straggler_state="$(ps -o stat= -p "$straggler" 2>/dev/null || true)"
+if [[ -n "$straggler_state" && "$straggler_state" != Z* ]]; then
+  kill -s KILL "$straggler" 2>/dev/null || true
+  fail_case "the worker that ignores TERM was killed after the grace period (state ${straggler_state})"
+else
+  pass_case 'the worker that ignores TERM was killed after the grace period'
+fi
+
+printf '\n=== entrypoint: a grace period that is not a number does not abort the sweep (#1178) ===\n'
+# An error in the grace arithmetic would abort the entrypoint before the sweep ends (set -u), so the audit's worker,
+# which obeys TERM, is stopped but the job ends with an error instead of the audit's own status.
+cat >"${tmp}/app/scripts/github-repo-lint" <<STUB
+#!/usr/bin/env bash
+sleep 300 &
+printf '%s\\n' "\$!" >"${tmp}/badgrace.pid"
+exit 0
+STUB
+chmod +x "${tmp}/app/scripts/github-repo-lint"
+for bad_grace in ten 08x -5; do
+  rc=0
+  out="$(HOME="${tmp}/home" CLU_APP_DIR="${tmp}/app" DEP_UPDATER_SMTP_HOST=smtp.example.invalid CLU_ORG=demo-org \
+    CLU_STOP_GRACE_S="$bad_grace" timeout 60 "$entrypoint" github-repo-lint 2>&1)" || rc=$?
+  assert_status "an audit that ends 0 still ends 0 with CLU_STOP_GRACE_S=${bad_grace}" "$rc" 0
+  assert_not_contains "no arithmetic error is printed with CLU_STOP_GRACE_S=${bad_grace}" "$out" 'unbound variable'
+done
+
+printf '\n=== static: the stop grace and the early stop ===\n'
+entry_text="$(cat "$entrypoint")"
+assert_contains 'the sweep grace defaults to 10 s, under the 30 s of podman stop' "$entry_text" "\${CLU_STOP_GRACE_S:-10}"
+assert_contains 'an INT that lands before the child leads its group is sent as TERM, in either mode' "$entry_text" "\${sig/INT/TERM}"
+assert_contains 'a signal that lands before the child exists is only remembered, so it is never sent twice' "$entry_text" \
+  "if [[ -z \"\$child\" ]]; then pending_signal=TERM"
+assert_contains 'a grace period that is not a plain number falls back to the default' "$entry_text" '=~ ^[0-9]{1,4}$ ]] || grace=10'
 
 printf '\n=== static: the bare-metal unit accepts the findings exit ===\n'
 assert_contains 'the unit lists exit 4 as success' \

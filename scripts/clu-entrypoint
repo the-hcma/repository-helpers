@@ -166,34 +166,95 @@ job_extra_args() {
   printf '%s' "${!var:-}"
 }
 
-# run_lint_job [args...]: the github-repo-lint enforcer, with its findings exit (4) turned into 0 (#1095). It runs as a
-# child, so TERM and INT (what `podman stop` and an Azure stop send to this process) are forwarded to it and the wait
-# goes on until it has exited, which keeps its own cleanup and report on a stop the way the old `exec` did.
-run_lint_job() {
-  local child lint_rc=0 wait_status pending_signal
+# signal_job SIGNAL PID MODE: forwards a stop to the job. MODE `group` sends SIGNAL to the process group led by PID,
+# MODE `leader` to the process PID alone. Until the child has run through env and setsid there is no group (`kill -0`
+# on it fails with ESRCH), so the signal goes to the process itself then, in either mode, which is what the child still
+# is, and nothing is lost to the race. That process may still ignore INT (a background command of a non-interactive
+# shell starts with it ignored, and `env --default-signal` has not run yet), so until its group exists it gets TERM,
+# which stops the job just the same.
+signal_job() {
+  local sig="$1" group_ready=0
+  if kill -0 -- "-$2" 2>/dev/null; then
+    group_ready=1
+  fi
+  if [[ "$group_ready" -eq 0 ]]; then
+    kill -s "${sig/INT/TERM}" -- "$2" 2>/dev/null || true
+  elif [[ "$3" == group ]]; then
+    kill -s "$sig" -- "-$2" 2>/dev/null || true
+  else
+    kill -s "$sig" -- "$2" 2>/dev/null || true
+  fi
+}
+
+# run_job_in_group MODE COMMAND [args...]: runs COMMAND as a child in its own session (setsid), so its process id is also
+# its process group id, and returns its own exit status. TERM and INT (what `podman stop` and an Azure stop send to this
+# process) are forwarded to the job: with MODE `group` to every process of the group (dep-updater-batch-run stops its
+# own workers and tools that way), with MODE `leader` to the job's own process only, which is what the lint job always
+# had. The wait goes on until the child has exited. What is still running in the group afterwards (an enforcer that was
+# stopped leaves its checker and workers behind) gets TERM and a grace period (CLU_STOP_GRACE_S, default 10 s: the installed unit stops the container with
+# `podman stop --time 30`, which has to cover the job's own cleanup as well, so keep it well under that), then
+# KILL (#1178). Not covered: a command that moves itself to another process group, such as the GNU `timeout` that runs
+# every throttled `gh` attempt, is not reached by the sweep and ends at its attempt timeout; and the enforcer does not
+# yet pass a stop on to its checker, so the checker's stop handler runs only on the sweep's TERM, at the same moment
+# its workers are signalled, and the enforcer's own report is lost (#1178). Callers add their own EXIT
+# trap; this function only owns INT and TERM and puts them back.
+run_job_in_group() {
+  local -r mode="$1"
+  shift
+  local child status child_status waited pending_signal grace
   child=''
   pending_signal=''
-  # A signal that lands before the child exists is remembered and forwarded as soon as it does.
-  trap 'pending_signal=INT; [[ -z "$child" ]] || kill -s INT -- "$child" 2>/dev/null || true' INT
-  trap 'pending_signal=TERM; [[ -z "$child" ]] || kill -s TERM -- "$child" 2>/dev/null || true' TERM
-  env --default-signal=INT,TERM "${app_dir}/scripts/github-repo-lint" --enforcer "$@" &
+  status=0
+  # A signal that lands before the child exists is remembered and forwarded as soon as it does (one that lands after is
+  # forwarded at once and not remembered, so it is never sent twice).
+  trap 'if [[ -z "$child" ]]; then pending_signal=INT; else signal_job INT "$child" "$mode"; fi' INT
+  trap 'if [[ -z "$child" ]]; then pending_signal=TERM; else signal_job TERM "$child" "$mode"; fi' TERM
+  # A background command of a non-interactive shell starts with INT ignored, so the child gets its default back; setsid
+  # makes it the leader of a new session, so its process id is also its group id.
+  env --default-signal=INT,TERM setsid "$@" &
   child=$!
-  [[ -z "$pending_signal" ]] || kill -s "$pending_signal" -- "$child" 2>/dev/null || true
-  # A forwarded signal interrupts `wait` (status 128+n) while the audit is still running, so each pass starts from a
-  # clean status and the loop goes on until the audit is gone; the last pass reads its own status.
+  [[ -z "$pending_signal" ]] || signal_job "$pending_signal" "$child" "$mode"
+  # A forwarded signal interrupts `wait` while the child is still cleaning up, so keep waiting until it has exited, and
+  # then read its own status, not the 128+n of the interrupted wait.
   while :; do
-    lint_rc=0
-    wait "$child" || lint_rc=$?
+    status=0
+    wait "$child" || status=$?
     if kill -0 "$child" 2>/dev/null; then
       continue
     fi
-    # The interrupted wait did not reap it: read the real status (127 means an earlier wait already did).
-    wait_status=0
-    wait "$child" 2>/dev/null || wait_status=$?
-    [[ "$wait_status" -eq 127 ]] || lint_rc="$wait_status"
+    child_status=0
+    if wait "$child" 2>/dev/null; then
+      status=0
+    else
+      child_status=$?
+      [[ "$child_status" -eq 127 ]] || status="$child_status"
+    fi
     break
   done
+  # What the job left running (its workers, a tool it started) gets TERM and a grace period, then KILL. A grace period
+  # that is not a plain number of seconds (a typo, an empty or huge value) falls back to the default, because an error
+  # in the arithmetic below would abort the sweep before the KILL, under `set -u`.
+  grace="${CLU_STOP_GRACE_S:-10}"
+  [[ "$grace" =~ ^[0-9]{1,4}$ ]] || grace=10
+  grace=$((10#$grace))
+  if kill -0 -- "-$child" 2>/dev/null; then
+    kill -s TERM -- "-$child" 2>/dev/null || true
+    for ((waited = 0; waited < grace; waited++)); do
+      kill -0 -- "-$child" 2>/dev/null || break
+      sleep 1
+    done
+    kill -s KILL -- "-$child" 2>/dev/null || true
+  fi
   trap - INT TERM
+  return "$status"
+}
+
+# run_lint_job [args...]: the github-repo-lint enforcer, with its findings exit (4) turned into 0 (#1095). It runs
+# through run_job_in_group in `leader` mode: a stop reaches the enforcer, the wait goes on until it has exited, and the
+# checker and workers it leaves behind are then stopped (#1178).
+run_lint_job() {
+  local lint_rc=0
+  run_job_in_group leader "${app_dir}/scripts/github-repo-lint" --enforcer "$@" || lint_rc=$?
   if [[ "$lint_rc" -eq 4 ]]; then
     printf 'NOTE: CLU_LINT_FINDINGS job=github-repo-lint exit=4 (findings are in the report; the job ends 0)\n' >&2
     return 0
@@ -211,48 +272,16 @@ run_lint_job() {
 # goes only after the group is empty (what is left after a grace period is killed). CARGO_HOME and RUSTUP_HOME are not
 # caches (the toolchain and cargo-outdated are installed there by the image), so they stay.
 run_dep_updater_with_cache_cleanup() {
-  local cache_dir child status child_status waited
+  local cache_dir
   find "$TMPDIR" -maxdepth 1 -type d -name 'clu-cache.*' -mmin +720 -exec rm -rf {} + 2>/dev/null || true
   cache_dir="$(mktemp --directory "${TMPDIR}/clu-cache.XXXXXX")"
   export UV_CACHE_DIR="${UV_CACHE_DIR:-${cache_dir}/uv}"
   export npm_config_cache="${npm_config_cache:-${cache_dir}/npm}"
   export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${cache_dir}/xdg}"
-  child=''
   clu_cache_dir="$cache_dir"
   trap 'rm -rf -- "$clu_cache_dir"' EXIT
-  trap '[[ -z "$child" ]] || kill -s INT -- "-$child" 2>/dev/null || true' INT
-  trap '[[ -z "$child" ]] || kill -s TERM -- "-$child" 2>/dev/null || true' TERM
-  # A background command of a non-interactive shell starts with INT ignored, so the child gets its default back; setsid
-  # makes it the leader of a new session, so its process id is also its group id.
-  env --default-signal=INT,TERM setsid "${app_dir}/scripts/dep-updater-batch-run" "$@" &
-  child=$!
-  # A forwarded signal interrupts `wait` while the child is still cleaning up, so keep waiting until it has exited
-  # (the cache must not go before it does), and then read its own status, not the 128+n of the interrupted wait.
-  status=0
-  while :; do
-    wait "$child" || status=$?
-    if kill -0 "$child" 2>/dev/null; then
-      continue
-    fi
-    child_status=0
-    if wait "$child" 2>/dev/null; then
-      status=0
-    else
-      child_status=$?
-      [[ "$child_status" -eq 127 ]] || status="$child_status"
-    fi
-    break
-  done
-  # What the job left running (its workers, a tool it started) gets TERM and a grace period, then KILL.
-  if kill -0 -- "-$child" 2>/dev/null; then
-    kill -s TERM -- "-$child" 2>/dev/null || true
-    for ((waited = 0; waited < "${CLU_STOP_GRACE_S:-30}"; waited++)); do
-      kill -0 -- "-$child" 2>/dev/null || break
-      sleep 1
-    done
-    kill -s KILL -- "-$child" 2>/dev/null || true
-  fi
-  return "$status"
+  # The cache must not go before the job's group is empty, which run_job_in_group guarantees before it returns.
+  run_job_in_group group "${app_dir}/scripts/dep-updater-batch-run" "$@"
 }
 
 # log_image_revision <job>: the first line of every scheduled run says which image build ran it, so an execution in
