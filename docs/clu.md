@@ -348,7 +348,7 @@ A GitHub App holds two private keys at once, and the jobs read the current versi
 1. In the App settings, generate a new key. The old one stays valid.
 2. Store it as a new version of the same secret, from the downloaded file: `scripts/clu-azure-deploy put-secret -g rg-clu-brk-labs --prefix clulabs github-app-private-key /path/to/new-key.pem`. The value never goes on a command line or into a log.
 3. Run `scripts/clu-azure-deploy verify -g rg-clu-brk-labs --prefix clulabs`. A pass proves the new key mints an installation token and passes the permission probes of the doctor job.
-4. The doctor job does not do each job's own work, so start every scheduled job once (`scripts/clu-azure-deploy start -g rg-clu-brk-labs github-repo-lint`, and the others the same way) and confirm with `runs` that it Succeeded, or wait for each one's next scheduled run.
+4. The doctor job does not do each job's own work, so start every scheduled job once (`scripts/clu-azure-deploy start -g rg-clu-brk-labs --prefix clulabs github-repo-lint`, and the others the same way) and confirm with `runs` that it Succeeded, or wait for each one's next scheduled run. A job that is expected to fail (`audit-log-digest` while the audit-log token is left out on purpose) cannot show that: for it, read the output of its run and check that the failure is the missing token and not an authentication error.
 5. Only then delete the old key in the App settings, and delete the downloaded key file from the machine that held it.
 
 If the new key turns out to be wrong, the old one is still valid in GitHub: `put-secret` the old file again, which makes it the current version, and the next run uses it.
@@ -361,14 +361,14 @@ The container's exit status is the job's result. Retries are off (`replicaRetryL
 - **Any other non-zero exit is a crash** of that job. A configuration problem stops the job before it starts its work and prints one `ERROR: CLU_...` line (for example `CLU_ORG_NOT_CONFIGURED`, `CLU_SECRET_UNREADABLE` or `CLU_SIGNING_NOT_CONFIGURED`), so look for the last `ERROR:` line first.
 - **No execution at all** is a different failure: the missed-run alert fires for a scheduled job that left no system log row in 26 hours.
 
-To read a failed execution, take its name from `scripts/clu-azure-deploy runs -g rg-clu-brk-labs JOB`, then read its output from the Log Analytics workspace as described in "Reading the full log of an Azure run". The first line of the output names the build that ran (`clu <version> (<revision>) job=... target=...`), which tells you whether the failure is in the image you think you deployed. Once the cause is fixed, `start` the job again by hand.
+To read a failed execution, take its name from `scripts/clu-azure-deploy runs -g rg-clu-brk-labs --prefix clulabs JOB`, then read its output from the Log Analytics workspace as described in "Reading the full log of an Azure run". The first line of the output names the build that ran (`clu <version> (<revision>) job=... target=...`), which tells you whether the failure is in the image you think you deployed. Once the cause is fixed, `start` the job again by hand.
 
 ### Redeploy, roll back, run or disable one job
 
 There is no per-job deployment: `apply` deploys the whole template, and what has not changed is left alone. After a configuration change, preview it with `what-if` and deploy with `apply --verify`, so a deployment that leaves the doctor job failing does not look finished.
 
-- **Run one job now:** `scripts/clu-azure-deploy start -g rg-clu-brk-labs JOB`.
-- **Roll back a bad build.** The jobs run the `latest` image unless the configuration pins one, so a bad push to `main` reaches the next scheduled run. Set `target.image` (and `target.full_image` when `dep-updater` is enabled) to the last good build's 12-character commit tag and run `apply`; the `job=image` lines it prints show what was installed. To follow `main` again, remove the two fields and run `apply`.
+- **Run one job now:** `scripts/clu-azure-deploy start -g rg-clu-brk-labs --prefix clulabs JOB`.
+- **Roll back a bad build.** The jobs run the `latest` image unless the configuration pins one, so a bad push to `main` reaches the next scheduled run. Set `target.image` (and `target.full_image` when `dep-updater` is enabled) to the full reference of the last good build (for example `ghcr.io/org/repo/clu:0123456789ab`, the image path with the 12-character commit tag, or `@sha256:` and a digest; a bare tag is refused by the schema) and run `apply`; the `job=image` lines it prints show what was installed. To follow `main` again, remove the two fields and run `apply`.
 - **Roll back a configuration change:** `apply` the previous configuration file.
 - **Disable a job on purpose.** The template has no pause switch. `secret-audit` and `dep-updater` are deployed only while their `enabled` is true, but a deployment is incremental, so setting it to false does not delete a job that already exists: delete it with `az containerapp job delete`, and the next `apply` with `enabled` true creates it again. `audit-log-digest` and `github-repo-lint` are always deployed. To stop a job's failures from alerting while it is expected to fail, list it in `alerts.exclude_jobs`.
 
