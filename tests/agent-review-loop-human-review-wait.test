@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# Tests for the bounded wait that the human-review stop makes for a CodeRabbit that was not asked (repository-helpers#1124):
+# the wait, its clock, its announcement, the limit parsing and the release of an idle wait-list entry. Split from
+# tests/agent-review-loop-late-fixes.test, which keeps the other review-loop follow-up cases.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# The quota checker judges "today" by the host's local day and these cases build UTC times of day, so pin both.
+export TZ=UTC
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+wait_script="${script_dir}/../scripts/wait-for-agent-review"
+readonly wait_script
+
+work_dir="$(mktemp -d)"
+readonly work_dir
+trap 'rm -rf "${work_dir}"' EXIT
+export HOME="${work_dir}/home"
+mkdir -p "${HOME}"
+export AGENT_REVIEW_ENV_FILE=/dev/null
+export AGENT_REVIEW_LOOP_LOG=0
+export AGENT_REVIEW_QUOTA_FALLBACK_CHAIN=copilot,coderabbit,bugbot
+unset AGENT_REVIEW_AGENT AGENT_REVIEW_GITHUB_REPO
+
+fake_bin="${work_dir}/bin"
+mkdir -p "${fake_bin}"
+cat >"${fake_bin}/gh" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  *graphql*)
+    printf '{"data":{"viewer":{"pullRequests":{"nodes":[]}}}}\n'
+    exit 0
+    ;;
+esac
+filter='.'
+while (( $# > 0 )); do
+  if [[ "$1" == '--jq' ]]; then
+    filter="$2"
+    shift
+  fi
+  shift
+done
+printf '[]' | exec jq -r "${filter}"
+FAKE
+chmod +x "${fake_bin}/gh"
+export PATH="${fake_bin}:${PATH}"
+# The lock is flock(1); the repository assumes the GNU userland, which a macOS host puts on PATH this way.
+# shellcheck disable=SC1091  # sourced at runtime
+source "${script_dir}/../scripts/lib/tooling-path"
+tooling_path_ensure_gnu_userland >/dev/null 2>&1 || true
+
+# run_case <shell snippet>: runs it in a child shell that sourced the loop script, with a per-case cache file.
+run_case() {
+  cat >"${work_dir}/run.sh" <<'RUNSH'
+set -uo pipefail
+source "${WAIT_SCRIPT}"
+export AGENT_REVIEW_COPILOT_QUOTA_STATE_FILE="${WORK_DIR}/cache/copilot.env"
+rm -rf "${WORK_DIR}/cache"
+export AGENT_REVIEW_GITHUB_REPO=o/r
+agent_review_use_agent() { :; }
+RUNSH
+  printf '%s\n' "$1" >>"${work_dir}/run.sh"
+  WAIT_SCRIPT="${wait_script}" WORK_DIR="${work_dir}" ASKS_TS="${asks_ts:-}" STAMP_TS="${STAMP_TS:-}" NO_STAMP="${NO_STAMP:-0}" BILLING="${BILLING:-1}" timeout 50 bash "${work_dir}/run.sh" 2>&1 || true
+}
+
+
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+stop_stubs='
+agent_review_reviewers_is_enabled() { [[ "$1" == coderabbit ]]; }
+agent_review_agent_signed_off_on_head() { return 1; }
+cmd_loop_track_outstanding_agent_reviews() { :; }
+cmd_loop_refresh_waiting_agents() { :; }
+cmd_loop_nothing_outstanding() { return 0; }
+agent_review_loop_set_stop() { :; }
+agent_review_coderabbit_head_state() { printf "%s\n" "${CR_STATE}"; }
+cmd_loop_coderabbit_answer_outstanding() { return "${ASK_OUTSTANDING:-1}"; }
+cmd_loop_agent_response_seen() { return "${RESPONSE_SEEN:-1}"; }
+status="{\"head_sha\":\"abc1234\",\"human_review_summary\":\"x\"}"'
+
+printf '\n=== the human-review stop waits for a CodeRabbit that was not asked, for a bounded time (#1124) ===\n'
+for cr_state in none rate_limited; do
+  # shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+  out="$(run_case "${stop_stubs}"'
+CR_STATE='"${cr_state}"' ASK_OUTSTANDING=1
+rc=0; cmd_loop_stop_for_human_review o/r 1 abc1234 "{}" "${status}" 2>&1 || rc=$?; echo "first_rc=${rc};"
+rc=0; cmd_loop_stop_for_human_review o/r 1 abc1234 "{}" "${status}" 2>&1 || rc=$?; echo "second_rc=${rc};"')"
+  assert_contains "CodeRabbit state ${cr_state}, not asked: the first pass carries on (no exit 16)" "$out" "first_rc=1;"
+  assert_contains "the second pass on the same head carries on too" "$out" "second_rc=1;"
+  assert_contains "the wait is announced" "$out" "AGENT_REVIEW_HUMAN_REVIEW_WAITING_FOR_CODERABBIT"
+  assert_not_contains "no stop is reported while it waits" "$out" "AGENT_REVIEW_HUMAN_REVIEW_REQUESTED"
+  assert_not_contains "the not-asked note is held back while it waits" "$out" "CODERABBIT_NOT_ASKED"
+  if [[ "$(grep -c 'WAITING_FOR_CODERABBIT' <<<"$out")" -eq 1 ]]; then
+    pass_case "the wait is announced once per head (${cr_state})"
+  else
+    fail_case "the wait is announced once per head (${cr_state})"
+  fi
+done
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${stop_stubs}"'
+CR_STATE=rate_limited ASK_OUTSTANDING=1
+export AGENT_REVIEW_HUMAN_REVIEW_CODERABBIT_WAIT_S=60
+cmd_loop_human_review_cr_head=abc1234
+printf -v now_s "%(%s)T" -1
+cmd_loop_human_review_cr_since=$(( now_s - 61 ))
+rc=0; cmd_loop_stop_for_human_review o/r 1 abc1234 "{}" "${status}" 2>&1 || rc=$?; echo "rc=${rc};"')"
+assert_contains "once the wait has run out the stop is exit 16" "$out" "rc=16;"
+assert_contains "and it names the ask command as before" "$out" "CODERABBIT_NOT_ASKED"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${stop_stubs}"'
+CR_STATE=rate_limited ASK_OUTSTANDING=1
+export AGENT_REVIEW_HUMAN_REVIEW_CODERABBIT_WAIT_S=60
+cmd_loop_human_review_cr_head=oldhead
+printf -v now_s "%(%s)T" -1
+cmd_loop_human_review_cr_since=$(( now_s - 999 ))
+rc=0; cmd_loop_stop_for_human_review o/r 1 abc1234 "{}" "${status}" 2>&1 || rc=$?; echo "rc=${rc};"')"
+assert_contains "a new head restarts the clock, so an old head's wait does not end this one" "$out" "rc=1;"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${stop_stubs}"'
+CR_STATE=rate_limited ASK_OUTSTANDING=1
+export AGENT_REVIEW_HUMAN_REVIEW_CODERABBIT_WAIT_S=notanumber
+rc=0; cmd_loop_stop_for_human_review o/r 1 abc1234 "{}" "${status}" 2>&1 || rc=$?; echo "rc=${rc};"')"
+assert_contains "a wait limit that is not a number turns the wait off" "$out" "rc=16;"
+
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${stop_stubs}"'
+CR_STATE=rate_limited ASK_OUTSTANDING=1
+export AGENT_REVIEW_HUMAN_REVIEW_CODERABBIT_WAIT_S=08
+cmd_loop_human_review_cr_head=abc1234
+printf -v now_s "%(%s)T" -1
+cmd_loop_human_review_cr_since=$(( now_s - 9 ))
+rc=0; cmd_loop_stop_for_human_review o/r 1 abc1234 "{}" "${status}" 2>&1 || rc=$?; echo "rc=${rc};"')"
+assert_contains "a limit written with a leading zero is read as decimal, so nine seconds pass 08" "$out" "rc=16;"
+assert_not_contains "and no arithmetic error is printed for it" "$out" "value too great for base"
+
+# An idle CodeRabbit wait-list entry (a failed full-review post left it) must not hold the handoff past the limit:
+# the real cmd_loop_nothing_outstanding, with every other reviewer and check idle.
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+idle_stubs='
+cmd_loop_ready_for_idle_wait() { return 0; }
+agent_review_reviewers_is_disabled() { return 0; }
+agent_review_reviewers_is_enabled() { [[ "$1" == coderabbit ]]; }
+agent_review_named_pr_check_is_pending() { return 1; }
+agent_review_agent_quota_rate_limited_for_agent() { return 1; }
+agent_review_agent_quota_exhausted_for_agent() { return 1; }
+cmd_loop_coderabbit_answer_outstanding() { return 1; }
+cmd_loop_refresh_waiting_agents() { :; }
+agent_review_loop_wait_reset_head() { :; }
+agent_review_loop_wait_agents=coderabbit
+export AGENT_REVIEW_HUMAN_REVIEW_CODERABBIT_WAIT_S=60
+cmd_loop_human_review_cr_head=abc1234
+printf -v now_s "%(%s)T" -1'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${idle_stubs}"'
+cmd_loop_human_review_cr_since=$(( now_s - 10 ))
+rc=0; cmd_loop_nothing_outstanding o/r 1 "{}" "{}" abc1234 1 1 || rc=$?; echo "within=${rc};"
+cmd_loop_human_review_cr_since=$(( now_s - 61 ))
+rc=0; cmd_loop_nothing_outstanding o/r 1 "{}" "{}" abc1234 1 1 || rc=$?; echo "expired=${rc};"')"
+assert_contains "an idle CodeRabbit wait-list entry still holds the handoff inside the wait" "$out" "within=1;"
+assert_contains "an idle CodeRabbit wait-list entry no longer holds it once the wait has run out" "$out" "expired=0;"
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${idle_stubs}"'
+for off in 0 notanumber; do
+  export AGENT_REVIEW_HUMAN_REVIEW_CODERABBIT_WAIT_S=${off}
+  unset cmd_loop_human_review_cr_head
+  rc=0; cmd_loop_nothing_outstanding o/r 1 "{}" "{}" abc1234 1 1 || rc=$?; echo "off_${off}=${rc};"
+done')"
+assert_contains "with the wait off (0) an idle CodeRabbit entry never holds the handoff" "$out" "off_0=0;"
+assert_contains "with a limit that is not a number an idle CodeRabbit entry never holds the handoff" "$out" "off_notanumber=0;"
+
+# The real order: the idle CodeRabbit entry is already in the wait list on the first handoff pass. The bounded wait holds
+# that pass (and announces itself), and the clock it starts must be running so the wait can run out on a later pass, when
+# the guard's idle-entry exemption lets the stop through.
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${idle_stubs}"'
+agent_review_agent_signed_off_on_head() { return 1; }
+cmd_loop_track_outstanding_agent_reviews() { :; }
+agent_review_loop_set_stop() { :; }
+agent_review_coderabbit_head_state() { printf "none\n"; }
+cmd_loop_agent_response_seen() { return 1; }
+status="{\"head_sha\":\"abc1234\",\"human_review_summary\":\"x\"}"
+unset cmd_loop_human_review_cr_head
+export AGENT_REVIEW_HUMAN_REVIEW_CODERABBIT_WAIT_S=60
+cap="$(mktemp)"
+rc=0; cmd_loop_stop_for_human_review o/r 1 abc1234 "{}" "${status}" >"${cap}" 2>&1 || rc=$?; echo "first=${rc};"
+grep -q WAITING_FOR_CODERABBIT "${cap}" && echo "first_announced;"
+echo "clock=${cmd_loop_human_review_cr_head:-unset};"
+printf -v now_s "%(%s)T" -1
+cmd_loop_human_review_cr_since=$(( now_s - 61 ))
+rc=0; cmd_loop_stop_for_human_review o/r 1 abc1234 "{}" "${status}" >"${cap}" 2>&1 || rc=$?; echo "later=${rc};"
+grep -q WAITING_FOR_CODERABBIT "${cap}" && echo "later_announced;"
+rm -f "${cap}"')"
+assert_contains "the first pass, with an idle CodeRabbit entry already listed, is held" "$out" "first=1;"
+assert_contains "that first pass starts the wait clock on the head" "$out" "clock=abc1234;"
+assert_contains "and the wait announces itself on that first pass, with the idle entry already listed" "$out" "first_announced;"
+assert_not_contains "the pass after the wait has run out does not announce the wait again" "$out" "later_announced;"
+assert_contains "a later pass, once the wait has run out, reaches the stop" "$out" "later=16;"
+
+# A head that reaches the wait for the first time with a clock that has already run out (CodeRabbit turned unasked only
+# after the limit): no announcement and no wait.
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case '
+export AGENT_REVIEW_HUMAN_REVIEW_CODERABBIT_WAIT_S=60
+cmd_loop_human_review_cr_head=abc1234
+unset cmd_loop_human_review_cr_noted
+printf -v now_s "%(%s)T" -1
+cmd_loop_human_review_cr_since=$(( now_s - 61 ))
+cap="$(mktemp)"
+rc=0; cmd_loop_human_review_wait_for_coderabbit 1 abc1234 none >"${cap}" 2>&1 || rc=$?
+echo "expired_rc=${rc};"
+grep -q WAITING_FOR_CODERABBIT "${cap}" && echo "announced;"
+rm -f "${cap}"')"
+assert_contains "a wait that has already run out returns 1 at once" "$out" "expired_rc=1;"
+assert_not_contains "and is not announced, even on the first pass that reaches it" "$out" "announced;"
+
+printf '\n=== a CodeRabbit answer that left no check or status is an answer, so the stop does not wait (#1124) ===\n'
+# shellcheck disable=SC2016  # the snippet is script text for the child shell, expanded there
+out="$(run_case "${stop_stubs}"'
+CR_STATE=none ASK_OUTSTANDING=1 RESPONSE_SEEN=0
+rc=0; cmd_loop_stop_for_human_review o/r 1 abc1234 "{}" "${status}" 2>&1 || rc=$?; echo "rc=${rc};"')"
+assert_contains "a current-head CodeRabbit answer with state none reaches the stop at once" "$out" "rc=16;"
+assert_not_contains "and the wait is not announced" "$out" "WAITING_FOR_CODERABBIT"
+assert_not_contains "and no ask command is named for a head CodeRabbit already answered" "$out" "CODERABBIT_NOT_ASKED"
+
+test_summary
