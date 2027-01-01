@@ -10,6 +10,13 @@
 # The From header uses this tool's own name via repo_helpers_email_from_header.
 # DEP_UPDATER_NOTIFIER_REPORT_FROM_NAME overrides that name. The envelope stays bare.
 #
+# Repositories: by default every git clone directly under DEP_UPDATER_NOTIFIER_ROOTS (default ~/work/ai), or the
+# clones named in DEP_UPDATER_NOTIFIER_REPOS. With DEP_UPDATER_NOTIFIER_ORG set, the repositories are instead the
+# ones clu acts on: the org's non-archived repositories (public ones only, like clu, unless
+# DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE=1, which mirrors clu's include_private), narrowed by REPO_SCOPE_INCLUDE / REPO_SCOPE_EXCLUDE
+# (scripts/lib/repo-scope, the same variables clu maps CLU_INCLUDE_REPOS / CLU_EXCLUDE_REPOS to), each shallow-cloned
+# into a temporary directory that is removed when the run ends. DEP_UPDATER_NOTIFIER_REPOS still wins over it.
+#
 # Usage:
 #   dep-updater-notifier [-p|--print]    # write email to stdout instead of sending
 #   dep-updater-notifier [-v|--verbose]  # show timestamped progress on stderr
@@ -116,7 +123,12 @@ append_report() {
 }
 
 cleanup_files=()
+org_clone_root=""
+org_discovery_failed=0
 cleanup_tmpfiles() {
+  if [[ -n "$org_clone_root" ]]; then
+    rm -rf "$org_clone_root" 2>/dev/null || true
+  fi
   [[ ${#cleanup_files[@]} -gt 0 ]] || return 0
   rm -f "${cleanup_files[@]}" 2>/dev/null || true
 }
@@ -127,6 +139,9 @@ source "${script_dir}/lib/runner-bootstrap"
 
 # shellcheck disable=SC1091  # shared helper sourced at runtime; CI shellcheck doesn't use -x
 source "${script_dir}/lib/github-repo-slug"
+
+# shellcheck disable=SC1091  # shared helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/repo-scope"
 
 # dun_runner_print_stream <text>
 # Re-emit jq stream stdout after $(…) capture inside the helper. Command
@@ -323,14 +338,89 @@ dun_record_missing_origin() {
   append_report ""
 }
 
+# discover_org_repos <org>
+# Prints the path of a shallow clone of every repository clu would act on in <org>: not archived, public ones
+# only unless DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE=1 (clu's include_private), narrowed by REPO_SCOPE_INCLUDE /
+# REPO_SCOPE_EXCLUDE. A
+# repository list that cannot be read, a malformed scope, or a clone that fails is reported and the run goes on with
+# what it has, so one bad repository never hides the others.
+discover_org_repos() {
+  local -r org="$1"
+  local jq_expr='.[] | select(.archived == false and .private == false) | .name'
+  local names_file
+  local name
+
+  case "${DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE:-0}" in
+    0) ;;
+    1) jq_expr='.[] | select(.archived == false) | .name' ;;
+    *)
+      # Like clu's CLU_INCLUDE_PRIVATE: a mistyped value must not quietly leave out every private repository.
+      org_discovery_failed=1
+      dun_record_failure "${org}: DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE must be 0 or 1" \
+        "DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE=${DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE}"
+      append_report "=== ${org} === (no repositories scanned: DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE must be 0 or 1)"
+      append_report ""
+      return 0
+      ;;
+  esac
+  if ! repo_scope_validate; then
+    org_discovery_failed=1
+    dun_record_failure "${org}: the repository scope is malformed (REPO_SCOPE_INCLUDE / REPO_SCOPE_EXCLUDE)" \
+      "repo_scope_validate"
+    append_report "=== ${org} === (no repositories scanned: REPO_SCOPE_INCLUDE / REPO_SCOPE_EXCLUDE is malformed)"
+    append_report ""
+    return 0
+  fi
+
+  org_clone_root="$(mktemp -d)"
+  names_file="${org_clone_root}/.names"
+  if ! github_api_exec_with_rate_limit_retry "dep-updater-notifier org repos" -- gh api \
+    "orgs/${org}/repos" --paginate --jq "$jq_expr" >"${names_file}.raw" 2>/dev/null; then
+    org_discovery_failed=1
+    dun_record_failure "${org}: could not list the repositories of the org" "gh api orgs/${org}/repos --paginate"
+    append_report "=== ${org} === (could not list the repositories of the org)"
+    append_report ""
+    return 0
+  fi
+  # The filter reports what it kept and dropped on stderr; cron mails any stderr, so only a verbose run shows it.
+  if [[ "$verbose" == '1' ]]; then
+    repo_scope_filter_names <"${names_file}.raw" >"$names_file"
+  else
+    repo_scope_filter_names <"${names_file}.raw" >"$names_file" 2>/dev/null
+  fi
+
+  while IFS= read -r name || [[ -n "$name" ]]; do
+    [[ -n "$name" ]] || continue
+    # The clone runs inside bash -c, which the executor treats as a write: only a rate-limit answer repeats it, a
+    # timeout or a network error does not. Each attempt still starts by removing its destination, so a clone cut off
+    # partway never makes that repeat fail on an existing directory.
+    if github_api_exec_with_rate_limit_retry "dep-updater-notifier clone ${name}" -- bash -c \
+      'rm -rf -- "$2" && exec gh repo clone "$1" "$2" -- --quiet --depth=1' _ \
+      "${org}/${name}" "${org_clone_root}/${name}" >/dev/null 2>&1; then
+      printf '%s\n' "${org_clone_root}/${name}"
+    else
+      org_discovery_failed=1
+      dun_record_failure "${org}/${name}: could not clone the repository" \
+        "gh repo clone ${org}/${name} -- --depth=1"
+      append_report "=== ${org}/${name} === (could not clone the repository)"
+      append_report ""
+    fi
+  done <"$names_file"
+}
+
 discover_repos() {
   local -r roots_csv="${DEP_UPDATER_NOTIFIER_ROOTS:-$default_repo_root}"
   local -r repos_csv="${DEP_UPDATER_NOTIFIER_REPOS:-}"
+  local -r org="${DEP_UPDATER_NOTIFIER_ORG:-}"
   local root
   local child
 
   if [[ -n "$repos_csv" ]]; then
     tr ':' '\n' <<<"$repos_csv" | sed '/^$/d'
+    return 0
+  fi
+  if [[ -n "$org" ]]; then
+    discover_org_repos "$org"
     return 0
   fi
 
@@ -514,16 +604,25 @@ mapfile -t repos < <(dun_runner_exec_stdout "dep-updater-notifier sort repos" --
 rm -f "$_repo_discover_file"
 
 if (( ${#repos[@]} == 0 )); then
-  discover_cmd="discover_repos (roots: ${DEP_UPDATER_NOTIFIER_ROOTS:-$default_repo_root})"
-  dun_record_failure \
-    'no git repos discovered (set DEP_UPDATER_NOTIFIER_ROOTS/DEP_UPDATER_NOTIFIER_REPOS)' \
-    "$discover_cmd"
-  warn "No git repos discovered (set DEP_UPDATER_NOTIFIER_ROOTS/DEP_UPDATER_NOTIFIER_REPOS)."
-  append_report "=== notifier ==="
-  append_report "No git repos discovered."
-  append_report "Set DEP_UPDATER_NOTIFIER_ROOTS (colon-separated) and/or DEP_UPDATER_NOTIFIER_REPOS."
-  append_report "command: ${discover_cmd}"
-  append_report ""
+  if [[ -n "${DEP_UPDATER_NOTIFIER_ORG:-}" && -z "${DEP_UPDATER_NOTIFIER_REPOS:-}" ]]; then
+    discover_cmd="discover_org_repos ${DEP_UPDATER_NOTIFIER_ORG} (scope include: ${REPO_SCOPE_INCLUDE:-all}, exclude: ${REPO_SCOPE_EXCLUDE:-none})"
+    discover_hint="No repositories of ${DEP_UPDATER_NOTIFIER_ORG} to scan: check DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE and REPO_SCOPE_INCLUDE / REPO_SCOPE_EXCLUDE."
+  else
+    discover_cmd="discover_repos (roots: ${DEP_UPDATER_NOTIFIER_ROOTS:-$default_repo_root})"
+    discover_hint="Set DEP_UPDATER_NOTIFIER_ROOTS (colon-separated), DEP_UPDATER_NOTIFIER_REPOS and/or DEP_UPDATER_NOTIFIER_ORG."
+  fi
+  # A listing, scope or clone failure was already recorded, with its own section, by discover_org_repos.
+  if (( org_discovery_failed == 0 )); then
+    dun_record_failure "no git repos discovered. ${discover_hint}" "$discover_cmd"
+    append_report "=== notifier ==="
+    append_report "No git repos discovered."
+    append_report "$discover_hint"
+    append_report "command: ${discover_cmd}"
+    append_report ""
+  fi
+  if (( org_discovery_failed == 0 )); then
+    warn "No git repos discovered. ${discover_hint}"
+  fi
 fi
 
 if (( ${#repos[@]} > 0 )); then
@@ -569,6 +668,11 @@ for repo in "${repos[@]}"; do
   fi
   if [[ -z "$dep_scan_cmd" ]]; then
     dep_scan_cmd="$(dun_scan_cmd_display "$repo")"
+  fi
+  if [[ -n "$org_clone_root" && "$repo" == "${org_clone_root}/"* ]]; then
+    # The temporary clone is deleted when this run ends, so the command to rerun clones the repository first.
+    # Rebuilt, not edited: the runner shell-quotes the failed command, so the raw path may not appear in it.
+    dep_scan_cmd="gh repo clone ${repo_name} && $(printf '%q' "$dep_updater") --report-json --dir ${repo##*/}"
   fi
 
   if [[ "$verbose" == '1' ]]; then
@@ -781,7 +885,12 @@ body_lines+=("To update:")
 if (( ${#update_repos_paths[@]} > 0 )); then
   for upd_repo in "${update_repos_paths[@]}"; do
     upd_name="$(dun_repo_display_name "$upd_repo")"
-    body_lines+=("  ${upd_name}:  cd ${upd_repo} && ${dep_updater} [--batch] [--security-only]")
+    if [[ -n "$org_clone_root" && "$upd_repo" == "${org_clone_root}/"* ]]; then
+      # An org-mode clone is deleted when this run ends, so the instruction clones the repository first.
+      body_lines+=("  ${upd_name}:  gh repo clone ${upd_name} && cd ${upd_name##*/} && ${dep_updater} [--batch] [--security-only]")
+    else
+      body_lines+=("  ${upd_name}:  cd ${upd_repo} && ${dep_updater} [--batch] [--security-only]")
+    fi
   done
 fi
 

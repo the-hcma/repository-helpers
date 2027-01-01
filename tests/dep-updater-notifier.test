@@ -60,6 +60,7 @@ stage_notifier_bundle() {
   cp scripts/lib/runner-bootstrap "$tmp/bin/lib/runner-bootstrap"
   cp scripts/lib/github-repo-slug "$tmp/bin/lib/github-repo-slug"
   cp scripts/lib/github-api-rate-limit "$tmp/bin/lib/github-api-rate-limit"
+  cp scripts/lib/repo-scope "$tmp/bin/lib/repo-scope"
   stage_gh_not_archived_mock "$tmp"
 }
 
@@ -447,6 +448,192 @@ EOF
     "command: $tmp/bin/dep-updater --report-json --dir $tmp/work/ai/bunnify"
 }
 
+# Org mode: the repositories are the org's non-archived ones narrowed by the repo scope, each cloned shallow into a
+# temporary directory that is gone when the run ends; a clone that fails is reported and the others still run.
+run_org_mode_scans_the_clu_repository_set() {
+  local tmp out gh_log leftovers
+  tmp="$(make_tmpdir)"
+  readonly tmp
+  trap 'rm -rf "$tmp"' RETURN
+
+  mkdir -p "$tmp/.local/bin" "$tmp/tmp"
+  stage_notifier_bundle "$tmp"
+
+  cat >"$tmp/bin/gh" <<'GH_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"${GH_MOCK_LOG:?}"
+if [[ "${1:-}" == 'api' && "${2:-}" == 'orgs/the-hcma/repos' ]]; then
+  [[ "${GH_MOCK_LIST_FAILS:-0}" == '1' ]] && exit 1
+  [[ "${GH_MOCK_LIST_EMPTY:-0}" == '1' ]] && exit 0
+  printf '%s\n' alpha beta sandbox brokenclone
+  exit 0
+fi
+if [[ "${1:-}" == 'api' && "${2:-}" == repos/* ]]; then
+  printf 'false\n'
+  exit 0
+fi
+if [[ "${1:-}" == 'repo' && "${2:-}" == 'clone' ]]; then
+  slug="$3"
+  dest="$4"
+  [[ "$slug" == 'the-hcma/brokenclone' || "${GH_MOCK_CLONE_FAILS:-0}" == '1' ]] && exit 1
+  mkdir -p "$dest"
+  git -C "$dest" init --quiet
+  git -C "$dest" remote add origin "https://github.com/${slug}.git"
+  exit 0
+fi
+printf 'unexpected gh invocation: %s\n' "$*" >&2
+exit 1
+GH_EOF
+  cat >"$tmp/bin/dep-updater" <<'DU_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+dir=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dir) dir="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [[ "${DU_MOCK_FAIL:-0}" == '1' ]]; then
+  printf '%s\n' 'ERROR: simulated scan boom' >&2
+  exit 2
+fi
+if [[ "$(basename "$dir")" == 'alpha' ]]; then
+  printf '%s' '{"has_updates":true,"has_cves":false,"updates":[{"ecosystem":"gha","package":"actions/checkout","from":"v4","to":"v5"}],"cves":[]}'
+else
+  printf '%s' '{"has_updates":false,"has_cves":false,"updates":[],"cves":[]}'
+fi
+DU_EOF
+  chmod +x "$tmp/bin/gh" "$tmp/bin/dep-updater" "$tmp/bin/dep-updater-notifier"
+  cp "$tmp/bin/gh" "$tmp/.local/bin/gh"
+
+  out="$(env -u DEP_UPDATER_ENV_FILE -u REPO_SCOPE_INCLUDE -u REPO_SCOPE_EXCLUDE -u DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE \
+    -u DEP_UPDATER_NOTIFIER_ROOTS -u DEP_UPDATER_NOTIFIER_REPOS HOME="$tmp" TMPDIR="$tmp/tmp" PATH="$(notifier_test_path "$tmp")" \
+    REPO_HELPERS_TEST_MODE=1 DEP_UPDATER_NOTIFIER_ORG=the-hcma REPO_SCOPE_EXCLUDE=sandbox \
+    GH_MOCK_LOG="$tmp/gh.log" "$tmp/bin/dep-updater-notifier" --print 2>"$tmp/stderr.quiet" || true)"
+  gh_log="$(cat "$tmp/gh.log")"
+  assert_not_contains 'org mode keeps the repository-scope note off stderr unless verbose' \
+    "$(cat "$tmp/stderr.quiet")" "NOTE: REPO_SCOPE"
+
+  env -u DEP_UPDATER_ENV_FILE -u REPO_SCOPE_INCLUDE -u DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE \
+    -u DEP_UPDATER_NOTIFIER_ROOTS -u DEP_UPDATER_NOTIFIER_REPOS HOME="$tmp" TMPDIR="$tmp/tmp" \
+    PATH="$(notifier_test_path "$tmp")" REPO_HELPERS_TEST_MODE=1 DEP_UPDATER_NOTIFIER_ORG=the-hcma \
+    REPO_SCOPE_EXCLUDE=sandbox GH_MOCK_LOG="$tmp/gh0.log" "$tmp/bin/dep-updater-notifier" --print --verbose \
+    >/dev/null 2>"$tmp/stderr.verbose" || true
+  assert_contains 'org mode shows the repository-scope note on stderr when verbose' \
+    "$(cat "$tmp/stderr.verbose")" "NOTE: REPO_SCOPE kept="
+
+  assert_contains 'org mode lists the repository with updates' "$out" "=== the-hcma/alpha ==="
+  assert_contains 'org mode lists its package' "$out" "actions/checkout"
+  assert_contains 'org mode reports a repository that could not be cloned' "$out" \
+    "=== the-hcma/brokenclone === (could not clone the repository)"
+  assert_not_contains 'org mode leaves out a repository the scope excludes' "$out" "=== the-hcma/sandbox ==="
+  assert_contains 'org mode tells the reader to clone the repository, because its temporary clone is deleted' "$out" \
+    "the-hcma/alpha:  gh repo clone the-hcma/alpha && cd alpha && "
+  assert_not_contains 'org mode never points the reader at a deleted temporary clone' "$out" "cd $tmp/tmp"
+  assert_not_contains 'org mode never clones a repository the scope excludes' \
+    "$(grep 'repo clone' <<<"$gh_log")" "sandbox"
+  assert_contains 'org mode asks only for non-archived repositories' "$gh_log" '.archived == false'
+  assert_contains 'org mode reads public repositories only by default, like clu' "$gh_log" '.private == false'
+  leftovers="$(find "$tmp/tmp" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
+  if [[ "$leftovers" == '0' ]]; then
+    pass_case 'org mode removes its clones when the run ends'
+  else
+    fail_case "org mode removes its clones when the run ends (${leftovers} left)"
+  fi
+
+  env -u DEP_UPDATER_ENV_FILE -u REPO_SCOPE_INCLUDE -u REPO_SCOPE_EXCLUDE -u DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE \
+    -u DEP_UPDATER_NOTIFIER_ROOTS -u DEP_UPDATER_NOTIFIER_REPOS HOME="$tmp" TMPDIR="$tmp/tmp" PATH="$(notifier_test_path "$tmp")" \
+    REPO_HELPERS_TEST_MODE=1 DEP_UPDATER_NOTIFIER_ORG=the-hcma DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE=1 \
+    GH_MOCK_LOG="$tmp/gh2.log" "$tmp/bin/dep-updater-notifier" --print >/dev/null 2>&1 || true
+  assert_contains 'org mode lists the org when private repositories are asked for' "$(cat "$tmp/gh2.log")" \
+    'orgs/the-hcma/repos'
+  assert_contains 'org mode then reads every non-archived repository, like clu include_private' \
+    "$(cat "$tmp/gh2.log")" '.[] | select(.archived == false) | .name'
+  assert_not_contains 'org mode includes private repositories when asked, like clu include_private' \
+    "$(cat "$tmp/gh2.log")" '.private == false'
+
+  out="$(env -u DEP_UPDATER_ENV_FILE -u REPO_SCOPE_INCLUDE -u REPO_SCOPE_EXCLUDE -u DEP_UPDATER_NOTIFIER_ROOTS \
+    -u DEP_UPDATER_NOTIFIER_REPOS HOME="$tmp" TMPDIR="$tmp/tmp" PATH="$(notifier_test_path "$tmp")" \
+    REPO_HELPERS_TEST_MODE=1 DEP_UPDATER_NOTIFIER_ORG=the-hcma DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE=true \
+    GH_MOCK_LOG="$tmp/gh8.log" "$tmp/bin/dep-updater-notifier" --print 2>/dev/null || true)"
+  assert_contains 'org mode refuses a private-repository setting that is not 0 or 1' "$out" \
+    "DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE must be 0 or 1"
+  assert_not_contains 'a bad private-repository setting lists no repositories' "$(cat "$tmp/gh8.log")" \
+    'orgs/the-hcma/repos'
+
+  out="$(env -u DEP_UPDATER_ENV_FILE -u REPO_SCOPE_INCLUDE -u REPO_SCOPE_EXCLUDE -u DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE \
+    -u DEP_UPDATER_NOTIFIER_ROOTS -u DEP_UPDATER_NOTIFIER_REPOS HOME="$tmp" TMPDIR="$tmp/tmp" PATH="$(notifier_test_path "$tmp")" \
+    REPO_HELPERS_TEST_MODE=1 DEP_UPDATER_NOTIFIER_ORG=the-hcma GH_MOCK_LIST_FAILS=1 \
+    GH_MOCK_LOG="$tmp/gh3.log" "$tmp/bin/dep-updater-notifier" --print 2>/dev/null || true)"
+  assert_contains 'org mode says so when the repository list cannot be read' "$out" \
+    "could not list the repositories of the org"
+  assert_not_contains 'an unreadable list is not also reported as no repositories discovered' "$out" \
+    "No git repos discovered"
+
+  out="$(env -u DEP_UPDATER_ENV_FILE -u REPO_SCOPE_INCLUDE -u REPO_SCOPE_EXCLUDE -u DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE \
+    -u DEP_UPDATER_NOTIFIER_ROOTS -u DEP_UPDATER_NOTIFIER_REPOS HOME="$tmp" TMPDIR="$tmp/tmp" \
+    PATH="$(notifier_test_path "$tmp")" REPO_HELPERS_TEST_MODE=1 DEP_UPDATER_NOTIFIER_ORG=the-hcma \
+    GH_MOCK_LIST_EMPTY=1 GH_MOCK_LOG="$tmp/gh4.log" "$tmp/bin/dep-updater-notifier" --print 2>/dev/null || true)"
+  assert_contains 'org mode names the org and the scope settings when it has nothing to scan' "$out" \
+    "No repositories of the-hcma to scan: check DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE and REPO_SCOPE_INCLUDE"
+  assert_not_contains 'org mode does not point at the scan roots when it has nothing to scan' "$out" \
+    "DEP_UPDATER_NOTIFIER_ROOTS"
+
+  out="$(env -u DEP_UPDATER_ENV_FILE -u REPO_SCOPE_INCLUDE -u REPO_SCOPE_EXCLUDE -u DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE \
+    -u DEP_UPDATER_NOTIFIER_ROOTS -u DEP_UPDATER_NOTIFIER_REPOS HOME="$tmp" TMPDIR="$tmp/tmp" \
+    PATH="$(notifier_test_path "$tmp")" REPO_HELPERS_TEST_MODE=1 DEP_UPDATER_NOTIFIER_ORG=the-hcma DU_MOCK_FAIL=1 \
+    GH_MOCK_LOG="$tmp/gh9.log" "$tmp/bin/dep-updater-notifier" --print 2>/dev/null || true)"
+  assert_contains 'org mode names the repository whose scan failed' "$out" "the-hcma/alpha"
+  assert_contains 'a failed org-mode scan gives a command that clones the repository first' "$out" \
+    "command: gh repo clone the-hcma/alpha && "
+  assert_contains 'the command to rerun uses the clone it makes, not the deleted temporary one' "$out" \
+    "--report-json --dir alpha"
+  assert_not_contains 'a failed org-mode scan never points at the deleted temporary clone' "$out" "$tmp/tmp"
+
+  mkdir -p "$tmp/t m p"
+  out="$(env -u DEP_UPDATER_ENV_FILE -u REPO_SCOPE_INCLUDE -u REPO_SCOPE_EXCLUDE -u DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE \
+    -u DEP_UPDATER_NOTIFIER_ROOTS -u DEP_UPDATER_NOTIFIER_REPOS HOME="$tmp" TMPDIR="$tmp/t m p" \
+    PATH="$(notifier_test_path "$tmp")" REPO_HELPERS_TEST_MODE=1 DEP_UPDATER_NOTIFIER_ORG=the-hcma DU_MOCK_FAIL=1 \
+    GH_MOCK_LOG="$tmp/gh10.log" "$tmp/bin/dep-updater-notifier" --print 2>/dev/null || true)"
+  assert_contains 'a failed org-mode scan still clones first when TMPDIR has a space' "$out" \
+    "command: gh repo clone the-hcma/alpha && "
+  assert_contains 'the rerun command uses the clone it makes when TMPDIR has a space' "$out" "--report-json --dir alpha"
+  assert_not_contains 'a space in TMPDIR does not leave the deleted temporary clone in the command' "$out" "t\\ m\\ p"
+
+  # A named clone wins over the org: the org is never listed and only that clone is scanned.
+  stage_clone_with_origin "$tmp/named/alpha" 'the-hcma/alpha'
+  out="$(env -u DEP_UPDATER_ENV_FILE -u REPO_SCOPE_INCLUDE -u REPO_SCOPE_EXCLUDE -u DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE \
+    -u DEP_UPDATER_NOTIFIER_ROOTS HOME="$tmp" TMPDIR="$tmp/tmp" PATH="$(notifier_test_path "$tmp")" \
+    REPO_HELPERS_TEST_MODE=1 DEP_UPDATER_NOTIFIER_ORG=the-hcma DEP_UPDATER_NOTIFIER_REPOS="$tmp/named/alpha" \
+    GH_MOCK_LOG="$tmp/gh7.log" "$tmp/bin/dep-updater-notifier" --print 2>/dev/null || true)"
+  assert_contains 'a named clone is scanned even when an org is set' "$out" "=== the-hcma/alpha ==="
+  assert_not_contains 'the org is not listed when a clone is named' "$(cat "$tmp/gh7.log")" 'orgs/the-hcma/repos'
+  assert_not_contains 'the org is not cloned when a clone is named' "$(cat "$tmp/gh7.log")" 'repo clone'
+
+  out="$(env -u DEP_UPDATER_ENV_FILE -u REPO_SCOPE_INCLUDE -u DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE \
+    -u DEP_UPDATER_NOTIFIER_ROOTS -u DEP_UPDATER_NOTIFIER_REPOS HOME="$tmp" TMPDIR="$tmp/tmp" \
+    PATH="$(notifier_test_path "$tmp")" REPO_HELPERS_TEST_MODE=1 DEP_UPDATER_NOTIFIER_ORG=the-hcma \
+    REPO_SCOPE_EXCLUDE='bad/name' GH_MOCK_LOG="$tmp/gh6.log" "$tmp/bin/dep-updater-notifier" --print 2>/dev/null || true)"
+  assert_contains 'org mode says so when the repository scope is malformed' "$out" \
+    "REPO_SCOPE_INCLUDE / REPO_SCOPE_EXCLUDE is malformed"
+  assert_not_contains 'a malformed scope is not also reported as no repositories discovered' "$out" \
+    "No git repos discovered"
+  assert_not_contains 'a malformed scope lists no repositories' "$(cat "$tmp/gh6.log")" 'orgs/the-hcma/repos'
+
+  out="$(env -u DEP_UPDATER_ENV_FILE -u REPO_SCOPE_INCLUDE -u REPO_SCOPE_EXCLUDE -u DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE \
+    -u DEP_UPDATER_NOTIFIER_ROOTS -u DEP_UPDATER_NOTIFIER_REPOS HOME="$tmp" TMPDIR="$tmp/tmp" \
+    PATH="$(notifier_test_path "$tmp")" REPO_HELPERS_TEST_MODE=1 DEP_UPDATER_NOTIFIER_ORG=the-hcma \
+    GH_MOCK_CLONE_FAILS=1 GH_MOCK_LOG="$tmp/gh5.log" "$tmp/bin/dep-updater-notifier" --print 2>/dev/null || true)"
+  assert_contains 'org mode reports each clone that failed' "$out" \
+    "=== the-hcma/alpha === (could not clone the repository)"
+  assert_not_contains 'failed clones are not also blamed on the scope settings' "$out" \
+    "No repositories of the-hcma to scan"
+  assert_not_contains 'failed clones are not also reported as no repositories discovered' "$out" \
+    "No git repos discovered"
+}
+
 run_skips_archived_repos() {
   local tmp out err
   tmp="$(make_tmpdir)"
@@ -756,6 +943,16 @@ run_skips_archived_repos
 
 echo "=== discovery: skips clones without GitHub origin and warns ==="
 run_no_origin_skips_with_actionable_warning
+
+echo "=== static: org mode removes a clone destination before every attempt ==="
+if grep -q 'rm -rf -- .* && exec gh repo clone ' "${script_dir}/../scripts/dep-updater-notifier"; then
+  pass_case 'each clone attempt starts by removing its destination, so a retry never meets a partial clone'
+else
+  fail_case 'each clone attempt starts by removing its destination, so a retry never meets a partial clone'
+fi
+
+echo "=== discovery: org mode scans the clu repository set ==="
+run_org_mode_scans_the_clu_repository_set
 
 echo "=== discovery: skips directory symlinks under the scan root ==="
 run_skips_directory_symlinks
