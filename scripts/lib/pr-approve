@@ -25,7 +25,10 @@ import argparse
 import contextlib
 import datetime
 import email.utils
+import functools
 import http.client
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -201,14 +204,6 @@ def _refusal(pull: Any, args: argparse.Namespace) -> str | None:
         return f"ERROR: APPROVER_HEAD_CHANGED pr=#{args.pr} repo={args.repo} expected={args.head} actual={head}"
     return None
 
-# Files a dependency update is expected to touch (manifests, lockfiles and the pins dep-updater owns). A PR that also
-# changes anything else, such as a source edit made by an automatic lint fix, is left for its owner to read.
-_DEP_FILE = re.compile(
-    r"(^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|uv\.lock"
-    r"|requirements[^/]*\.txt|Pipfile|Pipfile\.lock|poetry\.lock|Cargo\.toml|Cargo\.lock|\.pre-commit-config\.ya?ml"
-    r"|action\.ya?ml|Dockerfile[^/]*|[^/]*\.Dockerfile)$"
-    r"|^\.github/workflows/[^/]+\.ya?ml$"
-)
 LIST_PAGES_MAX = 10
 
 
@@ -226,37 +221,22 @@ def _pages(token: str, path: str, key: str = "") -> list[Any]:
     raise Failure(f"APPROVER_LIST_TOO_LONG path={path.split('?')[0]}")
 
 
-def _required_contexts(token: str, args: argparse.Namespace, base: str) -> list[str]:
-    """Contexts the base branch requires: ruleset rules and classic protection (the branch endpoint shows the latter
-    to a reader with push access). An unreadable list fails closed."""
-    found: list[str] = []
-    for rule in _pages(token, f"/repos/{args.repo}/rules/branches/{base}"):
-        if rule.get("type") == "required_status_checks":
-            for item in ((rule.get("parameters") or {}).get("required_status_checks")) or []:
-                found.append(str(item.get("context", "")))
+Required = tuple[str, int]  # (context, the app that must produce it; 0 = any)
+
+
+def _required_contexts(token: str, args: argparse.Namespace, base: str) -> list[Required]:
+    """Checks the base branch requires: ruleset rules (with their integration id) and classic protection (with its app
+    id; the branch endpoint shows it to a reader with push access). An unreadable list fails closed."""
+    rules = _pages(token, f"/repos/{args.repo}/rules/branches/{base}")
     branch, _ = request(token, "GET", f"/repos/{args.repo}/branches/{base}", None, True)
-    classic = ((branch or {}).get("protection") or {}).get("required_status_checks") or {}
-    found.extend(str(c) for c in classic.get("contexts") or [])
-    found.extend(str(c.get("context", "")) for c in classic.get("checks") or [])
-    return [name for name in found if name]
+    return _rules().required_contexts(rules, branch)
 
 
-def _passed_contexts(token: str, args: argparse.Namespace) -> set[str]:
-    """Names that ended green on the head. Among check runs of one name GitHub uses the newest, so an older cancelled
-    or failed run does not count against a newer green one. A commit status is a separate result of the same name:
-    when one exists and is not green, the name is not passed, because GitHub needs both to pass."""
-    ok = {"success", "neutral", "skipped"}
-    newest: dict[str, tuple[int, bool]] = {}
-    for run in _pages(token, f"/repos/{args.repo}/commits/{args.head}/check-runs", "check_runs"):
-        green = run.get("status") == "completed" and run.get("conclusion") in ok
-        name, rank = str(run.get("name")), int(run.get("id") or 0)
-        if name not in newest or rank > newest[name][0]:
-            newest[name] = (rank, green)
-    good = {name for name, (_, green) in newest.items() if green}
-    bad = {name for name, (_, green) in newest.items() if not green}
-    for item in _pages(token, f"/repos/{args.repo}/commits/{args.head}/status", "statuses"):
-        (good if item.get("state") == "success" else bad).add(str(item.get("context")))
-    return good - bad
+def _results(token: str, args: argparse.Namespace) -> tuple[dict[tuple[str, int], tuple[int, bool]], dict[str, bool]]:
+    """The newest check run of each (name, app) with whether it is green, and the commit statuses by context."""
+    runs = _pages(token, f"/repos/{args.repo}/commits/{args.head}/check-runs", "check_runs")
+    statuses = {str(i.get("context")): i.get("state") == "success" for i in _pages(token, f"/repos/{args.repo}/commits/{args.head}/status", "statuses")}
+    return _rules().newest_runs(runs), statuses
 
 
 def _checks_refusal(token: str, args: argparse.Namespace, pull: Any) -> str | None:
@@ -264,17 +244,33 @@ def _checks_refusal(token: str, args: argparse.Namespace, pull: Any) -> str | No
     closed. A token that may not read check runs or statuses (a private repository, 403 or 404) skips the rest of the
     gate with a note, because dep-updater approves only after its own green reading."""
     base = urllib.parse.quote(str(((pull or {}).get("base") or {}).get("ref", "main")), safe="")
-    required = set(_required_contexts(token, args, base))
+    required = sorted(set(_required_contexts(token, args, base)))
     try:
-        missing = sorted(required - _passed_contexts(token, args)) if required else []
+        newest, statuses = _results(token, args) if required else ({}, {})
     except Failure as exc:
         if "http=403" not in str(exc) and "http=404" not in str(exc):
             raise
         print(f"NOTE: APPROVER_CHECKS_UNREADABLE pr=#{args.pr} repo={args.repo} reason={exc}")
         return None
+    missing = [f"{name}@app{app}" if app else name for name, app in required if not _rules().is_green((name, app), newest, statuses)]
     if missing:
         return f"ERROR: APPROVER_REQUIRED_CHECKS_NOT_GREEN pr=#{args.pr} repo={args.repo} checks={','.join(missing)}"
     return None
+
+
+@functools.lru_cache(maxsize=1)
+def _rules() -> Any:
+    """Load (once) the pure rules next to this file (pr-approve-patch: files, patches, required checks)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pr-approve-patch")
+    sys.dont_write_bytecode = True
+    try:
+        loader = importlib.machinery.SourceFileLoader("pr_approve_patch", path)
+        spec = importlib.util.spec_from_loader("pr_approve_patch", loader)
+        module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+        loader.exec_module(module)
+    except Exception as exc:  # any failure to load the rules refuses; the reason is the class only
+        raise Failure(f"APPROVER_RULES_UNAVAILABLE reason={exc.__class__.__name__}") from exc
+    return module
 
 
 def _base_of(pull: Any) -> tuple[str, str]:
@@ -283,17 +279,28 @@ def _base_of(pull: Any) -> tuple[str, str]:
     return str(base.get("ref", "")), str(base.get("sha", ""))
 
 
+def _files_refusal(token: str, args: argparse.Namespace) -> str | None:
+    """Refuse a PR that touches a file a dependency update does not own, or changes one in a way that is not a version
+    or pin change."""
+    files = _pages(token, f"/repos/{args.repo}/pulls/{args.pr}/files")
+    stray = _rules().stray_files(files)
+    if stray:
+        return f"ERROR: APPROVER_UNEXPECTED_FILES pr=#{args.pr} repo={args.repo} files={','.join(stray[:5])} count={len(stray)}"
+    odd = _rules().unexpected_changes(files)
+    if odd:
+        return f"ERROR: APPROVER_UNEXPECTED_CHANGES pr=#{args.pr} repo={args.repo} files={','.join(odd[:5])} count={len(odd)}"
+    return None
+
+
 def _content_refusal(token: str, args: argparse.Namespace, pull: Any) -> str | None:
     """Refuse a PR whose required checks are not green, whose files go beyond dependency files or whose commits are
     not all verified. Reads only; a read that fails propagates and ends the approval with an ERROR line."""
     refusal = _checks_refusal(token, args, pull)
     if refusal:
         return refusal
-    files = _pages(token, f"/repos/{args.repo}/pulls/{args.pr}/files")
-    names = [str(f.get(key, "")) for f in files for key in ("filename", "previous_filename") if f.get(key)]
-    stray = [name for name in names if not _DEP_FILE.search(name)]
-    if stray:
-        return f"ERROR: APPROVER_UNEXPECTED_FILES pr=#{args.pr} repo={args.repo} files={','.join(stray[:5])} count={len(stray)}"
+    refusal = _files_refusal(token, args)
+    if refusal:
+        return refusal
     commits = _pages(token, f"/repos/{args.repo}/pulls/{args.pr}/commits")
     if len(commits) != int((pull or {}).get("commits", len(commits))):
         return f"ERROR: APPROVER_COMMITS_INCOMPLETE pr=#{args.pr} repo={args.repo} read={len(commits)}"

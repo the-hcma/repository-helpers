@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Pure rules for scripts/lib/pr-approve: which files a dependency update may touch, whether a patch is a version or pin
+change, and which required checks are green.
+
+A dependency update changes version strings and pins, nothing else. `unexpected_changes` takes the file entries of
+GitHub's pull request files endpoint and returns the files that changed in any other way: an added script, a workflow
+step that is not a `uses:` pin, a Dockerfile instruction other than FROM, a dependency that points at a path or a git
+source, or a change too large for GitHub to show (no patch). Lockfiles are not judged line by line: their resolution is
+the package manager's own output, and a lockfile diff is often too large to be shown.
+
+Not a command: pr-approve loads it by path.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+_VERSION = r"\d[0-9A-Za-z.+!*\-]*"
+_SPEC = rf"[\^~<>=!]*\s*{_VERSION}"
+_LOCKFILE = re.compile(
+    r"(^|/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|uv\.lock|Pipfile\.lock|poetry\.lock|Cargo\.lock)$"
+)
+_JSON_PIN = re.compile(rf'^\s*"[^"\s]+"\s*:\s*"(?:npm:[A-Za-z@][\w.\-/]*@)?{_SPEC}(?:\s*(?:\|\||,)?\s*{_SPEC})*"\s*,?\s*$')
+_OP = r"(?:===|==|>=|<=|~=|!=|<|>)"
+_PYTHON_SPEC = rf"{_OP}\s*{_VERSION}(?:\s*,\s*{_OP}\s*{_VERSION})*"
+_MARKER = r"""(?:;[\w\s.,<>=!~()'"*\-]*)?"""
+_PYTHON_PIN = re.compile(
+    rf'^\s*"?[A-Za-z0-9][A-Za-z0-9._\-]*(?:\[[A-Za-z0-9,._\-]+\])?\s*{_PYTHON_SPEC}\s*{_MARKER}"?\s*,?\s*\\?\s*(?:#.*)?$'
+)
+_PYTHON_ARRAY = re.compile(r"^\s*[A-Za-z0-9_.\-]+\s*=\s*\[(.*)\]\s*,?\s*$")
+_PYTHON_SPEC_RE = re.compile(_PYTHON_SPEC)
+_HASH = re.compile(r"^\s*--hash=sha256:[0-9a-f]{64}\s*\\?$")
+_TOML_PIN = re.compile(rf'^\s*[A-Za-z0-9_.\-]+\s*=\s*"(?:{_SPEC}|\*)(?:\s*,\s*{_SPEC})*"\s*$')
+_TOML_TABLE = re.compile(r'^\s*[A-Za-z0-9_.\-]+\s*=\s*\{[^}]*\bversion\s*=\s*"[^"]+"[^}]*\}\s*$')
+_TOML_SOURCES = re.compile(r"\b(path|git|branch|rev|tag|registry|index|source)\s*=")
+_USES = re.compile(r"^\s*(?:-\s*)?uses:\s*[A-Za-z0-9._/\-]+@(?:v?\d[A-Za-z0-9._\-]*|[0-9a-f]{40})\s*(?:#.*)?$")
+_FROM = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?[A-Za-z0-9._:/@\-${}]+(?:\s+AS\s+\S+)?\s*$", re.IGNORECASE)
+_REV = re.compile(r"^\s*rev:\s*[\"']?(?:v?\d[A-Za-z0-9._\-]*|[0-9a-f]{40})[\"']?\s*(?:#.*)?$")
+
+# Files a dependency update is expected to touch (manifests, lockfiles and the pins dep-updater owns). A PR that also
+# changes anything else, such as a source edit made by an automatic lint fix, is left for its owner to read.
+_DEP_FILE = re.compile(
+    r"(^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|uv\.lock"
+    r"|requirements[^/]*\.txt|Pipfile|Pipfile\.lock|poetry\.lock|Cargo\.toml|Cargo\.lock|\.pre-commit-config\.ya?ml"
+    r"|action\.ya?ml|Dockerfile[^/]*|[^/]*\.Dockerfile)$"
+    r"|^\.github/workflows/[^/]+\.ya?ml$"
+)
+
+
+def _toml_ok(text: str) -> bool:
+    if _TOML_PIN.match(text):
+        return True
+    return bool(_TOML_TABLE.match(text)) and not _TOML_SOURCES.search(text)
+
+
+def _python_ok(text: str) -> bool:
+    """A requirement line, or a one-line array of quoted requirements."""
+    array = _PYTHON_ARRAY.match(text)
+    if array:
+        items = re.findall(r'"([^"]*)"', array.group(1))
+        return bool(items) and all(_PYTHON_PIN.match(item) for item in items)
+    return bool(_PYTHON_PIN.match(text)) or _toml_ok(text)
+
+
+_DOCKERFILE = re.compile(r"(^Dockerfile|\.Dockerfile$)")
+_RULES: list[tuple[re.Pattern[str], Any]] = [
+    (re.compile(r"^package\.json$"), lambda text: bool(_JSON_PIN.match(text))),
+    (re.compile(r"^(pyproject\.toml|Pipfile)$"), _python_ok),
+    (re.compile(r"^requirements"), lambda text: bool(_PYTHON_PIN.match(text) or _HASH.match(text))),
+    (re.compile(r"^Cargo\.toml$"), _toml_ok),
+    (re.compile(r"^\.pre-commit-config"), lambda text: bool(_REV.match(text))),
+    (_DOCKERFILE, lambda text: bool(_FROM.match(text)) and _docker_tag_ok(text)),
+]
+_REF = re.compile(r"@\S+")
+_JSON_VALUE = re.compile(r'^(\s*"[^"]+"\s*:\s*"(?:npm:(?:@[^/@"]+/)?[^@"]+@)?)[^"]*(".*)$')
+_TOML_VALUE = re.compile(r'("|\bversion\s*=\s*")(?:[\^~<>=!*\s\d][^"]*)(")')
+_FROM_IMAGE = re.compile(r"^(\s*FROM\s+(?:--\S+\s+)?)(\S+)(.*)$", re.IGNORECASE)
+
+
+def _docker_shape(text: str) -> str:
+    """A FROM line with only the image tag and digest blanked (a registry port is not a tag)."""
+    match = _FROM_IMAGE.match(text)
+    if not match:
+        return text
+    image = re.sub(r"@sha256:[0-9a-f]{64}", "", match.group(2))
+    name, sep, tag = image.rpartition(":")
+    if not sep or "/" in tag:
+        return f"{match.group(1)}{image}{match.group(3)}"
+    return f"{match.group(1)}{name}:V{match.group(3)}"
+
+
+def _strip_comment(text: str) -> str:
+    """The line without a trailing `#` comment; a `#` inside quotes is text."""
+    quote = ""
+    for index, char in enumerate(text):
+        if char in "'\"":
+            quote = "" if quote == char else (quote or char)
+        elif char == "#" and not quote:
+            return text[:index].rstrip()
+    return text
+
+
+def _docker_tag_ok(text: str) -> bool:
+    """A FROM image has no tag, or a tag that starts like a version (a registry port is not a tag)."""
+    match = _FROM_IMAGE.match(text)
+    image = re.sub(r"@sha256:[0-9a-f]{64}", "", match.group(2)) if match else ""
+    name, sep, tag = image.rpartition(":")
+    return "$" not in image and (not sep or "/" in tag or bool(re.match(r"v?\d", tag)))
+
+
+def _line_ok(name: str, text: str) -> bool:
+    """Whether one added or removed line of `name` is shaped like a version or pin change."""
+    base = name.rsplit("/", 1)[-1]
+    text = _strip_comment(text)
+    for pattern, judge in _RULES:
+        if pattern.search(base):
+            return bool(judge(text))
+    return bool(_USES.match(text))
+
+
+def _shape(name: str, text: str) -> str:
+    """A line with its version parts blanked: what has to stay the same between a removed and an added line. Names,
+    keys, registries and everything else is kept, so a renamed or swapped dependency does not pair."""
+    base = name.rsplit("/", 1)[-1]
+    text = text.strip().rstrip("\\").rstrip(",").strip()
+    if base.startswith(".pre-commit-config"):
+        return re.sub(r"rev:.*", "rev:", text)
+    text = _strip_comment(text)
+    if base == "package.json":
+        return _JSON_VALUE.sub(r"\1V\2", text)
+    if base in ("Cargo.toml", "Pipfile") or base == "pyproject.toml":
+        return _PYTHON_SPEC_RE.sub("~", _TOML_VALUE.sub(r"\1V\2", text))
+    if base.startswith("requirements"):
+        return _PYTHON_SPEC_RE.sub("~", text)
+    if _DOCKERFILE.search(base):
+        return _docker_shape(text)
+    return _REF.sub("@", text)
+
+
+def _blocks(patch: str) -> list[tuple[list[str], list[str]]]:
+    """The (removed, added) lines of each change block: a run of changed lines with no unchanged line or hunk header
+    between. GitHub's patch field holds hunks with no file headers."""
+    blocks: list[tuple[list[str], list[str]]] = []
+    removed: list[str] = []
+    added: list[str] = []
+    for line in patch.split("\n") + [" "]:
+        if line[:1] == "-":
+            removed.append(line[1:])
+        elif line[:1] == "+":
+            added.append(line[1:])
+        elif line[:1] == "\\":
+            continue  # "\ No newline at end of file" belongs to the line before it
+        elif removed or added:
+            blocks.append((removed, added))
+            removed, added = [], []
+    return blocks
+
+
+def _block_ok(name: str, removed: list[str], added: list[str]) -> bool:
+    if not all(_line_ok(name, text) for text in removed + added):
+        return False
+    if any(_HASH.match(t) for t in removed) and not any(_HASH.match(t) for t in added):
+        return False  # dropping every hash line would switch hash checking off
+    pairs = [[_shape(name, t) for t in side if not _HASH.match(t)] for side in (removed, added)]
+    return pairs[0] == pairs[1]
+
+
+def _is_version_change(name: str, patch: str) -> bool:
+    """Every changed line is pin-shaped and, in each change block, the removed lines pair in order with the added lines,
+    which differ only in their versions (hash lines are not paired: a new release can carry other files). A line moved
+    to another place, added or dropped does not pair."""
+    return all(_block_ok(name, removed, added) for removed, added in _blocks(patch))
+
+
+def _entry_ok(entry: dict[str, Any]) -> bool:
+    """One changed file: modified in place (no add, delete, rename or copy), and a lockfile by its own tool's output or
+    a non-empty patch of version or pin changes."""
+    name = str(entry.get("filename", ""))
+    if entry.get("status", "modified") != "modified":
+        return False
+    if _LOCKFILE.search(name):
+        return True
+    patch = entry.get("patch")
+    return isinstance(patch, str) and bool(patch.strip()) and _is_version_change(name, patch)
+
+
+def unexpected_changes(files: list[dict[str, Any]]) -> list[str]:
+    """Names of the files whose change is not a version or pin change."""
+    return [str(entry.get("filename", "")) for entry in files if not _entry_ok(entry)]
+
+
+def stray_files(files: list[dict[str, Any]]) -> list[str]:
+    """Names (current and previous) of changed files that are not dependency manifests, lockfiles or pins."""
+    names = [str(f.get(key, "")) for f in files for key in ("filename", "previous_filename") if f.get(key)]
+    return [name for name in names if not _DEP_FILE.search(name)]
+
+
+def _ruleset_contexts(rules: list[Any]) -> list[tuple[str, int]]:
+    found: list[tuple[str, int]] = []
+    for rule in rules:
+        params = rule.get("parameters") or {}
+        items = params.get("required_status_checks") if rule.get("type") == "required_status_checks" else None
+        found.extend((str(i.get("context", "")), int(i.get("integration_id") or 0)) for i in items or [])
+    return found
+
+
+def _classic_contexts(branch: Any) -> list[tuple[str, int]]:
+    classic = ((branch or {}).get("protection") or {}).get("required_status_checks") or {}
+    found = [(str(c), 0) for c in classic.get("contexts") or []]
+    found.extend((str(c.get("context", "")), max(int(c.get("app_id") or 0), 0)) for c in classic.get("checks") or [])
+    return found
+
+
+def required_contexts(rules: list[Any], branch: Any) -> list[tuple[str, int]]:
+    """(context, app id; 0 = any) of the checks a ruleset list and a classic protection reading require."""
+    return [item for item in _ruleset_contexts(rules) + _classic_contexts(branch) if item[0]]
+
+
+def newest_runs(runs: list[Any]) -> dict[tuple[str, int], tuple[int, bool]]:
+    """The newest check run of each (name, app) as (run id, is green)."""
+    ok = {"success", "neutral", "skipped"}
+    newest: dict[tuple[str, int], tuple[int, bool]] = {}
+    for run in runs:
+        green = run.get("status") == "completed" and run.get("conclusion") in ok
+        key, rank = (str(run.get("name")), int((run.get("app") or {}).get("id") or 0)), int(run.get("id") or 0)
+        if key not in newest or rank > newest[key][0]:
+            newest[key] = (rank, green)
+    return newest
+
+
+def is_green(required: tuple[str, int], newest: dict[tuple[str, int], tuple[int, bool]], statuses: dict[str, bool]) -> bool:
+    """Whether a required check passed. Among check runs of one name GitHub uses the newest (from the required app when
+    one is named, and only that app's run counts); a commit status of the same name must be green either way."""
+    name, app = required
+    if app:
+        return newest.get((name, app), (0, False))[1] and statuses.get(name, True)
+    runs = [value for (run_name, _), value in newest.items() if run_name == name]
+    parts = ([max(runs)[1]] if runs else []) + ([statuses[name]] if name in statuses else [])
+    return bool(parts) and all(parts)
