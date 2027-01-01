@@ -19,8 +19,9 @@
 #   --state-dir DIR     Host-local directory for the once-per-outage marker (default: none, so every failure mails).
 #   --smtp-password-file PATH  The SMTP password (a systemd credential), read only when a failure report is mailed.
 #
-# Output: one `NOTE: CLU_IMAGE_UPDATE image=... changed=0|1 old_revision=... new_revision=... freed_bytes=N` per image
-# (the journal line home-warden reads), `NOTE: CLU_IMAGE_UPDATE_SKIPPED image=... reason=...` for a skip, and on failure
+# Output: one `NOTE: CLU_IMAGE_UPDATE_PULLED image=... changed=0|1 old_revision=... new_revision=...` per image, then
+# `NOTE: CLU_IMAGE_UPDATE images=... freed_bytes=N` (the journal lines home-warden reads; freed_bytes counts the images
+# the prune really removed), `NOTE: CLU_IMAGE_UPDATE_SKIPPED image=... reason=...` for a skip, and on failure
 # one `ERROR: CLU_IMAGE_UPDATE_FAILED image=... step=... exit=N` and exit 1. No step is retried inside a run.
 set -euo pipefail
 
@@ -61,7 +62,11 @@ image_revision() {
   local out
   out="$(podman_out "$1" "image inspect ${2}" image inspect --format "{{ index .Labels \"${revision_label}\" }}" "$2")"
   out="${out//$'\n'/}"
-  [[ -n "$out" && "$out" != '<no value>' ]] && printf '%s' "$out" || printf '%s' '-'
+  if [[ -n "$out" && "$out" != '<no value>' ]]; then
+    printf '%s' "$out"
+  else
+    printf '%s' '-'
+  fi
 }
 
 # image_id <podman> <image>: the id of the stored image, empty when it is not stored.
@@ -69,14 +74,17 @@ image_id() {
   podman_out "$1" "image inspect ${2}" image inspect --format '{{.Id}}' "$2"
 }
 
-# dangling_bytes <podman>: bytes held by the untagged clu images (what a prune is about to remove), 0 when unknown.
-dangling_bytes() {
-  local rows total=0 size
-  rows="$(podman_out "$1" 'images dangling clu' images --filter dangling=true --filter "label=${clu_label}" --format '{{.Size}}')"
-  while IFS= read -r size; do
-    [[ "$size" =~ ^[0-9]+$ ]] && total=$((total + size))
-  done <<<"$rows"
-  printf '%s' "$total"
+# dangling_sizes <podman>: one `<id> <bytes>` line per untagged clu image. The list gives ids only, because its own
+# size column is text ("1.05 GB"); the byte count comes from `image inspect`, as in clu-disk.
+dangling_sizes() {
+  local ids id size
+  ids="$(podman_out "$1" 'images dangling clu' images --no-trunc --filter dangling=true --filter "label=${clu_label}" --format '{{.ID}}')"
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    size="$(podman_out "$1" "image inspect ${id}" image inspect --format '{{.Size}}' "$id")"
+    [[ "$size" =~ ^[0-9]+$ ]] || size=0
+    printf '%s %s\n' "$id" "$size"
+  done <<<"$ids"
 }
 
 # load_mail_settings <env_file>: export the mail settings of the instance env file. The file is data, never sourced.
@@ -137,7 +145,7 @@ job_running() {
 main() {
   local podman_bin='' prefix='' env_file='' state_dir='' password_file=''
   local -a images=() units=()
-  local image unit old_id new_id old_rev new_rev changed before_bytes freed failed=0 failed_step='' failed_image='' marker
+  local image unit old_id new_id old_rev new_rev changed before after id size freed failed=0 failed_step='' failed_image='' marker
   local pull_exit prune_exit
 
   while [[ $# -gt 0 ]]; do
@@ -192,16 +200,20 @@ main() {
 
   # The prune runs after a pull and also when nothing changed, so a leftover goes within a day. Only untagged images
   # with the clu label: headscale, sure and postgres carry none, and an image a container uses is never removed.
-  before_bytes="$(dangling_bytes "$podman_bin")"
+  before="$(dangling_sizes "$podman_bin")"
   prune_exit=0
   runner_exec "podman image prune" --probe -- timeout "$prune_timeout_s" "$podman_bin" image prune --force --filter "label=${clu_label}" >/dev/null \
     || prune_exit=$?
+  freed=0
   if [[ "$prune_exit" -ne 0 ]]; then
     printf 'ERROR: CLU_IMAGE_UPDATE_FAILED image=- step=prune exit=%s\n' "$prune_exit" >&2
     failed=1 failed_step="${failed_step:-prune}" failed_image="${failed_image:--}"
-    freed=0
   else
-    freed="$before_bytes"
+    # Freed is what is gone afterwards: an untagged image a container still uses stays and is not counted.
+    after=" $(dangling_sizes "$podman_bin" | cut -d' ' -f1 | tr '\n' ' ')"
+    while read -r id size; do
+      [[ -z "$id" || "$after" == *" ${id} "* ]] || freed=$((freed + size))
+    done <<<"$before"
   fi
   printf 'NOTE: CLU_IMAGE_UPDATE images=%s freed_bytes=%s\n' "${images[*]}" "$freed"
 
