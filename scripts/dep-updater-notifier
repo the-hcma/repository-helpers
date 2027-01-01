@@ -10,6 +10,13 @@
 # The From header uses this tool's own name via repo_helpers_email_from_header.
 # DEP_UPDATER_NOTIFIER_REPORT_FROM_NAME overrides that name. The envelope stays bare.
 #
+# Repositories: by default every git clone directly under DEP_UPDATER_NOTIFIER_ROOTS (default ~/work/ai), or the
+# clones named in DEP_UPDATER_NOTIFIER_REPOS. With DEP_UPDATER_NOTIFIER_ORG set, the repositories are instead the
+# ones clu acts on: the org's non-archived repositories (private ones included unless
+# DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE=0), narrowed by REPO_SCOPE_INCLUDE / REPO_SCOPE_EXCLUDE
+# (scripts/lib/repo-scope, the same variables clu maps CLU_INCLUDE_REPOS / CLU_EXCLUDE_REPOS to), each shallow-cloned
+# into a temporary directory that is removed when the run ends. DEP_UPDATER_NOTIFIER_REPOS still wins over it.
+#
 # Usage:
 #   dep-updater-notifier [-p|--print]    # write email to stdout instead of sending
 #   dep-updater-notifier [-v|--verbose]  # show timestamped progress on stderr
@@ -116,7 +123,11 @@ append_report() {
 }
 
 cleanup_files=()
+org_clone_root=""
 cleanup_tmpfiles() {
+  if [[ -n "$org_clone_root" ]]; then
+    rm -rf "$org_clone_root" 2>/dev/null || true
+  fi
   [[ ${#cleanup_files[@]} -gt 0 ]] || return 0
   rm -f "${cleanup_files[@]}" 2>/dev/null || true
 }
@@ -127,6 +138,9 @@ source "${script_dir}/lib/runner-bootstrap"
 
 # shellcheck disable=SC1091  # shared helper sourced at runtime; CI shellcheck doesn't use -x
 source "${script_dir}/lib/github-repo-slug"
+
+# shellcheck disable=SC1091  # shared helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/repo-scope"
 
 # dun_runner_print_stream <text>
 # Re-emit jq stream stdout after $(…) capture inside the helper. Command
@@ -323,14 +337,66 @@ dun_record_missing_origin() {
   append_report ""
 }
 
+# discover_org_repos <org>
+# Prints the path of a shallow clone of every repository clu would act on in <org>: not archived, private ones
+# included unless DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE=0, narrowed by REPO_SCOPE_INCLUDE / REPO_SCOPE_EXCLUDE. A
+# repository list that cannot be read, a malformed scope, or a clone that fails is reported and the run goes on with
+# what it has, so one bad repository never hides the others.
+discover_org_repos() {
+  local -r org="$1"
+  local jq_expr='.[] | select(.archived == false) | .name'
+  local names_file
+  local name
+
+  if [[ "${DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE:-1}" == '0' ]]; then
+    jq_expr='.[] | select(.archived == false and .private == false) | .name'
+  fi
+  if ! repo_scope_validate; then
+    dun_record_failure "${org}: the repository scope is malformed (REPO_SCOPE_INCLUDE / REPO_SCOPE_EXCLUDE)" \
+      "repo_scope_validate"
+    append_report "=== ${org} === (no repositories scanned: REPO_SCOPE_INCLUDE / REPO_SCOPE_EXCLUDE is malformed)"
+    append_report ""
+    return 0
+  fi
+
+  org_clone_root="$(mktemp -d)"
+  names_file="${org_clone_root}/.names"
+  if ! github_api_exec_with_rate_limit_retry "dep-updater-notifier org repos" -- gh api \
+    "orgs/${org}/repos" --paginate --jq "$jq_expr" >"${names_file}.raw" 2>/dev/null; then
+    dun_record_failure "${org}: could not list the repositories of the org" "gh api orgs/${org}/repos --paginate"
+    append_report "=== ${org} === (could not list the repositories of the org)"
+    append_report ""
+    return 0
+  fi
+  repo_scope_filter_names <"${names_file}.raw" >"$names_file"
+
+  while IFS= read -r name || [[ -n "$name" ]]; do
+    [[ -n "$name" ]] || continue
+    if github_api_exec_with_rate_limit_retry "dep-updater-notifier clone ${name}" -- gh repo clone \
+      "${org}/${name}" "${org_clone_root}/${name}" -- --quiet --depth=1 >/dev/null 2>&1; then
+      printf '%s\n' "${org_clone_root}/${name}"
+    else
+      dun_record_failure "${org}/${name}: could not clone the repository" \
+        "gh repo clone ${org}/${name} -- --depth=1"
+      append_report "=== ${org}/${name} === (could not clone the repository)"
+      append_report ""
+    fi
+  done <"$names_file"
+}
+
 discover_repos() {
   local -r roots_csv="${DEP_UPDATER_NOTIFIER_ROOTS:-$default_repo_root}"
   local -r repos_csv="${DEP_UPDATER_NOTIFIER_REPOS:-}"
+  local -r org="${DEP_UPDATER_NOTIFIER_ORG:-}"
   local root
   local child
 
   if [[ -n "$repos_csv" ]]; then
     tr ':' '\n' <<<"$repos_csv" | sed '/^$/d'
+    return 0
+  fi
+  if [[ -n "$org" ]]; then
+    discover_org_repos "$org"
     return 0
   fi
 
