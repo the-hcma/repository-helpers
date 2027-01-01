@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# repo-practices-shellcheck — the consumer audit of the canonical shellcheck wrapper (repository-helpers#1025).
+#
+# Sourced by scripts/lib/repo-practices. scripts/lib/ci-shellcheck is the canonical runner (a pinned, checksum
+# verified shellcheck); a consumer carries a copy at .github/ci/shellcheck. Until this audit only this repository's own
+# pin was watched (rp_check_ci_shellcheck_pin), so a consumer could keep an apt shellcheck, or a bespoke wrapper, and
+# drift from the org pin with no signal (home-warden did until the-hcma/home-warden#396).
+
+# shellcheck disable=SC2154  # rp_new_repo, rp_suggest, rp_compact, rp_apply_fix, rp_lib_dir and rp_THIS_REPO_NAME are assigned by scripts/lib/repo-practices, which sources this file
+
+# Rollout ratchet, like rp_desloppify_enforce_existing: 0 (the default while the rollout runs) makes every finding a
+# SUGGEST and only --new-repo a FAIL; 1 makes an existing repository FAIL too. A caller sets it before sourcing the
+# library, and the tests do to cover both.
+rp_shellcheck_enforce_existing="${rp_shellcheck_enforce_existing:-0}"
+
+# rp_shellcheck_report <slug> <message> <suggestion>
+# FAIL when the mode enforces the rule, otherwise a SUGGEST (shown with --suggest). Returns 1 for a FAIL.
+rp_shellcheck_report() {
+  local -r slug="$1" message="$2" suggestion="$3"
+  if [[ "$rp_new_repo" -eq 1 || "$rp_shellcheck_enforce_existing" -eq 1 ]]; then
+    rp_log_fail "${slug}: ${message}"
+    if [[ "$rp_suggest" -eq 1 ]]; then
+      rp_log_suggest "${slug}: ${suggestion}"
+    fi
+    return 1
+  fi
+  if [[ "$rp_suggest" -eq 1 || "$rp_compact" -eq 1 ]]; then
+    rp_log_suggest "${slug}: ${message}; ${suggestion}"
+  else
+    # the gap is not printed, but it is still a suggestion: counting it keeps a pass with a gap out of the reuse record
+    rp_suggest_count=$(( rp_suggest_count + 1 ))
+  fi
+  return 0
+}
+
+# rp_shellcheck_dir_file_names <slug> <dir>: the names of the regular files directly under <dir>, one per line.
+# Exit 0 = listed (possibly none), 1 = no such directory, 2 = read error.
+rp_shellcheck_dir_file_names() {
+  local -r slug="$1" dir="$2"
+  local response path_ec=0 fetch_ec=0
+
+  rp_gh_path_check "$slug" "$dir" || path_ec=$?
+  (( path_ec == 0 )) || return "$path_ec"
+  if rp_local_tree_active "$slug"; then
+    response="$(rp_local_tree_contents_json "$slug" "$dir")" || fetch_ec=$?
+  else
+    response="$(rp_runner_gh_api_stream "repo-practices gh list ${dir}" --probe \
+      "repos/${slug}/contents/${dir}")" || fetch_ec=$?
+  fi
+  if (( fetch_ec != 0 )) || [[ -z "$response" ]]; then
+    return 2
+  fi
+  # a path that is a file (not a directory) returns an object, not an array
+  if ! rp_runner_jq_file "repo-practices ${dir} listing type" "$response" -e 'type == "array"' >/dev/null; then
+    return 1
+  fi
+  rp_runner_jq_file "repo-practices ${dir} file names" "$response" \
+    -r '.[]? | select(.type == "file") | .name // empty'
+}
+
+# rp_shellcheck_repo_has_shell_files <slug>: 0 when scripts/ or tests/ holds a bash file, 1 when it does not, 2 when the
+# directories could not be read. A bash file is a *.sh or *.bash, or one of the first few extensionless files whose first
+# line is a bash or sh shebang (the org convention is extensionless scripts).
+rp_shellcheck_repo_has_shell_files() {
+  local -r slug="$1"
+  local dir name names first_line list_ec checked=0
+  local -r max_shebang_reads=5
+
+  for dir in scripts tests; do
+    list_ec=0
+    names="$(rp_shellcheck_dir_file_names "$slug" "$dir")" || list_ec=$?
+    if (( list_ec == 2 )); then
+      return 2
+    fi
+    (( list_ec == 0 )) || continue
+    while IFS= read -r name; do
+      [[ -n "$name" ]] || continue
+      case "$name" in
+        *.sh | *.bash) return 0 ;;
+        *.*) continue ;;
+      esac
+      (( checked < max_shebang_reads )) || continue
+      checked=$(( checked + 1 ))
+      first_line="$(rp_fetch_github_text_file "$slug" "${dir}/${name}" | head -n 1)" || true
+      if [[ "$first_line" =~ ^#!.*[/[:space:]](ba)?sh([[:space:]]|$) ]]; then
+        return 0
+      fi
+    done <<<"$names"
+  done
+  return 1
+}
+
+# rp_shellcheck_workflow_installs_shellcheck <workflow text>: 0 when a run line installs shellcheck from a package
+# manager (apt, apt-get, brew, apk, dnf, yum, or the org's ci-apt-install), which is the unpinned install the canonical
+# wrapper replaces. A comment line and a path such as .github/ci/shellcheck do not count.
+rp_shellcheck_workflow_installs_shellcheck() {
+  local -r text="$1"
+
+  sed -e 's/[[:space:]]#.*$//' -e '/^[[:space:]]*#/d' <<<"$text" \
+    | grep -Eq '(apt(-get)?|brew|apk|dnf|yum|ci-apt-install)[^|&;]*[[:space:]]shellcheck([[:space:]]|$)'
+}
+
+# rp_check_ci_shellcheck_wrapper <slug>
+# A repository with bash files needs .github/ci/shellcheck, the canonical scripts/lib/ci-shellcheck (compared as text,
+# trailing newlines aside), and no workflow that installs shellcheck from a package manager. Each gap is a SUGGEST while
+# rp_shellcheck_enforce_existing is 0, a FAIL under --new-repo or when it is 1. --apply-fix queues the canonical text
+# (adding the file when it is missing) in the candidate PR; a workflow that installs shellcheck is never edited for
+# you. This repository is not judged against itself. Returns 1 when a check FAILED.
+rp_check_ci_shellcheck_wrapper() {
+  local -r slug="$1"
+  local -r path='.github/ci/shellcheck'
+  local -r canonical_path="${rp_lib_dir}/ci-shellcheck"
+  local wrapper_text='' canonical_text consumer_pin canonical_pin workflow_name workflow_path workflow_text
+  local path_ec=0 fetch_ec=0 canonical_ec=0 shell_ec=0 fail=0 read_failed=0
+  local -a apt_workflows=()
+
+  if [[ "$(rp_repo_short_name "$slug")" == "$rp_THIS_REPO_NAME" || ! -f "$canonical_path" ]]; then
+    return 0
+  fi
+  rp_gh_path_check "$slug" "$path" || path_ec=$?
+  if (( path_ec == 0 )); then
+    wrapper_text="$(rp_fetch_github_text_file "$slug" "$path")" || fetch_ec=$?
+  fi
+  rp_shellcheck_repo_has_shell_files "$slug" || shell_ec=$?
+  if (( path_ec > 1 || fetch_ec != 0 || shell_ec == 2 )); then
+    rp_log_warn "${slug}: could not read the shell files or ${path}; the shellcheck wrapper was not checked"
+    rp_apply_candidate_read_unjudged
+    return 0
+  fi
+
+  # All reads come before anything is queued, so a partial view never reaches --apply-fix.
+  while IFS= read -r workflow_name; do
+    [[ -n "$workflow_name" ]] || continue
+    workflow_path=".github/workflows/${workflow_name}"
+    fetch_ec=0
+    workflow_text="$(rp_fetch_github_text_file "$slug" "$workflow_path")" || fetch_ec=$?
+    if (( fetch_ec != 0 )); then
+      read_failed=1
+      continue
+    fi
+    if rp_shellcheck_workflow_installs_shellcheck "$workflow_text"; then
+      apt_workflows+=("$workflow_path")
+    fi
+  done < <(rp_fetch_workflow_file_names "$slug" || true)
+  if (( read_failed == 1 )); then
+    rp_log_warn "${slug}: could not read a workflow file; the shellcheck wrapper was not checked"
+    rp_apply_candidate_read_unjudged
+    return 0
+  fi
+
+  canonical_text="$(rp_runner_exec_stdout "repo-practices cat canonical ci-shellcheck" -- cat "$canonical_path")" \
+    || canonical_ec=$?
+  # An unreadable or empty canonical runner must never be queued as the replacement for a consumer's wrapper.
+  if (( canonical_ec != 0 )) || [[ -z "$canonical_text" ]]; then
+    rp_log_warn "${slug}: could not read ${canonical_path}; the shellcheck wrapper was not checked"
+    rp_apply_candidate_read_unjudged
+    return 0
+  fi
+
+  if (( path_ec == 1 )); then
+    if (( shell_ec == 0 )); then
+      rp_shellcheck_report "$slug" "${path} is missing: a repository with shell files runs the pinned shellcheck through it" \
+        "scripts/github-repo-lint --repo ${slug} --apply-fix adds it" || fail=1
+      if [[ "$rp_apply_fix" -eq 1 ]]; then
+        rp_queue_candidate_file_fix "$slug" "$path" "$canonical_text" 'add-shellcheck-wrapper' \
+          'chore(ci): add .github/ci/shellcheck (the canonical pinned shellcheck runner)'
+        if rp_apply_group_wanted candidate-files; then
+          rp_compact_record_fix "$slug" "${slug}: queued ${path}, the canonical shellcheck runner"
+        fi
+      fi
+    fi
+  elif [[ "$wrapper_text" == "$canonical_text" ]]; then
+    rp_log_check_ok "$slug" "${path} is the canonical shellcheck runner"
+  else
+    consumer_pin="$(sed -n "s/^ci_shellcheck_version='\([0-9.]*\)'.*/\1/p" <<<"$wrapper_text" | head -n 1)"
+    canonical_pin="$(sed -n "s/^ci_shellcheck_version='\([0-9.]*\)'.*/\1/p" <<<"$canonical_text" | head -n 1)"
+    rp_shellcheck_report "$slug" \
+      "${path} differs from the canonical scripts/lib/ci-shellcheck in ${rp_THIS_REPO_NAME} (pin ${consumer_pin:-unknown} here, ${canonical_pin:-unknown} there)" \
+      "scripts/github-repo-lint --repo ${slug} --apply-fix syncs it" || fail=1
+    if [[ "$rp_apply_fix" -eq 1 ]]; then
+      rp_queue_candidate_file_fix "$slug" "$path" "$canonical_text" 'sync-shellcheck-wrapper' \
+        'chore(ci): sync .github/ci/shellcheck with the canonical runner'
+      if rp_apply_group_wanted candidate-files; then
+        rp_compact_record_fix "$slug" "${slug}: queued a sync of ${path} with the canonical shellcheck runner"
+      fi
+    fi
+  fi
+
+  for workflow_path in "${apt_workflows[@]}"; do
+    rp_shellcheck_report "$slug" "${workflow_path} installs shellcheck from a package manager, so its version is not the org pin" \
+      "run bash .github/ci/shellcheck instead (the canonical runner in ${rp_THIS_REPO_NAME}: scripts/lib/ci-shellcheck)" \
+      || fail=1
+  done
+  return "$fail"
+}
