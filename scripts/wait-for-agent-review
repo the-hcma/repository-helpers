@@ -221,7 +221,9 @@ Exit codes:
      CI green, nothing unanswered, mergeable, and no other enabled reviewer with a clean review of the head (one
      clean review completes the PR). Never an approval: status human_review_requested=true and
      human_review_summary quotes the reviewer; loop prints NOTE: AGENT_REVIEW_HUMAN_REVIEW_REQUESTED and the summary,
-     then stops (HUMAN_REVIEW_REQUESTED; operator emailed + PR comment). A human reviews; merging stays theirs
+     then stops (HUMAN_REVIEW_REQUESTED; operator emailed + PR comment). A human reviews; merging stays theirs.
+     While CodeRabbit has not been asked for the head the loop waits first (AGENT_REVIEW_HUMAN_REVIEW_CODERABBIT_WAIT_S,
+     default 3600 s, 0 stops at once) so the cooldown handler posts the full-review ask; repository-helpers#1124
  17  no reviewer left to wait on (loop): every enabled reviewer was asked and gave up on this head, is out of quota
      or is not enabled, CI is green and nothing is unanswered. Prints ERROR: NO_REVIEWER_AVAILABLE with the manual
      request command; operator emailed + PR comment (AGENT_REVIEW_NO_REVIEWER_STOP_S, default 120, is the grace for a
@@ -4239,6 +4241,30 @@ cmd_loop_abort_if_no_agent_configured() {
   return 13
 }
 
+# cmd_loop_human_review_wait_for_coderabbit <pr> <head> <codeRabbit state>: 0 while the loop should keep waiting for
+# CodeRabbit to be asked and to answer on a head a reviewer handed to a human, 1 once the wait is over (or off). The clock
+# starts at the first pass on the head and restarts on a new head. Prints one NOTE per head when the wait starts.
+cmd_loop_human_review_wait_for_coderabbit() {
+  local -r pr="$1" head="$2" cr_state="$3"
+  local -r limit_s="${AGENT_REVIEW_HUMAN_REVIEW_CODERABBIT_WAIT_S:-3600}"
+  local now_s
+
+  if ! [[ "${limit_s}" =~ ^[0-9]+$ ]] || (( limit_s == 0 )); then
+    return 1
+  fi
+  printf -v now_s '%(%s)T' -1
+  if [[ "${cmd_loop_human_review_cr_head:-}" != "${head}" ]]; then
+    cmd_loop_human_review_cr_head="${head}"
+    cmd_loop_human_review_cr_since="${now_s}"
+    printf 'NOTE: AGENT_REVIEW_HUMAN_REVIEW_WAITING_FOR_CODERABBIT pr=#%s head=%s state=%s limit_s=%s\n' \
+      "${pr}" "${head:0:7}" "${cr_state}" "${limit_s}" >&2
+  fi
+  if (( now_s - cmd_loop_human_review_cr_since >= limit_s )); then
+    return 1
+  fi
+  return 0
+}
+
 # cmd_loop_stop_for_human_review <repo> <pr> <head> <snapshot> <status json> — the loop's stop for a reviewer that
 # hands the head to a human (cmd_check exit 16, #968; Copilot "Needs a closer look" with no open issues). The
 # reviewer will not review the same head again, so waiting only runs into the PR cap. It is never an approval (#956):
@@ -4251,7 +4277,7 @@ cmd_loop_stop_for_human_review() {
   local -r head="$3"
   local -r snapshot="$4"
   local -r status="$5"
-  local reviewer summary status_head cr_state
+  local reviewer summary status_head cr_state cr_unasked
 
   status_head="$(wait_ar_jq_status "${status}" '.head_sha // ""')"
   if [[ -n "${status_head}" && "${status_head}" != "${head}" ]]; then
@@ -4283,6 +4309,23 @@ cmd_loop_stop_for_human_review() {
       "${head:0:7}" >&2
     return 1
   fi
+  # CodeRabbit is the second opinion that can turn this into a merge signal. While it has not been asked for this head
+  # (no review, no ask of the loop's own waiting) the loop keeps waiting instead of stopping: the cooldown handler and
+  # the watchdog post the full-review ask once the cooldown has passed. The wait is bounded by
+  # AGENT_REVIEW_HUMAN_REVIEW_CODERABBIT_WAIT_S seconds from the first pass on the head (default 3600, 0 stops at once),
+  # then the stop below names the command instead (repository-helpers#1124).
+  cr_state=''
+  cr_unasked=0
+  if agent_review_reviewers_is_enabled coderabbit "${repo}"; then
+    cr_state="$(agent_review_coderabbit_head_state "${repo}" "${head}" 2>/dev/null || true)"
+  fi
+  if [[ "${cr_state}" == 'none' || "${cr_state}" == 'rate_limited' ]] \
+    && ! cmd_loop_coderabbit_answer_outstanding "${repo}" "${pr}" "${head}" 1; then
+    cr_unasked=1
+  fi
+  if (( cr_unasked == 1 )) && cmd_loop_human_review_wait_for_coderabbit "${pr}" "${head}" "${cr_state}"; then
+    return 1
+  fi
   reviewer="$(wait_ar_jq_status "${status}" '.human_review_reviewer // .agent // ""')"
   reviewer="${reviewer:-${AGENT_REVIEW_AGENT:-copilot}}"
   summary="$(wait_ar_jq_status "${status}" '.human_review_summary // ""')"
@@ -4298,13 +4341,8 @@ cmd_loop_stop_for_human_review() {
   # sit with no ask at all: name the command that asks it, so the operator can get the second opinion (repository-
   # helpers#1124).
   # Said only when CodeRabbit really was not asked: not while its review runs, not when its state cannot be read, and not
-  # while a full-review ask of the loop's own still waits for its answer.
-  cr_state=''
-  if agent_review_reviewers_is_enabled coderabbit "${repo}"; then
-    cr_state="$(agent_review_coderabbit_head_state "${repo}" "${head}" 2>/dev/null || true)"
-  fi
-  if [[ "${cr_state}" == 'none' || "${cr_state}" == 'rate_limited' ]] \
-    && ! cmd_loop_coderabbit_answer_outstanding "${repo}" "${pr}" "${head}" 1; then
+  # while a full-review ask of the loop's own still waits for its answer (and only once the wait above has ended).
+  if (( cr_unasked == 1 )); then
     if [[ "${cr_state}" == 'rate_limited' ]]; then
       # --confirm-clean refuses a rate-limited head (nothing to confirm), so the ask is the PR comment, after the cooldown. The
       # head may already hold a CodeRabbit review, which a plain `review` answers with "already reviewed", so it is a full review.
