@@ -227,12 +227,22 @@ resource envStorage 'Microsoft.App/managedEnvironments/storages@2024-03-01' = {
 // named pipes dep-updater creates, and a failed run's checkouts are rebuilt by the next one anyway.
 var updaterWorkDir = '/tmp/clu-updater'
 
+// The Key Vault secrets this stack depends on, for the doctor's expiry check (CLU_SECRET_EXPIRY_NAMES, comma separated):
+// the App key, and the mail, audit-log and signing secrets that are configured. The doctor reads each one's expiry.
+var expiryNames = join(filter([
+  appKeySecretName
+  smtpPasswordSecretName
+  auditLogTokenSecretName
+  enableDepUpdater ? depUpdaterSigningKeySecretName : ''
+], name => !empty(name)), ',')
+
 var baseEnv = [
   { name: 'GITHUB_APP_SECRET_SOURCE', value: 'azure-keyvault' }
   { name: 'GITHUB_APP_ID', value: githubAppId }
   { name: 'GITHUB_APP_INSTALLATION_ID', value: githubAppInstallationId }
   { name: 'AZURE_KEYVAULT_URI', value: vaultUri }
   { name: 'AZURE_KEYVAULT_SECRET_NAME', value: appKeySecretName }
+  { name: 'CLU_SECRET_EXPIRY_NAMES', value: expiryNames }
   { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
   { name: 'DEP_UPDATER_SMTP_HOST', value: mailTransport == 'graph' ? 'graph.microsoft.com' : smtpHost }
   { name: 'DEP_UPDATER_SMTP_PORT', value: smtpPort }
