@@ -278,6 +278,10 @@ The token is a mounted file that only `scripts/lib/pr-approve` reads, and the jo
 
 ### Mint the token
 
+The approver is optional at unit start. The installer loads its credential with `ImportCredential=` from the user credential store (`~/.config/credstore.encrypted`, where `setup-clu-podman --config` copies the encrypted file, and warns when the source is missing) and mounts the unit's credentials directory, so a missing or removed approver credential never stops the dependency update: the token is then unreadable, the expiry email says so, and the PRs wait for their owner. Rerun `setup-clu-podman --config FILE` after re-creating the credential file.
+
+The approval is also conditional. `pr-approve` refuses, with an `ERROR: APPROVER_*` line and no review, when a check that the base branch's rules require is not green on the head (an unreadable rules list fails closed), when the PR changes a file that is not a dependency manifest, lockfile or pin that dep-updater owns (for example a source edit made by an automatic lint fix), or when a commit of the PR is not verified. After an approval, dep-updater polls a few more times (`DEP_UPDATER_APPROVAL_RECHECKS`, default 3) before it reports the approval as not counted, and never posts a second approval on the same head.
+
 The reviewer account needs write access on the in-scope repositories and a CODEOWNERS entry. Sign in as that account and open the pre-filled form (the repositories cannot be pre-filled and you still click Generate token): `https://github.com/settings/personal-access-tokens/new?name=clu-approver&description=clu+dep-updater+approver&target_name=<org>&expires_in=30&pull_requests=write`. Choose "Only select repositories" and pick the in-scope ones, keep Pull requests: Read and write as the only permission, and use the shortest expiry the org allows. If the org requires approval of fine-grained tokens, the token stays pending until an owner approves it.
 
 ### Store it on the podman host

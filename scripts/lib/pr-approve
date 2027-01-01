@@ -200,6 +200,74 @@ def _refusal(pull: Any, args: argparse.Namespace) -> str | None:
         return f"ERROR: APPROVER_HEAD_CHANGED pr=#{args.pr} repo={args.repo} expected={args.head} actual={head}"
     return None
 
+# Files a dependency update is expected to touch (manifests, lockfiles and the pins dep-updater owns). A PR that also
+# changes anything else, such as a source edit made by an automatic lint fix, is left for its owner to read.
+_DEP_FILE = re.compile(
+    r"(^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|uv\.lock"
+    r"|requirements[^/]*\.txt|Pipfile|Pipfile\.lock|poetry\.lock|Cargo\.toml|Cargo\.lock|\.pre-commit-config\.ya?ml"
+    r"|action\.ya?ml|\.dep-updater-acked-caps|Dockerfile[^/]*|[^/]*\.Dockerfile)$"
+    r"|^\.github/workflows/[^/]+\.ya?ml$"
+)
+LIST_PAGES_MAX = 10
+
+
+def _pages(token: str, path: str) -> list[Any]:
+    """Every item of a paginated list endpoint; too many pages is a failure, never a partial read."""
+    joiner = "&" if "?" in path else "?"
+    items: list[Any] = []
+    for page in range(1, LIST_PAGES_MAX + 1):
+        got, _ = request(token, "GET", f"{path}{joiner}per_page={REVIEWS_PER_PAGE}&page={page}", None, True)
+        items.extend(got or [])
+        if len(got or []) < REVIEWS_PER_PAGE:
+            return items
+    raise Failure(f"APPROVER_LIST_TOO_LONG path={path.split('?')[0]}")
+
+
+def _required_contexts(token: str, args: argparse.Namespace, base: str) -> list[str]:
+    """Contexts the base branch's rules require (rulesets), read as the reviewer: an unreadable list fails closed."""
+    rules, _ = request(token, "GET", f"/repos/{args.repo}/rules/branches/{base}", None, True)
+    found: list[str] = []
+    for rule in rules or []:
+        if rule.get("type") != "required_status_checks":
+            continue
+        for item in ((rule.get("parameters") or {}).get("required_status_checks")) or []:
+            if item.get("context"):
+                found.append(str(item["context"]))
+    return found
+
+
+def _passed_contexts(token: str, args: argparse.Namespace) -> set[str]:
+    """Check-run names and commit-status contexts that ended green on the head."""
+    ok = {"success", "neutral", "skipped"}
+    passed: set[str] = set()
+    runs, _ = request(token, "GET", f"/repos/{args.repo}/commits/{args.head}/check-runs?per_page=100", None, True)
+    for run in (runs or {}).get("check_runs", []):
+        if run.get("status") == "completed" and run.get("conclusion") in ok:
+            passed.add(str(run.get("name")))
+    status, _ = request(token, "GET", f"/repos/{args.repo}/commits/{args.head}/status", None, True)
+    for item in (status or {}).get("statuses", []):
+        if item.get("state") == "success":
+            passed.add(str(item.get("context")))
+    return passed
+
+
+def _content_refusal(token: str, args: argparse.Namespace, pull: Any) -> str | None:
+    """Refuse a PR whose required checks are not green, whose files go beyond dependency files or whose commits are
+    not all verified. Reads only; a read that fails propagates and ends the approval with an ERROR line."""
+    base = ((pull or {}).get("base") or {}).get("ref", "main")
+    missing = sorted(set(_required_contexts(token, args, base)) - _passed_contexts(token, args))
+    if missing:
+        return f"ERROR: APPROVER_REQUIRED_CHECKS_NOT_GREEN pr=#{args.pr} repo={args.repo} checks={','.join(missing)}"
+    stray = [f.get("filename", "") for f in _pages(token, f"/repos/{args.repo}/pulls/{args.pr}/files")]
+    stray = [name for name in stray if not _DEP_FILE.search(name)]
+    if stray:
+        return f"ERROR: APPROVER_UNEXPECTED_FILES pr=#{args.pr} repo={args.repo} files={','.join(stray[:5])} count={len(stray)}"
+    commits = _pages(token, f"/repos/{args.repo}/pulls/{args.pr}/commits")
+    loose = [str(c.get("sha", ""))[:7] for c in commits if not ((c.get("commit") or {}).get("verification") or {}).get("verified")]
+    if loose:
+        return f"ERROR: APPROVER_UNVERIFIED_COMMITS pr=#{args.pr} repo={args.repo} commits={','.join(loose)}"
+    return None
+
 
 def approve(args: argparse.Namespace) -> int:
     try:
@@ -207,6 +275,10 @@ def approve(args: argparse.Namespace) -> int:
         expiry_note(who_am_i(token, args.login, args.warn_days), args.login, args.warn_days)
         pull, _ = request(token, "GET", f"/repos/{args.repo}/pulls/{args.pr}", None, True)
         refusal = _refusal(pull, args)
+        if refusal:
+            print(refusal)
+            return 1
+        refusal = _content_refusal(token, args, pull)
         if refusal:
             print(refusal)
             return 1
