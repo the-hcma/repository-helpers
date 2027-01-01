@@ -12,8 +12,8 @@
 #
 # Repositories: by default every git clone directly under DEP_UPDATER_NOTIFIER_ROOTS (default ~/work/ai), or the
 # clones named in DEP_UPDATER_NOTIFIER_REPOS. With DEP_UPDATER_NOTIFIER_ORG set, the repositories are instead the
-# ones clu acts on: the org's non-archived repositories (private ones included unless
-# DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE=0), narrowed by REPO_SCOPE_INCLUDE / REPO_SCOPE_EXCLUDE
+# ones clu acts on: the org's non-archived repositories (public ones only, like clu, unless
+# DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE=1, which mirrors clu's include_private), narrowed by REPO_SCOPE_INCLUDE / REPO_SCOPE_EXCLUDE
 # (scripts/lib/repo-scope, the same variables clu maps CLU_INCLUDE_REPOS / CLU_EXCLUDE_REPOS to), each shallow-cloned
 # into a temporary directory that is removed when the run ends. DEP_UPDATER_NOTIFIER_REPOS still wins over it.
 #
@@ -124,6 +124,7 @@ append_report() {
 
 cleanup_files=()
 org_clone_root=""
+org_discovery_failed=0
 cleanup_tmpfiles() {
   if [[ -n "$org_clone_root" ]]; then
     rm -rf "$org_clone_root" 2>/dev/null || true
@@ -338,20 +339,22 @@ dun_record_missing_origin() {
 }
 
 # discover_org_repos <org>
-# Prints the path of a shallow clone of every repository clu would act on in <org>: not archived, private ones
-# included unless DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE=0, narrowed by REPO_SCOPE_INCLUDE / REPO_SCOPE_EXCLUDE. A
+# Prints the path of a shallow clone of every repository clu would act on in <org>: not archived, public ones
+# only unless DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE=1 (clu's include_private), narrowed by REPO_SCOPE_INCLUDE /
+# REPO_SCOPE_EXCLUDE. A
 # repository list that cannot be read, a malformed scope, or a clone that fails is reported and the run goes on with
 # what it has, so one bad repository never hides the others.
 discover_org_repos() {
   local -r org="$1"
-  local jq_expr='.[] | select(.archived == false) | .name'
+  local jq_expr='.[] | select(.archived == false and .private == false) | .name'
   local names_file
   local name
 
-  if [[ "${DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE:-1}" == '0' ]]; then
-    jq_expr='.[] | select(.archived == false and .private == false) | .name'
+  if [[ "${DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE:-0}" == '1' ]]; then
+    jq_expr='.[] | select(.archived == false) | .name'
   fi
   if ! repo_scope_validate; then
+    org_discovery_failed=1
     dun_record_failure "${org}: the repository scope is malformed (REPO_SCOPE_INCLUDE / REPO_SCOPE_EXCLUDE)" \
       "repo_scope_validate"
     append_report "=== ${org} === (no repositories scanned: REPO_SCOPE_INCLUDE / REPO_SCOPE_EXCLUDE is malformed)"
@@ -363,6 +366,7 @@ discover_org_repos() {
   names_file="${org_clone_root}/.names"
   if ! github_api_exec_with_rate_limit_retry "dep-updater-notifier org repos" -- gh api \
     "orgs/${org}/repos" --paginate --jq "$jq_expr" >"${names_file}.raw" 2>/dev/null; then
+    org_discovery_failed=1
     dun_record_failure "${org}: could not list the repositories of the org" "gh api orgs/${org}/repos --paginate"
     append_report "=== ${org} === (could not list the repositories of the org)"
     append_report ""
@@ -372,8 +376,11 @@ discover_org_repos() {
 
   while IFS= read -r name || [[ -n "$name" ]]; do
     [[ -n "$name" ]] || continue
-    if github_api_exec_with_rate_limit_retry "dep-updater-notifier clone ${name}" -- gh repo clone \
-      "${org}/${name}" "${org_clone_root}/${name}" -- --quiet --depth=1 >/dev/null 2>&1; then
+    # The executor retries a timed-out attempt, and a clone cut off partway leaves a directory that makes every
+    # retry fail, so each attempt starts by removing its destination.
+    if github_api_exec_with_rate_limit_retry "dep-updater-notifier clone ${name}" -- bash -c \
+      'rm -rf -- "$2" && exec gh repo clone "$1" "$2" -- --quiet --depth=1' _ \
+      "${org}/${name}" "${org_clone_root}/${name}" >/dev/null 2>&1; then
       printf '%s\n' "${org_clone_root}/${name}"
     else
       dun_record_failure "${org}/${name}: could not clone the repository" \
@@ -580,16 +587,23 @@ mapfile -t repos < <(dun_runner_exec_stdout "dep-updater-notifier sort repos" --
 rm -f "$_repo_discover_file"
 
 if (( ${#repos[@]} == 0 )); then
-  discover_cmd="discover_repos (roots: ${DEP_UPDATER_NOTIFIER_ROOTS:-$default_repo_root})"
-  dun_record_failure \
-    'no git repos discovered (set DEP_UPDATER_NOTIFIER_ROOTS/DEP_UPDATER_NOTIFIER_REPOS)' \
-    "$discover_cmd"
-  warn "No git repos discovered (set DEP_UPDATER_NOTIFIER_ROOTS/DEP_UPDATER_NOTIFIER_REPOS)."
-  append_report "=== notifier ==="
-  append_report "No git repos discovered."
-  append_report "Set DEP_UPDATER_NOTIFIER_ROOTS (colon-separated) and/or DEP_UPDATER_NOTIFIER_REPOS."
-  append_report "command: ${discover_cmd}"
-  append_report ""
+  if [[ -n "${DEP_UPDATER_NOTIFIER_ORG:-}" && -z "${DEP_UPDATER_NOTIFIER_REPOS:-}" ]]; then
+    discover_cmd="discover_org_repos ${DEP_UPDATER_NOTIFIER_ORG} (scope include: ${REPO_SCOPE_INCLUDE:-all}, exclude: ${REPO_SCOPE_EXCLUDE:-none})"
+    discover_hint="No repositories of ${DEP_UPDATER_NOTIFIER_ORG} to scan: check DEP_UPDATER_NOTIFIER_INCLUDE_PRIVATE and REPO_SCOPE_INCLUDE / REPO_SCOPE_EXCLUDE."
+  else
+    discover_cmd="discover_repos (roots: ${DEP_UPDATER_NOTIFIER_ROOTS:-$default_repo_root})"
+    discover_hint="Set DEP_UPDATER_NOTIFIER_ROOTS (colon-separated), DEP_UPDATER_NOTIFIER_REPOS and/or DEP_UPDATER_NOTIFIER_ORG."
+  fi
+  # A listing or scope failure was already recorded, with its own section, by discover_org_repos.
+  if (( org_discovery_failed == 0 )); then
+    dun_record_failure "no git repos discovered. ${discover_hint}" "$discover_cmd"
+    append_report "=== notifier ==="
+    append_report "No git repos discovered."
+    append_report "$discover_hint"
+    append_report "command: ${discover_cmd}"
+    append_report ""
+  fi
+  warn "No git repos discovered. ${discover_hint}"
 fi
 
 if (( ${#repos[@]} > 0 )); then
