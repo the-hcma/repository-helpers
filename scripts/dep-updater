@@ -10881,6 +10881,16 @@ batch_update_all() {
   # is still open, reuse it rather than creating a duplicate.
   local existing_batch_branch=""
   local b
+  # A shallow, single-branch clone (the --batch --all clones) has none of the open batch branches of earlier runs:
+  # fetch them first, or a batch PR still waiting for review is never seen and a duplicate is opened (#1189). A full
+  # clone stays full (no --depth), and a failed fetch stops the run, because a missed batch branch would open a duplicate PR.
+  local -a batch_fetch_depth=()
+  local batch_shallow
+  batch_shallow="$(runner_exec_stdout "dep-updater shallow clone check" --probe -- git -C "$worktree_path" rev-parse --is-shallow-repository || true)"
+  [[ "$batch_shallow" != 'true' ]] || batch_fetch_depth=(--depth 1)
+  local -r batch_refspec='+refs/heads/dep-updates/batch-*:refs/remotes/origin/dep-updates/batch-*'
+  runner_exec "dep-updater fetch open batch branches" --probe --timeout 60 -- git -C "$worktree_path" fetch --quiet --no-tags "${batch_fetch_depth[@]}" origin "$batch_refspec" \
+    || die "ERROR: BATCH_BRANCH_DISCOVERY_FAILED repo=${repo_owner}/${repo_name}: could not list the open batch branches, so no PR is opened or closed this run"
   while IFS= read -r b; do
     [[ "$b" == "$(project_branch batch '')"* ]] || continue
     # The root run's prefix (dep-updates/batch-) also starts a project's (dep-updates/batch-<project>-<time>): only
@@ -10907,7 +10917,13 @@ batch_update_all() {
   if [[ -n "$existing_batch_branch" ]]; then
     log "Reusing existing open batch branch: ${existing_batch_branch}"
     register_existing_branch_state "$existing_batch_branch"
-    run_command "git worktree" git -C "$worktree_path" checkout "$existing_batch_branch"
+    if runner_exec "dep-updater local batch branch lookup" --probe -- git -C "$worktree_path" show-ref --verify --quiet "refs/heads/${existing_batch_branch}"; then
+      run_command "git worktree" git -C "$worktree_path" checkout "$existing_batch_branch"
+    else
+      # A single-branch clone has no fetch refspec for it, so git cannot guess the remote branch by name.
+      run_command "git worktree" git -C "$worktree_path" checkout -B "$existing_batch_branch" \
+        "refs/remotes/origin/${existing_batch_branch}"
+    fi
     return 0
   fi
 
@@ -12778,7 +12794,7 @@ cleanup_on_error() {
     *'CI not ready'*|*'refusing gh merge'*|*'is not CI-green'*|WAIT_TIMEOUT*|*'WAIT_TIMEOUT '*|\
     MERGE_QUEUE_REMOVED*|*'MERGE_QUEUE_REMOVED '*|*'GitHub App token refresh failed'*|\
     *'preserving existing worktree'*|*'No space left on device'*|\
-    CI_RUNNER_NOT_ACQUIRED*|*'CI_RUNNER_NOT_ACQUIRED '*)
+    CI_RUNNER_NOT_ACQUIRED*|*'CI_RUNNER_NOT_ACQUIRED '*|*'BATCH_BRANCH_DISCOVERY_FAILED'*)
       leave_prs_open=1
       ;;
   esac
@@ -12970,7 +12986,7 @@ merge_pr_via_gh_single() {
   local merge_branch merge_head
   local queue_info removal_id_before removal_id_now removal_reason reenqueued
   local enqueued_epoch requeue_epoch outage_url outage_reenqueues=0 outage_max outage_backoff requeue_ok
-  local start_epoch deadline now_epoch last_queue_check awaiting_head approve_tried_head=''
+  local start_epoch deadline now_epoch last_queue_check awaiting_head approve_tried_head='' approve_recheck=0 approve_recheck_max=3
 
   merged="$(gh_pr_merged_for_number "$pr_num")"
   if [[ "$merged" == 'true' ]]; then
@@ -13053,12 +13069,23 @@ merge_pr_via_gh_single() {
       # a state then, instead of re-running the helper every poll until WAIT_TIMEOUT. An approved PR is watched
       # (the queue entry, a failed merge group, a timeout are still noticed); one that is not approved cannot be helped.
       if [[ "$approve_tried_head" == "$awaiting_head" ]]; then
-        log "NOTE: AWAITING_OWNER_REVIEW pr=#${pr_num} repo=${repo_owner}/${repo_name} head=${awaiting_head} approved=0 reason=approval-not-counted"
-        return 0
-      fi
-      approve_tried_head="$awaiting_head"
-      if ! dep_updater_handle_awaiting_review "$pr_num" "$awaiting_head"; then
-        return 0
+        # GitHub can take a few polls to count a new approval (#1190): give it DEP_UPDATER_APPROVAL_RECHECKS more
+        # polls (default 3) before calling it not counted, and never post a second approval meanwhile.
+        approve_recheck_max="${DEP_UPDATER_APPROVAL_RECHECKS:-3}"
+        [[ "$approve_recheck_max" =~ ^[0-9]{1,3}$ ]] || approve_recheck_max=3
+        if (( approve_recheck < 10#$approve_recheck_max )); then
+          approve_recheck=$((approve_recheck + 1))
+          log "NOTE: APPROVAL_RECHECK pr=#${pr_num} head=${awaiting_head} poll=${approve_recheck} of ${approve_recheck_max}"
+        else
+          log "NOTE: AWAITING_OWNER_REVIEW pr=#${pr_num} repo=${repo_owner}/${repo_name} head=${awaiting_head} approved=0 reason=approval-not-counted"
+          return 0
+        fi
+      else
+        approve_tried_head="$awaiting_head"
+        approve_recheck=0
+        if ! dep_updater_handle_awaiting_review "$pr_num" "$awaiting_head"; then
+          return 0
+        fi
       fi
     fi
     # GitHub can drop a healthy PR from the merge queue when the queue's own CI run fails (a flaky test, a

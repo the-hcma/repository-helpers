@@ -32,6 +32,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -200,6 +201,112 @@ def _refusal(pull: Any, args: argparse.Namespace) -> str | None:
         return f"ERROR: APPROVER_HEAD_CHANGED pr=#{args.pr} repo={args.repo} expected={args.head} actual={head}"
     return None
 
+# Files a dependency update is expected to touch (manifests, lockfiles and the pins dep-updater owns). A PR that also
+# changes anything else, such as a source edit made by an automatic lint fix, is left for its owner to read.
+_DEP_FILE = re.compile(
+    r"(^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|pyproject\.toml|uv\.lock"
+    r"|requirements[^/]*\.txt|Pipfile|Pipfile\.lock|poetry\.lock|Cargo\.toml|Cargo\.lock|\.pre-commit-config\.ya?ml"
+    r"|action\.ya?ml|Dockerfile[^/]*|[^/]*\.Dockerfile)$"
+    r"|^\.github/workflows/[^/]+\.ya?ml$"
+)
+LIST_PAGES_MAX = 10
+
+
+def _pages(token: str, path: str, key: str = "") -> list[Any]:
+    """Every item of a paginated list endpoint (under `key` when the list is nested); too many pages is a failure,
+    never a partial read."""
+    joiner = "&" if "?" in path else "?"
+    items: list[Any] = []
+    for page in range(1, LIST_PAGES_MAX + 1):
+        got, _ = request(token, "GET", f"{path}{joiner}per_page={REVIEWS_PER_PAGE}&page={page}", None, True)
+        got = (got or {}).get(key, []) if key else (got or [])
+        items.extend(got)
+        if len(got) < REVIEWS_PER_PAGE:
+            return items
+    raise Failure(f"APPROVER_LIST_TOO_LONG path={path.split('?')[0]}")
+
+
+def _required_contexts(token: str, args: argparse.Namespace, base: str) -> list[str]:
+    """Contexts the base branch requires: ruleset rules and classic protection (the branch endpoint shows the latter
+    to a reader with push access). An unreadable list fails closed."""
+    found: list[str] = []
+    for rule in _pages(token, f"/repos/{args.repo}/rules/branches/{base}"):
+        if rule.get("type") == "required_status_checks":
+            for item in ((rule.get("parameters") or {}).get("required_status_checks")) or []:
+                found.append(str(item.get("context", "")))
+    branch, _ = request(token, "GET", f"/repos/{args.repo}/branches/{base}", None, True)
+    classic = ((branch or {}).get("protection") or {}).get("required_status_checks") or {}
+    found.extend(str(c) for c in classic.get("contexts") or [])
+    found.extend(str(c.get("context", "")) for c in classic.get("checks") or [])
+    return [name for name in found if name]
+
+
+def _passed_contexts(token: str, args: argparse.Namespace) -> set[str]:
+    """Names that ended green on the head. Among check runs of one name GitHub uses the newest, so an older cancelled
+    or failed run does not count against a newer green one. A commit status is a separate result of the same name:
+    when one exists and is not green, the name is not passed, because GitHub needs both to pass."""
+    ok = {"success", "neutral", "skipped"}
+    newest: dict[str, tuple[int, bool]] = {}
+    for run in _pages(token, f"/repos/{args.repo}/commits/{args.head}/check-runs", "check_runs"):
+        green = run.get("status") == "completed" and run.get("conclusion") in ok
+        name, rank = str(run.get("name")), int(run.get("id") or 0)
+        if name not in newest or rank > newest[name][0]:
+            newest[name] = (rank, green)
+    good = {name for name, (_, green) in newest.items() if green}
+    bad = {name for name, (_, green) in newest.items() if not green}
+    for item in _pages(token, f"/repos/{args.repo}/commits/{args.head}/status", "statuses"):
+        (good if item.get("state") == "success" else bad).add(str(item.get("context")))
+    return good - bad
+
+
+def _checks_refusal(token: str, args: argparse.Namespace, pull: Any) -> str | None:
+    """Refuse when a required check of the base branch is not green on the head. The rules and protection reads fail
+    closed. A token that may not read check runs or statuses (a private repository, 403 or 404) skips the rest of the
+    gate with a note, because dep-updater approves only after its own green reading."""
+    base = urllib.parse.quote(str(((pull or {}).get("base") or {}).get("ref", "main")), safe="")
+    required = set(_required_contexts(token, args, base))
+    try:
+        missing = sorted(required - _passed_contexts(token, args)) if required else []
+    except Failure as exc:
+        if "http=403" not in str(exc) and "http=404" not in str(exc):
+            raise
+        print(f"NOTE: APPROVER_CHECKS_UNREADABLE pr=#{args.pr} repo={args.repo} reason={exc}")
+        return None
+    if missing:
+        return f"ERROR: APPROVER_REQUIRED_CHECKS_NOT_GREEN pr=#{args.pr} repo={args.repo} checks={','.join(missing)}"
+    return None
+
+
+def _base_of(pull: Any) -> tuple[str, str]:
+    """The base branch name and commit the rules, diff and commit list were read against."""
+    base = (pull or {}).get("base") or {}
+    return str(base.get("ref", "")), str(base.get("sha", ""))
+
+
+def _content_refusal(token: str, args: argparse.Namespace, pull: Any) -> str | None:
+    """Refuse a PR whose required checks are not green, whose files go beyond dependency files or whose commits are
+    not all verified. Reads only; a read that fails propagates and ends the approval with an ERROR line."""
+    refusal = _checks_refusal(token, args, pull)
+    if refusal:
+        return refusal
+    files = _pages(token, f"/repos/{args.repo}/pulls/{args.pr}/files")
+    names = [str(f.get(key, "")) for f in files for key in ("filename", "previous_filename") if f.get(key)]
+    stray = [name for name in names if not _DEP_FILE.search(name)]
+    if stray:
+        return f"ERROR: APPROVER_UNEXPECTED_FILES pr=#{args.pr} repo={args.repo} files={','.join(stray[:5])} count={len(stray)}"
+    commits = _pages(token, f"/repos/{args.repo}/pulls/{args.pr}/commits")
+    if len(commits) != int((pull or {}).get("commits", len(commits))):
+        return f"ERROR: APPROVER_COMMITS_INCOMPLETE pr=#{args.pr} repo={args.repo} read={len(commits)}"
+    loose = [str(c.get("sha", ""))[:7] for c in commits if not ((c.get("commit") or {}).get("verification") or {}).get("verified")]
+    if loose:
+        return f"ERROR: APPROVER_UNVERIFIED_COMMITS pr=#{args.pr} repo={args.repo} commits={','.join(loose)}"
+    again, _ = request(token, "GET", f"/repos/{args.repo}/pulls/{args.pr}", None, True)
+    if ((again or {}).get("head") or {}).get("sha") != args.head:
+        return f"ERROR: APPROVER_HEAD_CHANGED pr=#{args.pr} repo={args.repo} expected={args.head} actual=moved-during-checks"
+    if _base_of(again) != _base_of(pull):
+        return f"ERROR: APPROVER_BASE_CHANGED pr=#{args.pr} repo={args.repo} reason=retargeted-or-advanced-during-checks"
+    return None
+
 
 def approve(args: argparse.Namespace) -> int:
     try:
@@ -207,6 +314,10 @@ def approve(args: argparse.Namespace) -> int:
         expiry_note(who_am_i(token, args.login, args.warn_days), args.login, args.warn_days)
         pull, _ = request(token, "GET", f"/repos/{args.repo}/pulls/{args.pr}", None, True)
         refusal = _refusal(pull, args)
+        if refusal:
+            print(refusal)
+            return 1
+        refusal = _content_refusal(token, args, pull)
         if refusal:
             print(refusal)
             return 1
@@ -285,7 +396,8 @@ def _email_lines(args: argparse.Namespace, left: int | None, band: str) -> list[
         "2. On the host, replace the credential without echoing the token (never paste it anywhere):",
         "   read -rs T && printf '%s' \"$T\" | systemd-creds encrypt --user --name=<credential name> - <credential file>; unset T",
         "   (the credential name and file are the ones in the approver block of the clu configuration).",
-        "3. The next dep-updater run loads it at unit start; no reinstall is needed, and the expiry emails stop once the new token is seen.",
+        "3. Rerun `setup-clu-podman --config <the clu configuration file>` on the host: it copies the new credential to where the unit reads it.",
+        "   Confirm it the way the unit reads it (docs/clu.md, 'Approver token'), and only then revoke the old token. The expiry emails stop once the new token is seen.",
         "4. Revoke the old token in GitHub.",
         "Full runbook: the 'Approver token' section of docs/clu.md in repository-helpers.",
     ]
