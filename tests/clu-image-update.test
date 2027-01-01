@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Tests for scripts/clu-image-update and its installer units (repository-helpers#1102): a new image is pulled and the old
+# ones pruned, nothing happens while a job runs, a local build is skipped, only labelled untagged images are pruned,
+# a failure mails once per outage, and setup-clu-podman renders the timer from the configuration.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+repo_dir="$(cd "${script_dir}/.." && pwd)"
+readonly repo_dir
+
+# shellcheck disable=SC1091  # test-assert is a sibling lib, not a package
+source "${script_dir}/lib/test-assert"
+test_init
+
+tmp="$(mktemp -d)"
+readonly tmp
+trap 'rm -rf "$tmp"' EXIT
+readonly updater="${repo_dir}/scripts/clu-image-update"
+readonly setup_podman="${repo_dir}/scripts/setup-clu-podman"
+readonly example="${repo_dir}/etc/clu/the-hcma.example.json"
+readonly image='ghcr.io/acme/clu:latest'
+
+mkdir -p "${tmp}/bin" "${tmp}/fake" "${tmp}/state"
+# The podman stub keeps the stored image in files: id and rev are what is stored, new_id and new_rev what the next pull
+# brings, dangling the sizes of untagged clu images. Every call is appended to calls.
+cat >"${tmp}/bin/podman" <<'STUB'
+#!/usr/bin/env bash
+d="${FAKE_DIR}"
+printf '%s\n' "$*" >>"${d}/calls"
+case "$1 ${2:-}" in
+  'image inspect')
+    [[ -f "${d}/id" ]] || exit 1
+    case "$*" in *'.Id'*) cat "${d}/id" ;; *) cat "${d}/rev" ;; esac ;;
+  'pull --quiet')
+    [[ -z "${FAKE_PULL_FAIL:-}" ]] || exit 1
+    if [[ -f "${d}/new_id" ]]; then mv "${d}/new_id" "${d}/id"; mv "${d}/new_rev" "${d}/rev"; fi ;;
+  'images --filter') [[ -f "${d}/dangling" ]] && cat "${d}/dangling"; true ;;
+  'image prune') [[ -z "${FAKE_PRUNE_FAIL:-}" ]] ;;
+esac
+STUB
+cat >"${tmp}/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$2" == is-active ]]; then
+  if [[ "$3" == "${FAKE_ACTIVE:-none}" ]]; then printf 'active\n'; exit 0; fi
+  printf 'inactive\n'; exit 3
+fi
+exit 0
+STUB
+chmod +x "${tmp}/bin/podman" "${tmp}/bin/systemctl"
+printf 'SMTP_IGNORED=1\nDEP_UPDATER_SMTP_HOST=smtp.example.com\nDEP_UPDATER_REPORT_FROM=clu@example.com\nDEP_UPDATER_REPORT_TO=ops@example.com\n' >"${tmp}/env"
+
+reset_fake() {
+  rm -f "${tmp}/fake/"* "${tmp}/state/"*
+  printf 'sha256:old\n' >"${tmp}/fake/id"
+  printf 'rev-old\n' >"${tmp}/fake/rev"
+}
+
+run_updater() {
+  FAKE_DIR="${tmp}/fake" PATH="${tmp}/bin:${PATH}" REPO_HELPERS_TEST_MODE=1 REPO_HELPERS_SMTP_BREADCRUMB="${tmp}/mail" \
+    "$updater" --podman "${tmp}/bin/podman" --prefix clu-acme --env-file "${tmp}/env" --state-dir "${tmp}/state" \
+    --unit clu-acme-github-repo-lint.service "$@" 2>&1
+}
+
+printf '\n=== clu-image-update: a new digest is pulled and the old images pruned ===\n'
+reset_fake
+printf 'sha256:new\n' >"${tmp}/fake/new_id"
+printf 'rev-new\n' >"${tmp}/fake/new_rev"
+printf '1000\n2000\n' >"${tmp}/fake/dangling"
+rc=0
+out="$(run_updater --image "$image")" || rc=$?
+if [[ "$rc" -eq 0 ]]; then pass_case 'a run with a new image succeeds'; else fail_case "rc=${rc} ${out}"; fi
+assert_contains 'the journal line has the old and new revision' "$out" 'changed=1 old_revision=rev-old new_revision=rev-new'
+assert_contains 'the journal line has the space freed' "$out" 'freed_bytes=3000'
+assert_contains 'the prune is limited to untagged images with the clu label' "$(<"${tmp}/fake/calls")" 'image prune --force --filter label=org.opencontainers.image.title=clu'
+assert_not_contains 'the prune is not an all-images prune' "$(<"${tmp}/fake/calls")" 'prune --all'
+
+printf '\n=== clu-image-update: an unchanged image is not reported as changed, and is still pruned ===\n'
+reset_fake
+out="$(run_updater --image "$image")"
+assert_contains 'the journal line says nothing changed' "$out" 'changed=0 old_revision=rev-old new_revision=rev-old'
+assert_contains 'a leftover is pruned when nothing changed' "$(<"${tmp}/fake/calls")" 'image prune'
+
+printf '\n=== clu-image-update: a running job skips the whole run ===\n'
+reset_fake
+out="$(FAKE_ACTIVE=clu-acme-github-repo-lint.service run_updater --image "$image")"
+assert_contains 'the skip names the running unit' "$out" 'reason=job-running unit=clu-acme-github-repo-lint.service'
+if [[ ! -e "${tmp}/fake/calls" ]]; then pass_case 'nothing is pulled or pruned while a job runs'; else fail_case 'podman was called'; fi
+
+printf '\n=== clu-image-update: a local build is skipped ===\n'
+reset_fake
+out="$(run_updater --image localhost/clu:dev)"
+assert_contains 'the skip says the image is a local build' "$out" 'image=localhost/clu:dev reason=local-build'
+assert_not_contains 'a local image is never pulled' "$(<"${tmp}/fake/calls")" 'pull'
+
+printf '\n=== clu-image-update: a failed pull is one error, one mail per outage ===\n'
+reset_fake
+rc=0
+out="$(FAKE_PULL_FAIL=1 run_updater --image "$image")" || rc=$?
+if [[ "$rc" -eq 1 ]]; then pass_case 'a failed pull exits 1'; else fail_case "rc=${rc} ${out}"; fi
+assert_contains 'the failure is one ERROR line with the step' "$out" 'ERROR: CLU_IMAGE_UPDATE_FAILED image=ghcr.io/acme/clu:latest step=pull'
+assert_contains 'the report mail reaches the configured recipient' "$(<"${tmp}/mail")" 'To: ops@example.com'
+rm -f "${tmp}/mail"
+rc=0
+FAKE_PULL_FAIL=1 run_updater --image "$image" >/dev/null || rc=$?
+if [[ "$rc" -eq 1 && ! -e "${tmp}/mail" ]]; then pass_case 'a second failure of the same outage sends no second mail'; else fail_case "rc=${rc}"; fi
+run_updater --image "$image" >/dev/null
+rc=0
+FAKE_PULL_FAIL=1 run_updater --image "$image" >/dev/null || rc=$?
+if [[ -e "${tmp}/mail" ]]; then pass_case 'a success ends the outage, so the next failure mails again'; else fail_case 'no mail after recovery'; fi
+
+printf '\n=== clu-image-update: a bad argument is refused ===\n'
+rc=0
+out="$(run_updater --image '--privileged')" || rc=$?
+if [[ "$rc" -eq 2 ]]; then pass_case 'an image that looks like an option is refused'; else fail_case "rc=${rc} ${out}"; fi
+
+printf '\n=== setup-clu-podman: the image-update units ===\n'
+out="$(HOME="${tmp}/home" "$setup_podman" --config "$example" --no-host-guard --print 2>&1)"
+assert_contains 'the service is written' "$out" 'clu-the-hcma-image-update.service'
+assert_contains 'the default schedule is daily at 02:30 UTC' "$out" 'OnCalendar=*-*-* 02:30:00 UTC'
+assert_contains 'the unit runs the updater with every job unit' "$out" '--unit clu-the-hcma-github-repo-lint.service'
+assert_contains 'the unit gets only the mail password credential' "$out" '--smtp-password-file %d/smtp-password'
+jq --sort-keys '.image_update = {"enabled": true, "schedule": "15 6 * * 1"}' "$example" >"${tmp}/custom.json"
+out="$(HOME="${tmp}/home" "$setup_podman" --config "${tmp}/custom.json" --no-host-guard --print 2>&1)"
+assert_contains 'a configured schedule is used' "$out" 'OnCalendar=Mon *-*-* 06:15:00 UTC'
+jq --sort-keys '.image_update = {"enabled": false}' "$example" >"${tmp}/off.json"
+out="$(HOME="${tmp}/home" "$setup_podman" --config "${tmp}/off.json" --no-host-guard --print 2>&1)"
+assert_not_contains 'a disabled image update renders no unit' "$out" 'image-update.service'
+jq --sort-keys '.image_update = {"schedule": "61 6 * * *"}' "$example" >"${tmp}/bad.json"
+rc=0
+"${repo_dir}/scripts/clu-config" check "${tmp}/bad.json" >/dev/null 2>&1 || rc=$?
+if [[ "$rc" -eq 1 ]]; then pass_case 'an out-of-range image_update schedule is refused'; else fail_case "rc=${rc}"; fi
+
+test_summary

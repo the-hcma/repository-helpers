@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# clu-image-update — keep the clu image of a podman host current and tidy (repository-helpers#1102).
+#
+# The installer (setup-clu-podman --config) runs this from the clu-<instance>-image-update timer. For each image the
+# units use it pulls (podman compares the registry digest first and fetches nothing when it is unchanged) and then
+# prunes the untagged clu images a pull leaves behind, so a host with little disk keeps one image, not a tag's history.
+#
+# Usage:
+#   clu-image-update --podman PATH --prefix clu[-NAME] --image REF [--image REF ...] [--unit UNIT ...]
+#                    [--env-file PATH] [--state-dir DIR] [--smtp-password-file PATH]
+#
+#   --podman PATH       The podman binary.
+#   --prefix NAME       The unit and state name of the instance (clu, or clu-<instance>).
+#   --image REF         An image the units run (repeat for the full image too). A local build (localhost/...) is
+#                       skipped with a log line: there is no registry to compare with.
+#   --unit UNIT         A job service unit of the instance. While one is active or activating nothing is pulled or
+#                       pruned and the run ends 0 (the next timer tries again).
+#   --env-file PATH     The instance env file; only the mail settings are read from it (never sourced).
+#   --state-dir DIR     Host-local directory for the once-per-outage marker (default: none, so every failure mails).
+#   --smtp-password-file PATH  The SMTP password (a systemd credential), read only when a failure report is mailed.
+#
+# Output: one `NOTE: CLU_IMAGE_UPDATE image=... changed=0|1 old_revision=... new_revision=... freed_bytes=N` per image
+# (the journal line home-warden reads), `NOTE: CLU_IMAGE_UPDATE_SKIPPED image=... reason=...` for a skip, and on failure
+# one `ERROR: CLU_IMAGE_UPDATE_FAILED image=... step=... exit=N` and exit 1. No step is retried inside a run.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+
+# shellcheck disable=SC1091  # runner-bootstrap begins the session for the runner_exec calls below
+source "${script_dir}/lib/runner-bootstrap"
+# shellcheck disable=SC1091  # GNU timeout and stat are assumed (macOS gets them from Homebrew gnubin)
+source "${script_dir}/lib/tooling-path"
+tooling_path_ensure_gnu_userland
+
+readonly clu_label='org.opencontainers.image.title=clu'
+readonly revision_label='org.opencontainers.image.revision'
+# Every registry call has its own cap: a hung registry ends the run instead of holding the timer.
+readonly inspect_timeout_s="${CLU_IMAGE_UPDATE_INSPECT_TIMEOUT_S:-60}"
+readonly pull_timeout_s="${CLU_IMAGE_UPDATE_PULL_TIMEOUT_S:-900}"
+readonly prune_timeout_s="${CLU_IMAGE_UPDATE_PRUNE_TIMEOUT_S:-300}"
+
+die() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 2
+}
+
+usage() {
+  sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'
+}
+
+# image_revision <podman> <image>: the revision label of the stored image, '-' when it has none or is not stored.
+image_revision() {
+  local out
+  out="$(runner_exec_stdout "podman image inspect ${2}" --probe -- \
+    timeout "$inspect_timeout_s" "$1" image inspect --format "{{ index .Labels \"${revision_label}\" }}" "$2" || true)"
+  out="${out//$'\n'/}"
+  [[ -n "$out" && "$out" != '<no value>' ]] && printf '%s' "$out" || printf '%s' '-'
+}
+
+# image_id <podman> <image>: the id of the stored image, empty when it is not stored.
+image_id() {
+  runner_exec_stdout "podman image inspect ${2}" --probe -- \
+    timeout "$inspect_timeout_s" "$1" image inspect --format '{{.Id}}' "$2" || true
+}
+
+# dangling_bytes <podman>: bytes held by the untagged clu images (what a prune is about to remove), 0 when unknown.
+dangling_bytes() {
+  local rows total=0 size
+  rows="$(runner_exec_stdout "podman images dangling clu" --probe -- \
+    timeout "$inspect_timeout_s" "$1" images --filter dangling=true --filter "label=${clu_label}" --format '{{.Size}}' || true)"
+  while IFS= read -r size; do
+    [[ "$size" =~ ^[0-9]+$ ]] && total=$((total + size))
+  done <<<"$rows"
+  printf '%s' "$total"
+}
+
+# load_mail_settings <env_file>: export the mail settings of the instance env file. The file is data, never sourced.
+load_mail_settings() {
+  local line key
+  [[ -n "$1" && -r "$1" ]] || return 0
+  while IFS= read -r line; do
+    key="${line%%=*}"
+    case "$key" in
+      DEP_UPDATER_SMTP_HOST | DEP_UPDATER_SMTP_PORT | DEP_UPDATER_SMTP_TLS | DEP_UPDATER_SMTP_USER | DEP_UPDATER_REPORT_FROM | \
+        DEP_UPDATER_REPORT_TO | REPOSITORY_HELPERS_EMAIL_HOST | DEP_UPDATER_MAIL_TRANSPORT)
+        export "${key}=${line#*=}"
+        ;;
+      *) ;;
+    esac
+  done <"$1"
+}
+
+# mail_failure <password_file> <subject> <body>: one report mail with the instance's mail settings. A mail that cannot
+# be sent is a log line, never a second failure.
+mail_failure() {
+  local -r password_file="$1" subject="$2" body="$3"
+  local from_header
+  if [[ -z "${DEP_UPDATER_SMTP_HOST:-}" || -z "${DEP_UPDATER_REPORT_TO:-}" || -z "${DEP_UPDATER_REPORT_FROM:-}" ]]; then
+    printf 'NOTE: CLU_IMAGE_UPDATE_MAIL_SKIPPED reason=no-mail-settings\n' >&2
+    return 0
+  fi
+  if [[ -n "$password_file" && -r "$password_file" ]]; then
+    DEP_UPDATER_SMTP_PASSWORD="$(<"$password_file")"
+    export DEP_UPDATER_SMTP_PASSWORD
+  fi
+  # shellcheck disable=SC1091  # mail helpers are siblings of this script
+  source "${script_dir}/lib/smtp-mail"
+  from_header="$(repo_helpers_email_from_header "$DEP_UPDATER_REPORT_FROM" 'clu-image-update')" || return 0
+  {
+    printf 'From: %s\nTo: %s\nSubject: %s\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\n%s\n' \
+      "$from_header" "$DEP_UPDATER_REPORT_TO" "$subject" "$body"
+  } | repo_helpers_smtp_send "$DEP_UPDATER_REPORT_FROM" "$DEP_UPDATER_REPORT_TO" \
+    || printf 'NOTE: CLU_IMAGE_UPDATE_MAIL_FAILED\n' >&2
+}
+
+# job_running <unit>...: print the first unit that is active or activating and return 0; return 1 when none is.
+job_running() {
+  local unit state
+  for unit in "$@"; do
+    state="$(runner_exec_stdout "systemctl is-active ${unit}" --probe -- systemctl --user is-active "$unit" || true)"
+    case "$state" in
+      active | activating | deactivating | reloading | refreshing)
+        printf '%s' "$unit"
+        return 0
+        ;;
+      *) ;;
+    esac
+  done
+  return 1
+}
+
+main() {
+  local podman_bin='' prefix='' env_file='' state_dir='' password_file=''
+  local -a images=() units=()
+  local image unit old_id new_id old_rev new_rev changed before_bytes freed failed=0 failed_step='' failed_image='' marker
+  local pull_exit prune_exit
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --podman) podman_bin="${2:?--podman needs a value}"; shift 2 ;;
+      --prefix) prefix="${2:?--prefix needs a value}"; shift 2 ;;
+      --image) images+=("${2:?--image needs a value}"); shift 2 ;;
+      --unit) units+=("${2:?--unit needs a value}"); shift 2 ;;
+      --env-file) env_file="${2:?--env-file needs a value}"; shift 2 ;;
+      --state-dir) state_dir="${2:?--state-dir needs a value}"; shift 2 ;;
+      --smtp-password-file) password_file="${2:?--smtp-password-file needs a value}"; shift 2 ;;
+      -h | --help) usage; return 0 ;;
+      *) die "unknown argument: $1 (see --help)" ;;
+    esac
+  done
+  [[ -x "$podman_bin" ]] || die "--podman must name an executable (got '${podman_bin}')"
+  [[ "$prefix" =~ ^clu(-[a-z0-9][a-z0-9-]*)?$ ]] || die "--prefix must be clu or clu-<instance> (got '${prefix}')"
+  [[ "${#images[@]}" -gt 0 ]] || die 'at least one --image is needed'
+  for image in "${images[@]}"; do
+    [[ "$image" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@+-]*$ ]] || die "image must be a single reference (got '${image}')"
+  done
+
+  marker=''
+  [[ -z "$state_dir" ]] || marker="${state_dir}/${prefix}-image-update.failed"
+
+  # A job that is running holds its image: neither pull nor prune until the next time.
+  if unit="$(job_running "${units[@]}")"; then
+    printf 'NOTE: CLU_IMAGE_UPDATE_SKIPPED reason=job-running unit=%s\n' "$unit"
+    return 0
+  fi
+
+  for image in "${images[@]}"; do
+    if [[ "$image" == localhost/* ]]; then
+      printf 'NOTE: CLU_IMAGE_UPDATE_SKIPPED image=%s reason=local-build\n' "$image"
+      continue
+    fi
+    old_id="$(image_id "$podman_bin" "$image")"
+    old_rev="$(image_revision "$podman_bin" "$image")"
+    pull_exit=0
+    runner_exec "podman pull ${image}" --probe -- timeout "$pull_timeout_s" "$podman_bin" pull --quiet "$image" >/dev/null || pull_exit=$?
+    if [[ "$pull_exit" -ne 0 ]]; then
+      printf 'ERROR: CLU_IMAGE_UPDATE_FAILED image=%s step=pull exit=%s\n' "$image" "$pull_exit" >&2
+      failed=1 failed_step=pull failed_image="$image"
+      continue
+    fi
+    new_id="$(image_id "$podman_bin" "$image")"
+    new_rev="$(image_revision "$podman_bin" "$image")"
+    changed=0
+    [[ "$new_id" == "$old_id" ]] || changed=1
+    printf 'NOTE: CLU_IMAGE_UPDATE_PULLED image=%s changed=%s old_revision=%s new_revision=%s\n' "$image" "$changed" "$old_rev" "$new_rev"
+  done
+
+  # The prune runs after a pull and also when nothing changed, so a leftover goes within a day. Only untagged images
+  # with the clu label: headscale, sure and postgres carry none, and an image a container uses is never removed.
+  before_bytes="$(dangling_bytes "$podman_bin")"
+  prune_exit=0
+  runner_exec "podman image prune" --probe -- timeout "$prune_timeout_s" "$podman_bin" image prune --force --filter "label=${clu_label}" >/dev/null \
+    || prune_exit=$?
+  if [[ "$prune_exit" -ne 0 ]]; then
+    printf 'ERROR: CLU_IMAGE_UPDATE_FAILED image=- step=prune exit=%s\n' "$prune_exit" >&2
+    failed=1 failed_step="${failed_step:-prune}" failed_image="${failed_image:--}"
+    freed=0
+  else
+    freed="$before_bytes"
+  fi
+  printf 'NOTE: CLU_IMAGE_UPDATE images=%s freed_bytes=%s\n' "${images[*]}" "$freed"
+
+  if [[ "$failed" -eq 1 ]]; then
+    # One mail per outage: the marker says this outage was reported, and a success removes it.
+    if [[ -z "$marker" || ! -e "$marker" ]]; then
+      load_mail_settings "$env_file"
+      mail_failure "$password_file" "clu image update failed on $(hostname -s 2>/dev/null || echo host) (${prefix})" \
+        "The ${prefix} image update failed at step ${failed_step} for image ${failed_image}. See: journalctl --user -u ${prefix}-image-update.service"
+      [[ -z "$marker" ]] || { mkdir -p "$state_dir" && : >"$marker"; } 2>/dev/null || true
+    fi
+    return 1
+  fi
+  [[ -z "$marker" ]] || rm -f "$marker"
+  return 0
+}
+
+main "$@"

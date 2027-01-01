@@ -72,6 +72,8 @@ unit_prefix='clu'
 declare -A job_calendar=()
 config_file='' config_creds='' config_secret_args='' config_creds_digest='' config_secret_args_digest=''
 config_creds_signing='' config_secret_args_signing='' approver_name='' approver_src=''; declare -A full_jobs=()
+# The image-update timer (#1102): its OnCalendar value from the plan (empty: off) and the mail password credential it reads.
+image_update_calendar='' mail_cred_name='' mail_cred_src=''
 # The units name podman by absolute path (systemd does not search PATH the way a shell does); install resolves it.
 podman_bin='/usr/bin/podman'
 
@@ -175,6 +177,53 @@ ExecStart=${podman_bin} run --rm --replace --name ${unit_prefix}-${job} --pull=n
   ${image} ${job}
 ExecStop=-${podman_bin} stop --ignore --time 30 ${unit_prefix}-${job}
 ExecStopPost=-${podman_bin} image prune --force
+EOF
+}
+
+# render_image_update_service <env_file> <state_dir> <image>...: the oneshot unit that keeps the images current and
+# tidy (#1102). It runs on the host, not in a container, because it pulls and prunes the images the jobs run.
+render_image_update_service() {
+  local -r env_file="$1" state_dir="$2"
+  shift 2
+  local image job
+  local args="--podman ${podman_bin} --prefix ${unit_prefix} --env-file ${env_file} --state-dir ${state_dir}"
+  local extra_lines=''
+  for image in "$@"; do args+=" --image ${image}"; done
+  for job in "${jobs[@]}"; do args+=" --unit ${unit_prefix}-${job}.service"; done
+  if [[ -n "$mail_cred_name" ]]; then
+    # The failure report reuses the instance's mail settings, so the unit gets the mail password credential alone.
+    extra_lines="LoadCredentialEncrypted=${mail_cred_name}:${mail_cred_src}"$'\n'
+    args+=" --smtp-password-file %d/${mail_cred_name}"
+  fi
+  cat <<EOF
+# managed-by: setup-clu-podman
+[Unit]
+Description=${unit_prefix} image update (podman pull and prune, then exit)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30min
+ExecStartPre=/usr/bin/env python3 -I ${script_dir}/clu-config render ${config_file} --out ${env_file}
+${extra_lines}ExecStart=${script_dir}/clu-image-update ${args}
+EOF
+}
+
+# render_image_update_timer
+render_image_update_timer() {
+  cat <<EOF
+# managed-by: setup-clu-podman
+[Unit]
+Description=${unit_prefix} image update - scheduled run
+
+[Timer]
+OnCalendar=${image_update_calendar}
+Persistent=true
+Unit=${unit_prefix}-image-update.service
+
+[Install]
+WantedBy=timers.target
 EOF
 }
 
@@ -299,6 +348,7 @@ main() {
           [[ "$plan_c" != full ]] || full_jobs["$plan_a"]=1
           ;;
         D) stale_jobs+=("$plan_a") ;;
+        U) image_update_calendar="$plan_a" ;;
         C)
           [[ "$plan_b" != '~' ]] || plan_b=''
           [[ "$plan_e" == systemd-creds ]] || die "a ${plan_e} secret source is not supported with --config yet: use systemd-creds (${plan_a})"
@@ -315,6 +365,7 @@ main() {
             config_secret_args_signing+=" --volume %d/${plan_b}:${plan_d}:ro --env ${plan_a}=${plan_d}"
             continue
           fi
+          [[ "$plan_a" != DEP_UPDATER_SMTP_PASSWORD_FILE ]] || { mail_cred_name="$plan_b"; mail_cred_src="$plan_c"; }
           if [[ "$plan_a" == AUDIT_LOG_DIGEST_TOKEN_FILE ]]; then
             config_creds_digest+="LoadCredentialEncrypted=${plan_b}:${plan_c}"$'\n'
             config_secret_args_digest+=" --volume %d/${plan_b}:${plan_d}:ro"
@@ -362,6 +413,8 @@ main() {
       runner_exec "systemctl is-active ${unit_prefix}-${job}.service" --probe --stream-stdout -- \
         systemctl --user is-active "${unit_prefix}-${job}.service" || true
     done
+    runner_exec "systemctl list-timers ${unit_prefix}-image-update.timer" --probe --stream-stdout -- \
+      systemctl --user list-timers "${unit_prefix}-image-update.timer" --no-pager || true
     return 0
   fi
 
@@ -377,7 +430,7 @@ main() {
   done
 
   if [[ "$mode" == 'uninstall' ]]; then
-    for job in "${jobs[@]}" "${stale_jobs[@]}"; do
+    for job in "${jobs[@]}" "${stale_jobs[@]}" image-update; do
       runner_exec "systemctl disable ${unit_prefix}-${job}.timer" --probe -- \
         systemctl --user disable --now "${unit_prefix}-${job}.timer" || true
       runner_exec "systemctl stop ${unit_prefix}-${job}.service" --probe -- \
@@ -468,6 +521,29 @@ main() {
     printf '%s\n' "$timer_text" >"${unit_dir}/${unit_prefix}-${job}.timer"
   done
 
+  if [[ -n "$image_update_calendar" ]]; then
+    local -a update_images=()
+    local has_light=0
+    for job in "${jobs[@]}"; do
+      [[ -n "${full_jobs[$job]:-}" ]] || has_light=1
+    done
+    [[ "$has_light" -eq 0 && "${#jobs[@]}" -gt 0 ]] || update_images+=("$image")
+    [[ "${#full_jobs[@]}" -eq 0 ]] || update_images+=("$full_image")
+    unit_text="$(render_image_update_service "$env_file" "$state_dir" "${update_images[@]}")"
+    timer_text="$(render_image_update_timer)"
+    if [[ "$host_guard" -eq 1 ]]; then
+      unit_text="$(service_host_guard_inject_into_unit "$unit_text" "${guard[0]}" "${guard[1]}" "${guard[2]}")"
+      timer_text="$(service_host_guard_inject_into_unit "$timer_text" "${guard[0]}" "${guard[1]}" "${guard[2]}")"
+    fi
+    if [[ "$mode" == 'print' ]]; then
+      printf '# ===== %s-image-update.service =====\n%s\n# ===== %s-image-update.timer =====\n%s\n' \
+        "$unit_prefix" "$unit_text" "$unit_prefix" "$timer_text"
+    else
+      printf '%s\n' "$unit_text" >"${unit_dir}/${unit_prefix}-image-update.service"
+      printf '%s\n' "$timer_text" >"${unit_dir}/${unit_prefix}-image-update.timer"
+    fi
+  fi
+
   [[ "$mode" == 'install' ]] || return 0
   # A user manager stops at logout and does not start at boot unless the user lingers, so the timers would not fire
   # unattended. Same check as scripts/setup-service; macOS has no loginctl and is not a service host for this.
@@ -487,7 +563,17 @@ main() {
       systemctl --user stop "${unit_prefix}-${job}.service" || true
     rm -f "${unit_dir}/${unit_prefix}-${job}.service" "${unit_dir}/${unit_prefix}-${job}.timer"
   done
+  if [[ -n "$config_file" && -z "$image_update_calendar" ]]; then
+    # The configuration turns the image update off: remove what an earlier install left.
+    runner_exec "systemctl disable ${unit_prefix}-image-update.timer" --probe -- \
+      systemctl --user disable --now "${unit_prefix}-image-update.timer" || true
+    rm -f "${unit_dir}/${unit_prefix}-image-update.service" "${unit_dir}/${unit_prefix}-image-update.timer"
+  fi
   run_command_or_die "systemctl daemon-reload" systemctl --user daemon-reload
+  if [[ -n "$image_update_calendar" ]]; then
+    run_command_or_die "systemctl enable ${unit_prefix}-image-update.timer" \
+      systemctl --user enable --now "${unit_prefix}-image-update.timer"
+  fi
   for job in "${jobs[@]}"; do
     run_command_or_die "systemctl enable ${unit_prefix}-${job}.timer" \
       systemctl --user enable --now "${unit_prefix}-${job}.timer"

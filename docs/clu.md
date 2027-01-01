@@ -156,6 +156,14 @@ What the install does: it names the units for the instance (`clu-the-hcma-<job>`
 
 Limits for now: `--config` has run `github-repo-lint` on tron but not yet every job; only the `systemd-creds` secret source is installed by `--config` (a `local` source is refused), `dep-updater` is installed from a configuration with `enabled: true`, `image: "full"`, `signing_key` (a `systemd-creds` credential mounted into that unit only), `git_user_name` and `git_user_email`; its unit runs the `full` variant of the image (the image repository with `-full` appended, for example `.../clu-full:latest`, the tag unchanged; a digest reference is refused) and keeps the 4.5 hour budget, and an Azure configuration is refused by the podman installer: Azure is deployed with `clu-azure-deploy ... --config FILE` (below) or through its own parameters file.
 
+### Keep the image current and tidy: `image_update`
+
+A podman host with a configuration gets one more timer and oneshot per instance, `clu-<instance>-image-update`, which runs `scripts/clu-image-update` on the host. It pulls each image the units use (podman compares the registry digest first and fetches nothing when it is unchanged), then prunes the untagged images that carry the clu label (`org.opencontainers.image.title=clu`, so headscale, sure and postgres are never touched) with `podman image prune --force --filter label=...`. The prune also runs when nothing changed, so a leftover goes within a day, and podman never removes an image a running container uses.
+
+It is on by default, once a day at 02:30 UTC. Set `image_update.schedule` (a cron in the configured timezone) or `image_update.enabled: false` to change it; an Azure target refuses the block, because a Container Apps Job takes its image from the template.
+
+Nothing is pulled or pruned while a job's unit is active (the run ends 0 and the next timer tries again), and an image under `localhost/` (a local build) is skipped with a log line. Every podman call has its own timeout and nothing is retried inside a run. Each image leaves one journal line, `NOTE: CLU_IMAGE_UPDATE_PULLED image=... changed=0|1 old_revision=... new_revision=...` (the `org.opencontainers.image.revision` label), and the run ends with `NOTE: CLU_IMAGE_UPDATE images=... freed_bytes=N`. A failure prints one `ERROR: CLU_IMAGE_UPDATE_FAILED image=... step=pull|prune exit=N`, exits 1 so the unit shows failed, and mails the instance's report recipients once per outage (a marker in the state directory, removed by the next success).
+
 ## Install in Azure
 
 Prerequisites: the Azure CLI logged into the target subscription, a resource group, and the App ID and installation ID from above.
