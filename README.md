@@ -77,7 +77,7 @@ Audits GitHub repositories against org conventions: `protect-main` + classic `ma
 ```bash
 # Current clone (when run inside a git repo, a linked worktree included, with a GitHub remote): the repository is
 # taken from `upstream` when the clone has one (its `origin` is then a fork), else from `origin`, and the first line
-# says so (`inferred repo OWNER/NAME from <cwd>`). An explicit --repo, --org or --all wins. `--apply-fix` outside
+# says so (`inferred repo OWNER/NAME from <cwd>`). An explicit --repo, --org or --all wins (with --org the clone is not inferred). `--apply-fix` outside
 # a clone is refused and asks for --repo, so it never falls through to the whole org.
 scripts/github-repo-lint --suggest
 
