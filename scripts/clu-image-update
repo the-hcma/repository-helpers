@@ -39,6 +39,7 @@ readonly revision_label='org.opencontainers.image.revision'
 # Every registry call has its own cap: a hung registry ends the run instead of holding the timer.
 readonly inspect_timeout_s="${CLU_IMAGE_UPDATE_INSPECT_TIMEOUT_S:-60}"
 readonly pull_timeout_s="${CLU_IMAGE_UPDATE_PULL_TIMEOUT_S:-900}"
+readonly mail_timeout_s="${CLU_IMAGE_UPDATE_MAIL_TIMEOUT_S:-120}"
 readonly prune_timeout_s="${CLU_IMAGE_UPDATE_PRUNE_TIMEOUT_S:-300}"
 
 die() {
@@ -117,27 +118,29 @@ mail_failure() {
     DEP_UPDATER_SMTP_PASSWORD="$(<"$password_file")"
     export DEP_UPDATER_SMTP_PASSWORD
   fi
-  # shellcheck disable=SC1091  # mail helpers are siblings of this script
-  source "${script_dir}/lib/smtp-mail"
-  from_header="$(repo_helpers_email_from_header "$DEP_UPDATER_REPORT_FROM" 'clu-image-update')" || return 1
+  # The send runs in its own bash under a deadline: a stalled relay ends as a failed mail, not a hung updater.
+  from_header="$(bash -c 'source "$1"; repo_helpers_email_from_header "$2" clu-image-update' _ "${script_dir}/lib/smtp-mail" "$DEP_UPDATER_REPORT_FROM")" || return 1
   {
     printf 'From: %s\nTo: %s\nSubject: %s\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\n%s\n' \
       "$from_header" "$DEP_UPDATER_REPORT_TO" "$subject" "$body"
-  } | repo_helpers_smtp_send "$DEP_UPDATER_REPORT_FROM" "$DEP_UPDATER_REPORT_TO" \
+  } | runner_exec "smtp send" -- timeout "$mail_timeout_s" bash -c 'source "$1"; shift; repo_helpers_smtp_send "$@"' _ \
+    "${script_dir}/lib/smtp-mail" "$DEP_UPDATER_REPORT_FROM" "$DEP_UPDATER_REPORT_TO" \
     || { printf 'NOTE: CLU_IMAGE_UPDATE_MAIL_FAILED\n' >&2; return 1; }
 }
 
-# job_running <unit>...: print the first unit that is active or activating and return 0; return 1 when none is.
+# job_running <unit>...: print the first unit that is not known to be idle and return 0 (an active or activating job, or a
+# state that could not be read, counts); return 1 when every unit is inactive or failed.
 job_running() {
   local unit state
   for unit in "$@"; do
     state="$(runner_exec_stdout "systemctl is-active ${unit}" --probe -- systemctl --user is-active "$unit" || true)"
     case "$state" in
-      active | activating | deactivating | reloading | refreshing)
+      inactive | failed) ;;
+      *)
+        # Anything but a known idle state (active, activating, or an unreadable answer) holds the update back.
         printf '%s' "$unit"
         return 0
         ;;
-      *) ;;
     esac
   done
   return 1
@@ -146,7 +149,7 @@ job_running() {
 main() {
   local podman_bin='' prefix='' env_file='' state_dir='' password_file=''
   local -a images=() units=()
-  local image unit old_id new_id old_rev new_rev changed before before_ok after after_list id size freed failed=0 failed_step='' failed_image='' marker
+  local image unit old_id new_id old_rev new_rev changed before before_ok after after_list id size freed failed=0 registry_images=0 failed_step='' failed_image='' marker
   local pull_exit prune_exit
 
   while [[ $# -gt 0 ]]; do
@@ -174,7 +177,7 @@ main() {
 
   # A job that is running holds its image: neither pull nor prune until the next time.
   if unit="$(job_running "${units[@]}")"; then
-    printf 'NOTE: CLU_IMAGE_UPDATE_SKIPPED reason=job-running unit=%s\n' "$unit"
+    printf 'NOTE: CLU_IMAGE_UPDATE_SKIPPED reason=job-running-or-unknown unit=%s\n' "$unit"
     return 0
   fi
 
@@ -183,6 +186,7 @@ main() {
       printf 'NOTE: CLU_IMAGE_UPDATE_SKIPPED image=%s reason=local-build\n' "$image"
       continue
     fi
+    registry_images=$((registry_images + 1))
     old_id="$(image_id "$podman_bin" "$image")"
     old_rev="$(image_revision "$podman_bin" "$image")"
     pull_exit=0
@@ -198,6 +202,9 @@ main() {
     [[ "$new_id" == "$old_id" ]] || changed=1
     printf 'NOTE: CLU_IMAGE_UPDATE_PULLED image=%s changed=%s old_revision=%s new_revision=%s\n' "$image" "$changed" "$old_rev" "$new_rev"
   done
+
+  # A host that only builds its image locally has nothing to pull and no registry images to tidy.
+  [[ "$registry_images" -gt 0 ]] || return 0
 
   # The prune runs after a pull and also when nothing changed, so a leftover goes within a day. Only untagged images
   # with the clu label: headscale, sure and postgres carry none, and an image a container uses is never removed.
