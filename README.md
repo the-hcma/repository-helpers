@@ -75,7 +75,10 @@ tail --follow=name --retry ~/scratch/repository-helpers/dep-updater-batch.log
 Audits GitHub repositories against org conventions: `protect-main` + classic `main` protection, GitHub merge queue wiring, branch cleanup workflows, release-age policy (Dependabot cooldown / pnpm `minimumReleaseAge`), license / CODEOWNERS / cursor rules, stacking-tool marker, uv CVE workflow, and more. `--suggest` prints remediation hints; `--apply-fix` repairs supported GitHub settings and can queue candidate workflow PRs from the target clone.
 
 ```bash
-# Current clone (when run inside a git repo with a GitHub origin)
+# Current clone (when run inside a git repo, a linked worktree included, with a GitHub remote): the repository is
+# taken from `upstream` when the clone has one (its `origin` is then a fork), else from `origin`, and the first line
+# says so (`inferred repo OWNER/NAME from <cwd>`). An explicit --repo, --org or --all wins. `--apply-fix` outside
+# a clone is refused and asks for --repo, so it never falls through to the whole org.
 scripts/github-repo-lint --suggest
 
 # One repo by slug
