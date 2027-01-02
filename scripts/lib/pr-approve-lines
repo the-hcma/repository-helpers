@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Workflows, composite actions, pre-commit files and Dockerfiles compared line by line, for pr-approve-parsed (#1198).
+
+The two texts must have the same lines except lines of the pin shape whose versions differ, and a line that is script
+text is never such a line: the body of a block scalar (`run: |`), the continuation of a value or of a quoted scalar, a
+heredoc body and a continued Dockerfile instruction can hold a `uses:` or `FROM` that only looks like a pin.
+
+Not a command. pr-approve-parsed loads it by path and sets `P` (the pr-approve-patch module) before it runs.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+P: Any  # the pr-approve-patch module, injected by pr-approve-parsed
+
+_HEREDOC = re.compile(r"<<(-?)\s*([\"']?)([A-Za-z_][^\s\"'<>|&;()]*)\2")
+_HEREDOC_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_HEREDOC_INSTRUCTIONS = frozenset({"RUN", "COPY", "ADD"})
+_DOCKER_ESCAPE = re.compile(r"^\s*#\s*escape\s*=", re.IGNORECASE | re.MULTILINE)
+_DOCKER_INSTRUCTION = re.compile(r"\s*(?:ONBUILD\s+)?([A-Za-z]+)")
+_YAML_KEY = re.compile(r"^(?:\"[^\"]*\"|'[^']*'|[^\s:#][^:]*?)\s*:(?:\s+(.*))?$")
+_YAML_QUOTED_VALUE = re.compile(r"^\s*(?:-\s+)*(?:(?:\"[^\"]*\"|'[^']*'|[^\s:#'\"][^:]*?)\s*:\s+)?([\"'])")
+
+
+def _open_quote(line: str) -> bool:
+    """Whether a value starts a quoted scalar that does not end on this line (it continues on the next line)."""
+    match = _YAML_QUOTED_VALUE.match(line)
+    if not match:
+        return False
+    quote, index = match.group(1), match.end(1)
+    while index < len(line):
+        char = line[index]
+        if quote == '"' and char == "\\":
+            index += 2
+        elif char == quote and not (quote == "'" and line[index + 1 : index + 2] == "'"):
+            return False
+        else:
+            index += 2 if char == quote else 1
+    return True
+
+
+def _yaml_opens(text: str, col: int) -> int | None:
+    """The column a following line must be indented past to continue this line's scalar, or None when the line opens no
+    scalar (a key with no value opens a structure, a bare `- item` continues past its dash)."""
+    dash = None
+    while text == "-" or text.startswith("- "):
+        dash, after = col, text[1:]
+        text = after.lstrip(" ")
+        col += 1 + len(after) - len(text)
+    if not text:
+        return None
+    key = _YAML_KEY.match(text)
+    if key:
+        return col if (key.group(1) or "").strip() else None
+    return dash
+
+
+def _yaml_literal(lines: list[str]) -> set[int]:
+    """Indexes of lines that are scalar text, not structure. A file with a multi-line quoted scalar is not read at all
+    (every line counts as text), the conservative answer."""
+    literal: set[int] = set()
+    open_col: int | None = None
+    for index, raw in enumerate(lines):
+        line = raw.rstrip("\r")
+        indent = len(line) - len(line.lstrip(" "))
+        if open_col is not None and (not line.strip() or indent > open_col):
+            literal.add(index)
+        elif line.strip():
+            if _open_quote(line):
+                return set(range(len(lines)))
+            open_col = _yaml_opens(P.strip_comment(line[indent:]).strip(), indent)
+    return literal
+
+
+def _heredocs(line: str) -> list[tuple[str, bool]] | None:
+    """The (terminator, tab-stripped) of each heredoc a line opens; None when a delimiter is one this reader cannot read
+    exactly (BuildKit accepts `EOT-1`, the terminator pattern here does not), so the file cannot be read reliably."""
+    found = []
+    for match in _HEREDOC.finditer(line):
+        if not _HEREDOC_WORD.fullmatch(match.group(3)):
+            return None
+        found.append((match.group(3), bool(match.group(1))))
+    return found
+
+
+def _continues(line: str) -> bool:
+    """A line that ends in an odd number of backslashes continues on the next one (`\\\\` is an escaped backslash)."""
+    text = line.rstrip()
+    return (len(text) - len(text.rstrip("\\"))) % 2 == 1
+
+
+def _heredoc_instruction(line: str) -> bool:
+    match = _DOCKER_INSTRUCTION.match(line)
+    return bool(match) and match.group(1).upper() in _HEREDOC_INSTRUCTIONS
+
+
+def _closes(line: str, pending: tuple[str, bool]) -> bool:
+    """Whether a heredoc body line is the terminator (`<<-` ignores leading tabs only)."""
+    return (line.lstrip("\t") if pending[1] else line) == pending[0]
+
+
+def _docker_literal(lines: list[str]) -> set[int]:
+    """Indexes of Dockerfile lines that do not start an instruction: continuation lines (blank and comment lines inside
+    one included) and heredoc bodies. With an `# escape=` directive, or a heredoc delimiter this reader cannot read
+    exactly, every line counts."""
+    everything = set(range(len(lines)))
+    if _DOCKER_ESCAPE.search("\n".join(lines)):
+        return everything
+    literal: set[int] = set()
+    pending: list[tuple[str, bool]] = []
+    continued = capable = False
+    for index, raw in enumerate(lines):
+        line = raw.rstrip("\r")
+        if pending:
+            literal.add(index)
+            if _closes(line, pending[0]):
+                pending.pop(0)
+            continue
+        if continued:
+            literal.add(index)
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        capable = _heredoc_instruction(line) if not continued else capable
+        continued = _continues(line)
+        opened = _heredocs(line) if capable else []
+        if opened is None:
+            return everything
+        pending.extend(opened)
+    return literal
+
+
+def lines_ok(name: str, base_text: str, head_text: str) -> bool:
+    """The two texts have the same lines, except lines of the pin shape whose versions differ, and none of those lines
+    is script text."""
+    base, head = base_text.split("\n"), head_text.split("\n")
+    if len(base) != len(head):
+        return False
+    literal_of = _docker_literal if P.DOCKERFILE.search(name.rsplit("/", 1)[-1]) else _yaml_literal
+    literal = literal_of(base)
+    if literal != literal_of(head):
+        return False
+    return all(
+        old == new or (index not in literal and _pin_change(name, old, new))
+        for index, (old, new) in enumerate(zip(base, head))
+    )
+
+
+def _pin_change(name: str, old: str, new: str) -> bool:
+    return P.line_ok(name, old) and P.line_ok(name, new) and P.shape(name, old) == P.shape(name, new)

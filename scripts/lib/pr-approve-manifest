@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""JSON and TOML manifests compared as parsed trees, for scripts/lib/pr-approve-parsed (#1198).
+
+Every key, section and list length stays equal and only a dependency's version string may differ: not the package's own
+version, a setting such as `engines` or `rust-version`, a dependency that sits beside a path, git or registry source,
+or a requirement whose name, extras or marker changed.
+
+Not a command. pr-approve-parsed loads it by path and sets `P` (the pr-approve-patch module) before it runs.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import tomllib
+from collections.abc import Callable
+from typing import Any
+
+P: Any  # the pr-approve-patch module, injected by pr-approve-parsed
+
+_NPM_SECTIONS = frozenset({"dependencies", "devDependencies", "optionalDependencies", "peerDependencies"})
+_TOML_SECTIONS = frozenset({"dependencies", "dev-dependencies", "build-dependencies", "packages", "dev-packages"})
+_SOURCE_KEYS = frozenset({"path", "git", "branch", "rev", "tag", "registry", "index", "source", "url", "file", "dir"})
+_NPM_VALUE = re.compile(rf"(npm:(?:@[^/@\s]+/)?[^@\s]+@)?({P.SPEC}(?:(?:\s*(?:\|\||,)\s*|\s+){P.SPEC})*)")
+_TOML_VALUE = re.compile(rf"()(?:\*|{P.SPEC}(?:\s*,\s*{P.SPEC})*)")
+_PEP508 = re.compile(
+    rf"\s*([A-Za-z0-9][A-Za-z0-9._\-]*)\s*(?:\[([A-Za-z0-9,._\-\s]*)\])?\s*({P.PYTHON_SPEC})\s*({P.MARKER})\s*"
+)
+
+
+def _spec_leaf(pattern: re.Pattern[str], base: str, head: str) -> bool:
+    """Both are version requirements of one shape, with the same part before the version (an npm alias)."""
+    if max(len(base), len(head)) > P.MAX_LINE:
+        return False
+    old, new = pattern.fullmatch(base), pattern.fullmatch(head)
+    return bool(old and new) and old.group(1) == new.group(1)
+
+
+def _pep508_key(text: str) -> tuple[str, str, str] | None:
+    match = _PEP508.fullmatch(text) if len(text) <= P.MAX_LINE else None
+    if not match:
+        return None
+    return match.group(1), re.sub(r"\s", "", match.group(2) or ""), re.sub(r"\s+", " ", match.group(4).strip())
+
+
+def _pep508_leaf(base: str, head: str) -> bool:
+    """Two requirement strings that differ only in their version specifiers (name, extras and marker are equal)."""
+    old = _pep508_key(base)
+    return old is not None and old == _pep508_key(head)
+
+
+def _same_tree(base: Any, head: Any, path: tuple[Any, ...], leaf_ok: Callable[..., bool]) -> bool:
+    """Equal parsed values, except that a string leaf `leaf_ok` accepts may differ. Keys, list lengths and types match."""
+    if isinstance(base, dict) and isinstance(head, dict):
+        return base.keys() == head.keys() and all(_same_tree(base[k], head[k], path + (k,), leaf_ok) for k in base)
+    if isinstance(base, list) and isinstance(head, list):
+        pairs = enumerate(zip(base, head))
+        return len(base) == len(head) and all(_same_tree(a, b, path + (i,), leaf_ok) for i, (a, b) in pairs)
+    if type(base) is type(head) and base == head:
+        return True
+    return isinstance(base, str) and isinstance(head, str) and leaf_ok(path, base, head)
+
+
+def _npm_leaf(path: tuple[Any, ...], base: str, head: str) -> bool:
+    return len(path) == 2 and path[0] in _NPM_SECTIONS and _spec_leaf(_NPM_VALUE, base, head)
+
+
+def _python_list(parent: tuple[Any, ...]) -> bool:
+    """A list of PEP 508 requirement strings in pyproject.toml."""
+    fixed = {("project", "dependencies"), ("tool", "uv", "dev-dependencies"), ("build-system", "requires")}
+    return (
+        parent in fixed
+        or (len(parent) == 3 and parent[:2] == ("project", "optional-dependencies"))
+        or (len(parent) == 2 and parent[0] == "dependency-groups")
+    )
+
+
+def _dependency_entry(path: tuple[Any, ...]) -> tuple[Any, bool] | None:
+    """(dependency name, whether the leaf is its `version` key) when `path` names a dependency's version, else None."""
+    for index, key in enumerate(path):
+        if not (isinstance(key, str) and key in _TOML_SECTIONS):
+            continue
+        if len(path) == index + 2:
+            return path[index + 1], False
+        if len(path) == index + 3 and path[index + 2] == "version":
+            return path[index + 1], True
+    return None
+
+
+def _at(root: Any, path: tuple[Any, ...]) -> Any:
+    for key in path:
+        root = root[key]
+    return root
+
+
+def _toml_leaf_for(head_root: Any) -> Callable[[tuple[Any, ...], str, str], bool]:
+    def leaf(path: tuple[Any, ...], base: str, head: str) -> bool:
+        if path and isinstance(path[-1], int) and _python_list(path[:-1]):
+            return _pep508_leaf(base, head)
+        entry = _dependency_entry(path)
+        if entry is None or (entry[0] == "python" and path[:2] == ("tool", "poetry")):
+            return False  # poetry's `python` is the interpreter constraint, not a dependency
+        if entry[1] and _SOURCE_KEYS & set(_at(head_root, path[:-1])):
+            return False  # a version beside a path, git or registry source is not a registry bump
+        return _spec_leaf(_TOML_VALUE, base, head)
+
+    return leaf
+
+
+def json_ok(_name: str, base_text: str, head_text: str) -> bool:
+    return _same_tree(json.loads(base_text), json.loads(head_text), (), _npm_leaf)
+
+
+def toml_ok(_name: str, base_text: str, head_text: str) -> bool:
+    head = tomllib.loads(head_text)
+    return _same_tree(tomllib.loads(base_text), head, (), _toml_leaf_for(head))
