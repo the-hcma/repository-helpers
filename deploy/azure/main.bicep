@@ -243,6 +243,8 @@ var baseEnv = [
   { name: 'AZURE_KEYVAULT_URI', value: vaultUri }
   { name: 'AZURE_KEYVAULT_SECRET_NAME', value: appKeySecretName }
   { name: 'CLU_SECRET_EXPIRY_NAMES', value: expiryNames }
+  // What the template set on the vault, for the doctor to print: the job identity has only the data-plane role and cannot read the vault resource.
+  { name: 'CLU_VAULT_SAFEGUARDS', value: 'soft-delete=90d purge-protection=${purgeProtection ? 'on' : 'off'}' }
   { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
   { name: 'DEP_UPDATER_SMTP_HOST', value: mailTransport == 'graph' ? 'graph.microsoft.com' : smtpHost }
   { name: 'DEP_UPDATER_SMTP_PORT', value: smtpPort }
