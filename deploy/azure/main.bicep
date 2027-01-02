@@ -144,7 +144,7 @@ resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
     sku: { family: 'A', name: 'standard' }
     enableRbacAuthorization: true
     enableSoftDelete: true
-    softDeleteRetentionInDays: 90
+    softDeleteRetentionInDays: softDeleteRetentionDays
     enablePurgeProtection: purgeProtection ? true : null
   }
 }
@@ -227,6 +227,10 @@ resource envStorage 'Microsoft.App/managedEnvironments/storages@2024-03-01' = {
 // named pipes dep-updater creates, and a failed run's checkouts are rebuilt by the next one anyway.
 var updaterWorkDir = '/tmp/clu-updater'
 
+// Soft delete keeps a deleted vault or secret recoverable this long; the vault and the doctor's safeguards line both use it.
+var softDeleteRetentionDays = 90
+var purgeProtectionState = purgeProtection ? 'on' : 'off'
+
 // The Key Vault secrets this stack depends on, for the doctor's expiry check (CLU_SECRET_EXPIRY_NAMES, comma separated):
 // the App key, and the mail, audit-log and signing secrets that are configured. The doctor reads each one's expiry.
 var expiryNames = join(filter([
@@ -243,6 +247,9 @@ var baseEnv = [
   { name: 'AZURE_KEYVAULT_URI', value: vaultUri }
   { name: 'AZURE_KEYVAULT_SECRET_NAME', value: appKeySecretName }
   { name: 'CLU_SECRET_EXPIRY_NAMES', value: expiryNames }
+  // What the template configured on the vault, for the doctor to print: the job identity has only the data-plane role
+  // and cannot read the vault resource.
+  { name: 'CLU_VAULT_SAFEGUARDS', value: 'soft-delete=${softDeleteRetentionDays}d purge-protection=${purgeProtectionState}' }
   { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
   { name: 'DEP_UPDATER_SMTP_HOST', value: mailTransport == 'graph' ? 'graph.microsoft.com' : smtpHost }
   { name: 'DEP_UPDATER_SMTP_PORT', value: smtpPort }
