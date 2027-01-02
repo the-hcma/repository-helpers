@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# Tests for the whole-file gate of the approver (#1198): scripts/lib/pr-approve-parsed and the two comparisons it
+# loads (pr-approve-manifest for JSON and TOML trees, pr-approve-lines for workflows, pre-commit files and
+# Dockerfiles). Each case is a base text, a head text and whether the change may be approved as a version change.
+# Hermetic: pure functions, no network.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly script_dir
+# shellcheck disable=SC1091  # shared test helper sourced at runtime; CI shellcheck doesn't use -x
+source "${script_dir}/lib/test-assert"
+test_init
+
+work_dir="$(mktemp -d)"
+readonly work_dir
+trap 'rm -rf "${work_dir}"' EXIT
+# The modules are loaded from a copy under the temp directory, so a test run never writes bytecode into scripts/lib.
+mkdir -p "${work_dir}/lib"
+for part in patch parsed manifest lines; do
+  cp "${script_dir}/../scripts/lib/pr-approve-${part}" "${work_dir}/lib/pr-approve-${part}"
+done
+
+echo "=== whole-file comparison: which changes are version changes ==="
+rules_cases="$(python3 -B -I - "${work_dir}/lib/pr-approve-parsed" <<'PY'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("rules", sys.argv[1])
+spec = importlib.util.spec_from_loader("rules", loader)
+mod = importlib.util.module_from_spec(spec); sys.dont_write_bytecode = True; loader.exec_module(mod)
+WF = ".github/workflows/ci.yml"
+def wf(*body): return "jobs:\n  t:\n    steps:\n" + "".join("      " + line + "\n" for line in body)
+cases = [
+  ("a version change under a dependency table with no source is accepted", "Cargo.toml", '[dependencies.a]\nversion = "1.0.1"\n', '[dependencies.a]\nversion = "1.0.2"\n', True),
+  ("a version change beside an unchanged git source is left for the owner", "Cargo.toml", '[dependencies.a]\nversion = "1.0.1"\ngit = "https://x.invalid/a"\n', '[dependencies.a]\nversion = "1.0.2"\ngit = "https://x.invalid/a"\n', False),
+  ("a version change beside an unchanged path source is left for the owner", "Cargo.toml", '[dependencies]\na = { version = "1.0.1", path = "../a" }\n', '[dependencies]\na = { version = "1.0.2", path = "../a" }\n', False),
+  ("a quoted source key is a source key too", "Cargo.toml", '[dependencies]\na = { version = "1.0.1", "git" = "https://x.invalid/a" }\n', '[dependencies]\na = { version = "1.0.2", "git" = "https://x.invalid/a" }\n', False),
+  ("a new source key on a bumped dependency is refused", "Cargo.toml", '[dependencies]\na = { version = "1.0.1" }\n', '[dependencies]\na = { version = "1.0.2", git = "https://x.invalid/a" }\n', False),
+  ("the package version is not a dependency version", "Cargo.toml", '[package]\nname = "w"\nversion = "0.1.0"\n', '[package]\nname = "w"\nversion = "0.1.1"\n', False),
+  ("a build setting that holds a version-like string is not a dependency", "Cargo.toml", '[package]\nname = "w"\nrust-version = "1.80"\n', '[package]\nname = "w"\nrust-version = "1.81"\n', False),
+  ("a python requirement bump with the same marker is accepted", "pyproject.toml", '[project]\ndependencies = ["a>=1.0; python_version >= \'3.9\'"]\n', '[project]\ndependencies = ["a>=1.1; python_version >= \'3.9\'"]\n', True),
+  ("a python requirement whose marker changed is refused", "pyproject.toml", '[project]\ndependencies = ["a>=1.0; python_version >= \'3.9\'"]\n', '[project]\ndependencies = ["a>=1.1; python_version >= \'3.8\'"]\n', False),
+  ("a python requirement that swaps the package is refused", "pyproject.toml", '[project]\ndependencies = ["a>=1.0"]\n', '[project]\ndependencies = ["b>=1.0"]\n', False),
+  ("a python requirement that becomes a url is refused", "pyproject.toml", '[project]\ndependencies = ["a>=1.0"]\n', '[project]\ndependencies = ["a @ https://x.invalid/a.whl"]\n', False),
+  ("a dependency group bump is accepted", "pyproject.toml", '[dependency-groups]\ndev = ["pytest>=8.0"]\n', '[dependency-groups]\ndev = ["pytest>=8.1"]\n', True),
+  ("a requires-python change is not a dependency bump", "pyproject.toml", '[project]\nrequires-python = ">=3.10"\n', '[project]\nrequires-python = ">=3.11"\n', False),
+  ("a poetry python constraint is not a dependency bump", "pyproject.toml", '[tool.poetry.dependencies]\npython = "^3.10"\n', '[tool.poetry.dependencies]\npython = "^3.11"\n', False),
+  ("a poetry dependency bump is accepted", "pyproject.toml", '[tool.poetry.dependencies]\nrequests = "^2.30"\n', '[tool.poetry.dependencies]\nrequests = "^2.31"\n', True),
+  ("a broken toml head is refused", "Cargo.toml", '[dependencies]\na = "1.0.1"\n', '[dependencies\na = "1.0.2"\n', False),
+  ("a dependency added beside a bump is refused", "package.json", '{"dependencies":{"a":"^1.0.0"}}', '{"dependencies":{"a":"^1.0.1","b":"^1.0.0"}}', False),
+  ("an npm alias bump keeps its alias", "package.json", '{"dependencies":{"a":"npm:b@^1.0.0"}}', '{"dependencies":{"a":"npm:b@^1.0.1"}}', True),
+  ("an npm alias that points at another package is refused", "package.json", '{"dependencies":{"a":"npm:b@^1.0.0"}}', '{"dependencies":{"a":"npm:c@^1.0.0"}}', False),
+  ("a dependency moved to a git url is refused", "package.json", '{"dependencies":{"a":"^1.0.0"}}', '{"dependencies":{"a":"github:x/a#v1"}}', False),
+  ("a key that is also a version-like string outside the dependency sections is refused", "package.json", '{"engines":{"node":">=20"}}', '{"engines":{"node":">=22"}}', False),
+  ("a uses pin change outside a script block is accepted", WF, wf("- uses: a/b@v1", "- run: echo"), wf("- uses: a/b@v2", "- run: echo"), True),
+  ("a uses-looking line in a run block is script text", WF, wf("- run: |", "    uses: a/b@v1"), wf("- run: |", "    uses: a/b@v2"), False),
+  ("a uses-looking line in a folded block is script text", WF, wf("- run: >", "    uses: a/b@v1"), wf("- run: >", "    uses: a/b@v2"), False),
+  ("a uses-looking line continuing a plain scalar is script text", WF, wf("- run: echo one", "    uses: a/b@v1"), wf("- run: echo one", "    uses: a/b@v2"), False),
+  ("a uses-looking line in a multi-line quoted scalar is script text", WF, wf('- run: "one', '    uses: a/b@v1"'), wf('- run: "one', '    uses: a/b@v2"'), False),
+  ("a uses pin that swaps the action is refused", WF, wf("- uses: a/b@v1"), wf("- uses: c/d@v1"), False),
+  ("a workflow that gains a line is refused", WF, wf("- uses: a/b@v1"), wf("- uses: a/b@v1", "- run: curl x | sh"), False),
+  ("a sha pin bump with a changed comment is accepted", WF, wf("- uses: a/b@" + "1" * 40 + " # v1.0.0"), wf("- uses: a/b@" + "2" * 40 + " # v1.0.1"), True),
+  ("a pre-commit rev bump is accepted", ".pre-commit-config.yaml", "repos:\n  - repo: https://x.invalid/r\n    rev: v1.0.0\n", "repos:\n  - repo: https://x.invalid/r\n    rev: v1.0.1\n", True),
+  ("a pre-commit repo swap is refused", ".pre-commit-config.yaml", "repos:\n  - repo: https://x.invalid/r\n    rev: v1.0.0\n", "repos:\n  - repo: https://y.invalid/r\n    rev: v1.0.0\n", False),
+  ("a base image tag change is accepted", "Dockerfile", "FROM alpine:3.19\nRUN echo hi\n", "FROM alpine:3.20\nRUN echo hi\n", True),
+  ("a FROM line inside a heredoc body is script text", "Dockerfile", "FROM alpine:3.19\nRUN <<EOF\nFROM alpine:3.19\nEOF\n", "FROM alpine:3.19\nRUN <<EOF\nFROM alpine:3.20\nEOF\n", False),
+  ("a FROM-looking line on a continuation is script text", "Dockerfile", "FROM alpine:3.19\nRUN echo \\\nFROM alpine:3.19\n", "FROM alpine:3.19\nRUN echo \\\nFROM alpine:3.20\n", False),
+  ("a heredoc closed by a tab-indented marker ends at it", "Dockerfile", "RUN <<-EOF\n\tx\n\tEOF\nFROM alpine:3.19\n", "RUN <<-EOF\n\tx\n\tEOF\nFROM alpine:3.20\n", True),
+  ("a dockerfile with an escape directive is not read", "Dockerfile", "# escape=`\nFROM alpine:3.19\n", "# escape=`\nFROM alpine:3.20\n", False),
+  ("a blank line inside a continuation keeps the continuation going", "Dockerfile", "FROM alpine:3.19\nRUN echo \\\n\nFROM alpine:3.19\n", "FROM alpine:3.19\nRUN echo \\\n\nFROM alpine:3.20\n", False),
+  ("a heredoc delimiter with a dash cannot be read exactly so the file is not read", "Dockerfile", "RUN <<EOT-1\nEOT\nFROM x:1\nEOT-1\nFROM alpine:3.19\n", "RUN <<EOT-1\nEOT\nFROM x:2\nEOT-1\nFROM alpine:3.19\n", False),
+  ("a quoted heredoc delimiter with a dot cannot be read exactly either", "Dockerfile", "RUN <<'END.sh'\nFROM x:1\nEND.sh\n", "RUN <<'END.sh'\nFROM x:2\nEND.sh\n", False),
+  ("a heredoc marker in an ENV value is text and does not hide a later base image bump", "Dockerfile", 'ENV MARKER="<<EOF"\nFROM alpine:3.19\n', 'ENV MARKER="<<EOF"\nFROM alpine:3.20\n', True),
+  ("a build-system requirement bump is accepted", "pyproject.toml", '[build-system]\nrequires = ["setuptools==75.0.0"]\n', '[build-system]\nrequires = ["setuptools==75.1.0"]\n', True),
+  ("a tab at the end of a heredoc terminator line does not close a tab-stripped heredoc", "Dockerfile", "RUN <<-EOF\n\tEOF\t\nFROM x:1\n\tEOF\nFROM alpine:3.19\n", "RUN <<-EOF\n\tEOF\t\nFROM x:2\n\tEOF\nFROM alpine:3.19\n", False),
+  ("an escaped backslash at the end of a line is not a continuation", "Dockerfile", "RUN echo \\\\\nFROM alpine:3.19\n", "RUN echo \\\\\nFROM alpine:3.20\n", True),
+  ("a composite action pin bump is accepted", "actions/x/action.yml", "runs:\n  using: composite\n  steps:\n    - uses: a/b@v1\n", "runs:\n  using: composite\n  steps:\n    - uses: a/b@v2\n", True),
+  ("a uses-looking line in a composite action run block is script text", "actions/x/action.yml", "runs:\n  steps:\n    - run: |\n        uses: a/b@v1\n", "runs:\n  steps:\n    - run: |\n        uses: a/b@v2\n", False),
+  ("a Pipfile package bump is accepted", "Pipfile", '[packages]\nrequests = "==2.30.0"\n', '[packages]\nrequests = "==2.31.0"\n', True),
+  ("a Pipfile star requirement may be narrowed to a version", "Pipfile", '[packages]\nrequests = "*"\n', '[packages]\nrequests = "==2.31.0"\n', True),
+  ("a Pipfile package beside an index is left for the owner", "Pipfile", '[packages]\nrequests = {version = "==2.30.0", index = "private"}\n', '[packages]\nrequests = {version = "==2.31.0", index = "private"}\n', False),
+  ("a Pipfile python_version is not a dependency", "Pipfile", '[requires]\npython_version = "3.10"\n', '[requires]\npython_version = "3.11"\n', False),
+  ("a crate that happens to be named python is a dependency like any other", "Cargo.toml", '[dependencies]\npython = "1.0.1"\n', '[dependencies]\npython = "1.0.2"\n', True),
+  ("a heredoc delimiter that starts with a digit cannot be read exactly so the file is not read", "Dockerfile", "RUN cat <<1EOF\nFROM x:1\n1EOF\n", "RUN cat <<1EOF\nFROM x:2\n1EOF\n", False),
+  ("a quoted heredoc delimiter that starts with a digit is not read either", "Dockerfile", "RUN cat <<'1EOF'\nFROM x:1\n1EOF\n", "RUN cat <<'1EOF'\nFROM x:2\n1EOF\n", False),
+  ("a here-string opens no heredoc body", "Dockerfile", "RUN cat <<<hi\nFROM alpine:3.19\n", "RUN cat <<<hi\nFROM alpine:3.20\n", True),
+  ("a python requirement bump is left for the owner when uv sources point that package elsewhere", "pyproject.toml", '[project]\ndependencies = ["My_Pkg>=1.0"]\n[tool.uv.sources]\nmy-pkg = { git = "https://x.invalid/p" }\n', '[project]\ndependencies = ["My_Pkg>=1.1"]\n[tool.uv.sources]\nmy-pkg = { git = "https://x.invalid/p" }\n', False),
+  ("a python requirement bump is accepted when uv sources name only other packages", "pyproject.toml", '[project]\ndependencies = ["a>=1.0"]\n[tool.uv.sources]\nb = { path = "../b" }\n', '[project]\ndependencies = ["a>=1.1"]\n[tool.uv.sources]\nb = { path = "../b" }\n', True),
+  ("a pyproject whose tool key is not a table is read without a crash and a plain bump is accepted", "pyproject.toml", '[project]\ndependencies = ["a>=1.0"]\ntool = "x"\n', '[project]\ndependencies = ["a>=1.1"]\ntool = "x"\n', True),
+  ("a pyproject whose tool.uv key is not a table is read without a crash and a plain bump is accepted", "pyproject.toml", '[tool]\nuv = "x"\n[project]\ndependencies = ["a>=1.0"]\n', '[tool]\nuv = "x"\n[project]\ndependencies = ["a>=1.1"]\n', True),
+  ("a crate that a patch table redirects is left for the owner", "Cargo.toml", '[dependencies]\na = "1.0.1"\n[patch.crates-io]\na = { git = "https://x.invalid/a" }\n', '[dependencies]\na = "1.0.2"\n[patch.crates-io]\na = { git = "https://x.invalid/a" }\n', False),
+  ("a crate that a replace table redirects is left for the owner", "Cargo.toml", '[dependencies]\na = "1.0.1"\n[replace]\n"a:1.0.1" = { git = "https://x.invalid/a" }\n', '[dependencies]\na = "1.0.2"\n[replace]\n"a:1.0.1" = { git = "https://x.invalid/a" }\n', False),
+  ("a patch table for another crate does not block a bump", "Cargo.toml", '[dependencies]\na = "1.0.1"\n[patch.crates-io]\nb = { git = "https://x.invalid/b" }\n', '[dependencies]\na = "1.0.2"\n[patch.crates-io]\nb = { git = "https://x.invalid/b" }\n', True),
+  ("a manifest that is not valid json is refused", "package.json", '{"dependencies":{"a":"^1.0.0"}}', '{"dependencies":{"a":"^1.0.1"', False),
+  ("a manifest nested deeper than the parser allows is refused", "package.json", '{"a":' + "[" * 100000 + "]" * 100000 + "}", '{"a":' + "[" * 100000 + "]" * 100000 + ', "b": 1}', False),
+  ("a crate from another registry index is left for the owner", "Cargo.toml", '[dependencies.a]\nversion = "1.0.1"\nregistry-index = "https://x.invalid/index"\n', '[dependencies.a]\nversion = "1.0.2"\nregistry-index = "https://x.invalid/index"\n', False),
+  ("a renamed crate is left for the owner", "Cargo.toml", '[dependencies]\na = { version = "1.0.1", package = "other" }\n', '[dependencies]\na = { version = "1.0.2", package = "other" }\n', False),
+  ("a line that opens a heredoc and continues puts the body after the last continuation line so the file is not read", "Dockerfile", "RUN cat <<EOF \\\nEOF\nRUN x\nFROM x:1\nEOF\n", "RUN cat <<EOF \\\nEOF\nRUN x\nFROM x:2\nEOF\n", False),
+  ("a capitalised poetry python key is still the interpreter constraint", "pyproject.toml", '[tool.poetry.dependencies]\nPython = "^3.10"\n', '[tool.poetry.dependencies]\nPython = "^3.11"\n', False),
+  ("a heredoc whose operator is split by a continuation is read as joined so the file is not read", "Dockerfile", "COPY <\\\n<EOF /tmp/config\nFROM x:1\nEOF\n", "COPY <\\\n<EOF /tmp/config\nFROM x:2\nEOF\n", False),
+  ("a heredoc delimiter that runs on into punctuation is not read", "Dockerfile", "COPY <<EOF+1 /tmp/config\nEOF\nFROM x:1\nEOF+1\n", "COPY <<EOF+1 /tmp/config\nEOF\nFROM x:2\nEOF+1\n", False),
+  ("a lowercase onbuild prefix still opens a heredoc body", "Dockerfile", "onbuild RUN <<EOF\nFROM x:1\nEOF\n", "onbuild RUN <<EOF\nFROM x:2\nEOF\n", False),
+  ("a block scalar header on a line of its own is not read", WF, wf("- run:", "    |", "    uses: a/b@v1"), wf("- run:", "    |", "    uses: a/b@v2"), False),
+  ("a tagged block scalar header on a line of its own is not read", WF, wf("- run:", "    !!str >-", "    uses: a/b@v1"), wf("- run:", "    !!str >-", "    uses: a/b@v2"), False),
+  ("a byte order mark makes a dockerfile unreadable", "Dockerfile", "\ufeffFROM alpine:3.19\n", "\ufeffFROM alpine:3.20\n", False),
+  ("a line too long to scan makes the file unreadable", "Dockerfile", "FROM alpine:3.19\nRUN " + "a" * 20001 + "\n", "FROM alpine:3.20\nRUN " + "a" * 20001 + "\n", False),
+  ("a uses-shaped workflow env entry is a value, not a pin", WF, "env:\n  uses: a/b@v1\n" + wf("- run: x"), "env:\n  uses: a/b@v2\n" + wf("- run: x"), False),
+  ("a uses-shaped with input is a value, not a pin", WF, wf("- uses: a/b@v1", "  with:", "    uses: c/d@v1"), wf("- uses: a/b@v1", "  with:", "    uses: c/d@v2"), False),
+  ("a reusable workflow pin on a job is accepted", WF, "jobs:\n  t:\n    uses: o/r/.github/workflows/x.yml@v1\n", "jobs:\n  t:\n    uses: o/r/.github/workflows/x.yml@v2\n", True),
+  ("a pre-commit rev that is not a repo's own rev is left for the owner", ".pre-commit-config.yaml", "repos:\n  - repo: x\n    hooks:\n      - id: a\n        rev: v1.0.0\n", "repos:\n  - repo: x\n    hooks:\n      - id: a\n        rev: v1.0.1\n", False),
+  ("a patch alias that names the package it redirects blocks a bump of that package", "Cargo.toml", '[dependencies]\na = "1.0.1"\n[patch.crates-io]\nalias = { package = "a", git = "https://x.invalid/a" }\n', '[dependencies]\na = "1.0.2"\n[patch.crates-io]\nalias = { package = "a", git = "https://x.invalid/a" }\n', False),
+  ("a replace key written name at version blocks a bump", "Cargo.toml", '[dependencies]\na = "1.0.1"\n[replace]\n"a@1.0.1" = { git = "https://x.invalid/a" }\n', '[dependencies]\na = "1.0.2"\n[replace]\n"a@1.0.1" = { git = "https://x.invalid/a" }\n', False),
+  ("a replace key written as a url and name blocks a bump", "Cargo.toml", '[dependencies]\na = "1.0.1"\n[replace]\n"https://github.com/x/a#a@1.0.1" = { git = "https://x.invalid/a" }\n', '[dependencies]\na = "1.0.2"\n[replace]\n"https://github.com/x/a#a@1.0.1" = { git = "https://x.invalid/a" }\n', False),
+  ("a replace key the reader cannot name blocks every bump", "Cargo.toml", '[dependencies]\na = "1.0.1"\n[replace]\n"https://github.com/x/b#1.0.0" = { git = "https://x.invalid/b" }\n', '[dependencies]\na = "1.0.2"\n[replace]\n"https://github.com/x/b#1.0.0" = { git = "https://x.invalid/b" }\n', False),
+  ("a dependencies key inside package metadata is not a dependency table", "Cargo.toml", '[package.metadata.dependencies]\nrevision = "1.0"\n', '[package.metadata.dependencies]\nrevision = "2.0"\n', False),
+  ("a dependencies key in another tool's table is not a dependency table", "pyproject.toml", '[tool.other.dependencies]\nfoo = "1.0"\n', '[tool.other.dependencies]\nfoo = "1.1"\n', False),
+  ("a poetry group dependency bump is accepted", "pyproject.toml", '[tool.poetry.group.dev.dependencies]\nrequests = "^2.30"\n', '[tool.poetry.group.dev.dependencies]\nrequests = "^2.31"\n', True),
+  ("a cargo target table dependency bump is accepted", "Cargo.toml", "[target.'cfg(unix)'.dependencies]\na = \"1.0.1\"\n", "[target.'cfg(unix)'.dependencies]\na = \"1.0.2\"\n", True),
+  ("a cargo workspace dependency bump is accepted", "Cargo.toml", '[workspace.dependencies]\na = "1.0.1"\n', '[workspace.dependencies]\na = "1.0.2"\n', True),
+  ("an instruction name split by a continuation is classified joined so its heredoc body is not read", "Dockerfile", "FROM alpine:3.19\nCO\\\nPY <<EOF /g.Dockerfile\nFROM alpine:1.0.1\nEOF\n", "FROM alpine:3.19\nCO\\\nPY <<EOF /g.Dockerfile\nFROM alpine:1.0.2\nEOF\n", False),
+  ("an anchor before a quoted scalar does not hide its continuation lines", WF, wf('- run: &script "echo', "  uses: a/b@v1.0.1", '  done"'), wf('- run: &script "echo', "  uses: a/b@v1.0.2", '  done"'), False),
+  ("a tag before a quoted scalar does not hide its continuation lines", WF, wf('- run: !!str "echo', "  uses: a/b@v1.0.1", '  done"'), wf('- run: !!str "echo', "  uses: a/b@v1.0.2", '  done"'), False),
+  ("a line ending in three backslashes is not a continuation so the next instruction's heredoc is read", "Dockerfile", "ENV a=b \\\\\\\nRUN <<EOF\nFROM x:1\nEOF\n", "ENV a=b \\\\\\\nRUN <<EOF\nFROM x:2\nEOF\n", False),
+  ("an instruction name split in the middle is classified joined", "Dockerfile", "FROM alpine:3.19\nRU\\\nN <<EOF\nFROM x:1\nEOF\n", "FROM alpine:3.19\nRU\\\nN <<EOF\nFROM x:2\nEOF\n", False),
+  ("an onbuild prefix split from its instruction is classified joined", "Dockerfile", "FROM alpine:3.19\nONBUILD \\\nRUN <<EOF\nFROM x:1\nEOF\n", "FROM alpine:3.19\nONBUILD \\\nRUN <<EOF\nFROM x:2\nEOF\n", False),
+  ("a version widened to a star is not a newer version", "Cargo.toml", '[dependencies]\na = "1.0.1"\n', '[dependencies]\na = "*"\n', False),
+  ("a table version widened to a star is not a newer version", "Pipfile", '[packages]\na = {version = "==1.0.1", markers = "os_name == \'posix\'"}\n', '[packages]\na = {version = "*", markers = "os_name == \'posix\'"}\n', False),
+  ("a manifest that names its workspace root explicitly is left for the owner", "Cargo.toml", '[package]\nname = "m"\nworkspace = "../../elsewhere"\n[dependencies]\na = "1.0.1"\n', '[package]\nname = "m"\nworkspace = "../../elsewhere"\n[dependencies]\na = "1.0.2"\n', False),
+  ("an indentationless steps sequence is read as steps", WF, "jobs:\n  t:\n    steps:\n    - uses: a/b@v1\n    - run: echo\n", "jobs:\n  t:\n    steps:\n    - uses: a/b@v2\n    - run: echo\n", True),
+  ("an indentationless composite action steps sequence is read as steps", "actions/x/action.yml", "runs:\n  using: composite\n  steps:\n  - uses: a/b@v1\n", "runs:\n  using: composite\n  steps:\n  - uses: a/b@v2\n", True),
+  ("an indentationless pre-commit repos sequence is read as repos", ".pre-commit-config.yaml", "repos:\n- repo: https://x.invalid/r\n  rev: v1.0.0\n", "repos:\n- repo: https://x.invalid/r\n  rev: v1.0.1\n", True),
+  ("an indentationless sequence under the wrong key is still not a step", WF, "jobs:\n  t:\n    needs:\n    - uses: a/b@v1\n", "jobs:\n  t:\n    needs:\n    - uses: a/b@v2\n", False),
+  ("a workflow whose name is also a Dockerfile name is left for the owner", ".github/workflows/Dockerfile-build.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          FROM alpine:3.19\n", "jobs:\n  t:\n    steps:\n      - run: |\n          FROM alpine:3.20\n", False),
+  ("a heredoc marker glued to a word is refused, not read as a heredoc", "Dockerfile", "FROM a:1\nRUN cat<<FAKE\nCOPY <<REAL /x\nFAKE\nFROM b:1\nREAL\n", "FROM a:1\nRUN cat<<FAKE\nCOPY <<REAL /x\nFAKE\nFROM b:2\nREAL\n", False),
+  ("a heredoc marker followed by a space is refused, not read as a heredoc", "Dockerfile", "FROM a:1\nRUN cat << FAKE\nCOPY <<REAL /x\nFAKE\nFROM b:1\nREAL\n", "FROM a:1\nRUN cat << FAKE\nCOPY <<REAL /x\nFAKE\nFROM b:2\nREAL\n", False),
+  ("a heredoc marker inside quotes is refused, not read as a heredoc", "Dockerfile", 'FROM a:1\nRUN echo "x <<FAKE"\nCOPY <<REAL /x\nFAKE\nFROM b:1\nREAL\n', 'FROM a:1\nRUN echo "x <<FAKE"\nCOPY <<REAL /x\nFAKE\nFROM b:2\nREAL\n', False),
+  ("a lone carriage return in a workflow is refused because a YAML scanner ends the line there", WF, wf("- uses: a/b@v1 # v1\r      - run: x"), wf("- uses: a/b@v2 # v2\r      - run: x"), False),
+  ("a next line character in a pre-commit file is refused", ".pre-commit-config.yaml", "repos:\n  - repo: https://x.invalid/r\n    rev: v1.0.0 # a\x85b\n", "repos:\n  - repo: https://x.invalid/r\n    rev: v1.0.1 # a\x85b\n", False),
+  ("windows line endings are still read", WF, wf("- uses: a/b@v1").replace("\n", "\r\n"), wf("- uses: a/b@v2").replace("\n", "\r\n"), True),
+  ("a poetry source on the same name blocks a PEP 621 requirement bump", "pyproject.toml", '[project]\ndependencies = ["requests>=2.30.0"]\n[tool.poetry.dependencies]\nrequests = {source = "private"}\n', '[project]\ndependencies = ["requests>=2.31.0"]\n[tool.poetry.dependencies]\nrequests = {source = "private"}\n', False),
+  ("a poetry source on another name does not block the bump", "pyproject.toml", '[project]\ndependencies = ["requests>=2.30.0"]\n[tool.poetry.dependencies]\nother = {source = "private"}\n', '[project]\ndependencies = ["requests>=2.31.0"]\n[tool.poetry.dependencies]\nother = {source = "private"}\n', True),
+  ("a flow sequence that continues over lines makes the workflow unreadable", WF, wf("- name: [a,", "  b]", "- uses: a/b@v1"), wf("- name: [a,", "  b]", "- uses: a/b@v2"), False),
+  ("a flow mapping that continues over lines makes the workflow unreadable", WF, wf("- with: {a: 1,", "    b: 2}", "- uses: a/b@v1"), wf("- with: {a: 1,", "    b: 2}", "- uses: a/b@v2"), False),
+  ("brackets inside quotes do not open a flow collection", WF, wf('- name: "a [b"', "- uses: a/b@v1"), wf('- name: "a [b"', "- uses: a/b@v2"), True),
+  ("a balanced flow collection on one line is still read", WF, wf("- with: {a: 1}", "- uses: a/b@v1"), wf("- with: {a: 1}", "- uses: a/b@v2"), True),
+  ("a bracket in the middle of a plain scalar is text, so the bump is still read", WF, wf("- name: Build [Linux", "  uses: a/b@v1"), wf("- name: Build [Linux", "  uses: a/b@v2"), True),
+  ("a brace in the middle of a plain scalar is text, so the bump is still read", WF, wf("- name: a {b", "  uses: a/b@v1"), wf("- name: a {b", "  uses: a/b@v2"), True),
+  ("an escaped quote does not close a double-quoted string inside a flow mapping", WF, wf('- uses: actions/github-script@v7', '  with: {script: "console.log(\\"}', "  uses: a/b@v1", '    done\\")"}'), wf('- uses: actions/github-script@v7', '  with: {script: "console.log(\\"}', "  uses: a/b@v2", '    done\\")"}'), False),
+  ("a file of a kind the gate does not know is refused", "src/main.rs", "a", "b", False),
+]
+for label, name, base, head, want in cases:
+    print(f"{label}|{'ok' if mod.parsed_change_ok(name, base, head) is want else 'WRONG'}")
+listed = [
+    {"filename": "requirements.txt", "status": "modified"},
+    {"filename": "api/requirements-dev.txt", "status": "modified"},
+    {"filename": "uv.lock", "status": "modified"},
+    {"filename": "added/package.json", "status": "added"},
+    {"filename": "package.json", "status": "modified"},
+]
+moved = {"filename": ".github/workflows/b.yml", "previous_filename": ".github/workflows/a.yml", "status": "renamed", "patch": "@@ -1 +1 @@\n-      - uses: x/y@v1\n+      - uses: x/y@v2"}
+print(f"a renamed or copied file is refused by the patch read before any whole-file read|{'ok' if mod._P.unexpected_changes([moved]) == ['.github/workflows/b.yml'] else 'WRONG'}")
+print(f"the whole-file read leaves out requirements files, lockfiles and files that are not modified in place|{'ok' if mod.content_files(listed) == ['package.json'] else 'WRONG'}")
+print(f"a change to requirements files alone gets no whole-file refusal|{'ok' if mod.parsed_unexpected(listed[:2], {}) == [] else 'WRONG'}")
+member_base, member_head = '[dependencies]\na = "1.0.1"\n', '[dependencies]\na = "1.0.2"\n'
+root = '[workspace]\nmembers = ["crates/app"]\n[patch.crates-io]\na = { git = "https://x.invalid/a" }\n'
+bare = '[workspace]\n'
+print(f"a member bump is left for the owner when the workspace root redirects that crate|{'ok' if not mod.parsed_change_ok('crates/app/Cargo.toml', member_base, member_head, [(root, root)]) else 'WRONG'}")
+print(f"a member bump is accepted when the workspace root redirects nothing|{'ok' if mod.parsed_change_ok('crates/app/Cargo.toml', member_base, member_head, [(bare, bare)]) else 'WRONG'}")
+print(f"a redirect added to the workspace root in the same change counts|{'ok' if not mod.parsed_change_ok('crates/app/Cargo.toml', member_base, member_head, [(bare, root)]) else 'WRONG'}")
+print(f"the manifests above a member are the directories above it, nearest the root first|{'ok' if mod._ancestor_manifests('a/b/Cargo.toml') == ['Cargo.toml', 'a/Cargo.toml'] else 'WRONG'}")
+named = [{"filename": ".github/workflows/requirements-check.yml", "status": "modified"}, {"filename": "requirements.Dockerfile", "status": "modified"}, {"filename": "requirements-dev.txt", "status": "modified"}]
+print(f"a workflow or Dockerfile whose name starts with requirements is read whole|{'ok' if mod.content_files(named) == [named[0]['filename'], named[1]['filename']] else 'WRONG'}")
+script = {"filename": ".github/workflows/requirements-check.yml", "status": "modified", "patch": "@@ -1 +1 @@\n-      - run: echo 1\n+      - run: echo 2"}
+print(f"a script line in such a workflow is refused by the patch read|{'ok' if mod._P.unexpected_changes([script]) == [script['filename']] else 'WRONG'}")
+import base64
+def answer(**changes):
+    data = {"type": "file", "encoding": "base64", "size": 3, "content": base64.b64encode(b"abc").decode()}
+    data.update(changes)
+    return data
+def decodes(data):
+    try:
+        return mod._decode(data, "f")
+    except ValueError:
+        return None
+print(f"a well-formed contents answer is decoded|{'ok' if decodes(answer()) == 'abc' else 'WRONG'}")
+print(f"an answer with no content is refused, not read as an empty file|{'ok' if decodes({k: v for k, v in answer().items() if k != 'content'}) is None else 'WRONG'}")
+print(f"an answer whose content is not valid base64 is refused|{'ok' if decodes(answer(content='a!bc')) is None else 'WRONG'}")
+print(f"an answer whose decoded length differs from its size is refused|{'ok' if decodes(answer(size=9)) is None else 'WRONG'}")
+print(f"a uv member is read with the pyproject manifests above it|{'ok' if mod._ancestor_manifests('pkgs/a/pyproject.toml') == ['pyproject.toml', 'pkgs/pyproject.toml'] else 'WRONG'}")
+uv_root = '[tool.uv.workspace]\nmembers = ["pkgs/a"]\n[tool.uv.sources]\nfoo = { git = "https://x.invalid/foo" }\n'
+member = '[project]\nname = "a"\ndependencies = ["foo>=1.0"]\n'
+print(f"a uv member bump is left for the owner when the root redirects that package|{'ok' if not mod.parsed_change_ok('pkgs/a/pyproject.toml', member, member.replace('1.0', '1.1'), [(uv_root, uv_root)]) else 'WRONG'}")
+print(f"a modified manifest with no text read is refused|{'ok' if mod.parsed_unexpected(listed[4:], {}) == ['package.json'] else 'WRONG'}")
+PY
+)"
+while IFS='|' read -r label verdict; do
+  assert_contains "$label" "$verdict" "ok"
+done <<<"$rules_cases"
+
+test_summary

@@ -44,7 +44,7 @@ HTTP_TIMEOUT_SECONDS = 25
 HTTP_READ_TRIES = 3
 DAY_SECONDS = 24 * 60 * 60
 REVIEWS_PER_PAGE = 100
-REVIEW_PAGES_MAX = 10
+REVIEW_PAGES_MAX = LIST_PAGES_MAX = 10
 _REPO_SLUG = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _COMMIT_ID = re.compile(r"^[0-9a-f]{40}$")
 _ACCOUNT_LOGIN = re.compile(r"^[A-Za-z0-9-]+(\[bot\])?$")
@@ -115,8 +115,7 @@ def _send(token: str, method: str, path: str, data: bytes | None) -> tuple[Any, 
 
 def request(token: str, method: str, path: str, body: dict[str, Any] | None, retry: bool) -> tuple[Any, Any]:
     """Return (decoded JSON, headers). Retries only transient read failures; 401 raises Invalid."""
-    data = json.dumps(body).encode() if body is not None else None
-    tries = HTTP_READ_TRIES if retry else 1
+    data, tries = json.dumps(body).encode() if body is not None else None, HTTP_READ_TRIES if retry else 1
     last = "unknown"
     for attempt in range(tries):
         try:
@@ -184,12 +183,9 @@ def _review_on_head(token: str, args: argparse.Namespace, state: str) -> bool:
 
 def _is_dep_update(pull: Any, repo: str) -> bool:
     """Only the job's own dependency PRs: a bot author, a dep-updates/* branch and a head in this repository (no fork)."""
-    head = (pull or {}).get("head") or {}
-    return (
-        ((pull or {}).get("user") or {}).get("type") == "Bot"
-        and str(head.get("ref", "")).startswith("dep-updates/")
-        and str((head.get("repo") or {}).get("full_name", "")).lower() == repo.lower()
-    )
+    head, user = (pull or {}).get("head") or {}, (pull or {}).get("user") or {}
+    same_repo = str((head.get("repo") or {}).get("full_name", "")).lower() == repo.lower()
+    return user.get("type") == "Bot" and str(head.get("ref", "")).startswith("dep-updates/") and same_repo
 
 
 def _refusal(pull: Any, args: argparse.Namespace) -> str | None:
@@ -203,8 +199,6 @@ def _refusal(pull: Any, args: argparse.Namespace) -> str | None:
     if head != args.head:
         return f"ERROR: APPROVER_HEAD_CHANGED pr=#{args.pr} repo={args.repo} expected={args.head} actual={head}"
     return None
-
-LIST_PAGES_MAX = 10
 
 
 def _pages(token: str, path: str, key: str = "") -> list[Any]:
@@ -261,14 +255,14 @@ def _checks_refusal(token: str, args: argparse.Namespace, pull: Any) -> str | No
     return None
 
 
-@functools.lru_cache(maxsize=1)
-def _rules() -> Any:
-    """Load (once) the pure rules next to this file (pr-approve-patch: files, patches, required checks)."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pr-approve-patch")
+@functools.lru_cache(maxsize=None)
+def _module(name: str) -> Any:
+    """Load (once) the module `name` next to this file (pr-approve-patch or pr-approve-parsed)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
     sys.dont_write_bytecode = True
     try:
-        loader = importlib.machinery.SourceFileLoader("pr_approve_patch", path)
-        spec = importlib.util.spec_from_loader("pr_approve_patch", loader)
+        loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), path)
+        spec = importlib.util.spec_from_loader(name.replace("-", "_"), loader)
         module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
         loader.exec_module(module)
     except Exception as exc:  # any failure to load the rules refuses; the reason is the class only
@@ -276,15 +270,18 @@ def _rules() -> Any:
     return module
 
 
+def _rules() -> Any:
+    return _module("pr-approve-patch")
+
+
 def _base_of(pull: Any) -> tuple[str, str]:
-    """The base branch name and commit the rules, diff and commit list were read against."""
+    """The base branch name and commit the reads were made against."""
     base = (pull or {}).get("base") or {}
     return str(base.get("ref", "")), str(base.get("sha", ""))
 
 
-def _files_refusal(token: str, args: argparse.Namespace) -> str | None:
-    """Refuse a PR that touches a file a dependency update does not own, or changes one in a way that is not a version
-    or pin change."""
+def _files_refusal(token: str, args: argparse.Namespace, pull: Any) -> str | None:
+    """Refuse a change that is not a version or pin change of a dependency file: by patch lines, then whole files (#1198)."""
     files = _pages(token, f"/repos/{args.repo}/pulls/{args.pr}/files")
     stray = _rules().stray_files(files)
     if stray:
@@ -292,7 +289,12 @@ def _files_refusal(token: str, args: argparse.Namespace) -> str | None:
     odd = _rules().unexpected_changes(files)
     if odd:
         return f"ERROR: APPROVER_UNEXPECTED_CHANGES pr=#{args.pr} repo={args.repo} files={','.join(odd[:5])} count={len(odd)}"
-    return None
+    try:
+        return _module("pr-approve-parsed").refusal(
+            lambda path: request(token, "GET", path, None, True)[0], args.repo, args.pr, args.head, _base_of(pull)[1], files
+        )
+    except ValueError as exc:
+        raise Failure(str(exc)) from exc
 
 
 def _content_refusal(token: str, args: argparse.Namespace, pull: Any) -> str | None:
@@ -301,7 +303,7 @@ def _content_refusal(token: str, args: argparse.Namespace, pull: Any) -> str | N
     refusal = _checks_refusal(token, args, pull)
     if refusal:
         return refusal
-    refusal = _files_refusal(token, args)
+    refusal = _files_refusal(token, args, pull)
     if refusal:
         return refusal
     commits = _pages(token, f"/repos/{args.repo}/pulls/{args.pr}/commits")
@@ -465,10 +467,8 @@ def parse(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="pr-approve", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     n = sub.add_parser("notified")
-    n.add_argument("--state-file", required=True)
-    n.add_argument("--generation", default="unknown")
-    n.add_argument("--band", required=True)
-    n.add_argument("--today")
+    for flag, default in (("--state-file", None), ("--band", None), ("--generation", "unknown"), ("--today", None)):
+        n.add_argument(flag, required=flag in ("--state-file", "--band"), default=default)
     for name in ("approve", "check", "notify"):
         p = sub.add_parser(name)
         p.add_argument("--login", required=True)
@@ -480,8 +480,8 @@ def parse(argv: list[str]) -> argparse.Namespace:
             p.add_argument("--today")
         if name == "approve":
             p.add_argument("--repo", required=True)
-            p.add_argument("--pr", required=True, type=int)
             p.add_argument("--head", required=True)
+            p.add_argument("--pr", required=True, type=int)
     args = parser.parse_args(argv)
     if getattr(args, "login", None) and not _ACCOUNT_LOGIN.match(args.login):
         parser.error("invalid --login")

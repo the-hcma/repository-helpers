@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""JSON and TOML manifests compared as parsed trees, for scripts/lib/pr-approve-parsed (#1198).
+
+Every key, section and list length stays equal and only a dependency's version string may differ: not the package's own
+version, a setting such as `engines` or `rust-version`, a dependency that sits beside a path, git or registry source,
+or a requirement whose name, extras or marker changed.
+
+Not a command. pr-approve-parsed loads it by path and sets `P` (the pr-approve-patch module) before it runs.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import tomllib
+from collections.abc import Callable
+from typing import Any
+
+P: Any  # the pr-approve-patch module, injected by pr-approve-parsed
+
+_NPM_SECTIONS = frozenset({"dependencies", "devDependencies", "optionalDependencies", "peerDependencies"})
+_CARGO_SECTIONS = frozenset({"dependencies", "dev-dependencies", "build-dependencies"})
+_SOURCE_KEYS = frozenset({"path", "git", "branch", "rev", "tag", "registry", "registry-index", "index", "source", "package", "url", "file", "dir"})
+_NPM_VALUE = re.compile(rf"(npm:(?:@[^/@\s]+/)?[^@\s]+@)?({P.SPEC}(?:(?:\s*(?:\|\||,)\s*|\s+){P.SPEC})*)")
+_TOML_VALUE = re.compile(rf"()(?:\*|{P.SPEC}(?:\s*,\s*{P.SPEC})*)")
+_PEP508 = re.compile(
+    rf"\s*([A-Za-z0-9][A-Za-z0-9._\-]*)\s*(?:\[([A-Za-z0-9,._\-\s]*)\])?\s*({P.PYTHON_SPEC})\s*({P.MARKER})\s*"
+)
+
+
+def _spec_leaf(pattern: re.Pattern[str], base: str, head: str) -> bool:
+    """Both are version requirements of one shape, with the same part before the version (an npm alias)."""
+    if max(len(base), len(head)) > P.MAX_LINE:
+        return False
+    old, new = pattern.fullmatch(base), pattern.fullmatch(head)
+    return bool(old and new) and old.group(1) == new.group(1)
+
+
+def _pep508_key(text: str) -> tuple[str, str, str] | None:
+    match = _PEP508.fullmatch(text) if len(text) <= P.MAX_LINE else None
+    if not match:
+        return None
+    return match.group(1), re.sub(r"\s", "", match.group(2) or ""), re.sub(r"\s+", " ", match.group(4).strip())
+
+
+def _pep508_leaf(base: str, head: str) -> bool:
+    """Two requirement strings that differ only in their version specifiers (name, extras and marker are equal)."""
+    old = _pep508_key(base)
+    return old is not None and old == _pep508_key(head)
+
+
+def _same_tree(base: Any, head: Any, path: tuple[Any, ...], leaf_ok: Callable[..., bool]) -> bool:
+    """Equal parsed values, except that a string leaf `leaf_ok` accepts may differ. Keys, list lengths and types match."""
+    if isinstance(base, dict) and isinstance(head, dict):
+        return base.keys() == head.keys() and all(_same_tree(base[k], head[k], path + (k,), leaf_ok) for k in base)
+    if isinstance(base, list) and isinstance(head, list):
+        pairs = enumerate(zip(base, head))
+        return len(base) == len(head) and all(_same_tree(a, b, path + (i,), leaf_ok) for i, (a, b) in pairs)
+    if type(base) is type(head) and base == head:
+        return True
+    return isinstance(base, str) and isinstance(head, str) and leaf_ok(path, base, head)
+
+
+def _npm_leaf(path: tuple[Any, ...], base: str, head: str) -> bool:
+    return len(path) == 2 and path[0] in _NPM_SECTIONS and _spec_leaf(_NPM_VALUE, base, head)
+
+
+def _python_list(parent: tuple[Any, ...]) -> bool:
+    """A list of PEP 508 requirement strings in pyproject.toml."""
+    fixed = {("project", "dependencies"), ("tool", "uv", "dev-dependencies"), ("build-system", "requires")}
+    return (
+        parent in fixed
+        or (len(parent) == 3 and parent[:2] == ("project", "optional-dependencies"))
+        or (len(parent) == 2 and parent[0] == "dependency-groups")
+    )
+
+
+def _cargo_index(path: tuple[Any, ...]) -> int | None:
+    if path[:1] and path[0] in _CARGO_SECTIONS:
+        return 0
+    if path[:2] == ("workspace", "dependencies"):
+        return 1
+    return 2 if len(path) > 2 and path[0] == "target" and path[2] in _CARGO_SECTIONS else None
+
+
+def _pipfile_index(path: tuple[Any, ...]) -> int | None:
+    return 0 if path[:1] and path[0] in ("packages", "dev-packages") else None
+
+
+def _poetry_index(path: tuple[Any, ...]) -> int | None:
+    if path[:3] in (("tool", "poetry", "dependencies"), ("tool", "poetry", "dev-dependencies")):
+        return 2
+    return 4 if len(path) > 4 and path[:3] == ("tool", "poetry", "group") and path[4] == "dependencies" else None
+
+
+def _section_index(kind: str, path: tuple[Any, ...]) -> int | None:
+    """The index of the dependency table's own key in `path`, for the tables `kind` of manifest has, else None."""
+    finder = {"Cargo.toml": _cargo_index, "Pipfile": _pipfile_index}.get(kind, _poetry_index)
+    return finder(path)
+
+
+def _dependency_entry(kind: str, path: tuple[Any, ...]) -> tuple[Any, bool] | None:
+    """(dependency name, whether the leaf is its `version` key) when `path` names a dependency's version in one of the
+    dependency tables of this kind of manifest, else None (metadata tables that hold a `dependencies` key do not count)."""
+    index = _section_index(kind, path)
+    if index is None:
+        return None
+    if len(path) == index + 2:
+        return path[index + 1], False
+    if len(path) == index + 3 and path[index + 2] == "version":
+        return path[index + 1], True
+    return None
+
+
+def _at(root: Any, path: tuple[Any, ...]) -> Any:
+    for key in path:
+        root = root[key]
+    return root
+
+
+def _table(value: Any, key: str) -> dict[str, Any]:
+    """`value[key]` when both are tables, else an empty table (an odd type is not a source entry)."""
+    inner = value.get(key) if isinstance(value, dict) else None
+    return inner if isinstance(inner, dict) else {}
+
+
+def _normal(name: Any) -> str:
+    return re.sub(r"[-_.]+", "-", str(name)).lower()
+
+
+def _replace_name(spec: str) -> str:
+    """The package name of a `[replace]` key (`name:1.0.0`, `name@1.0.0`, `url#name@1.0.0`); `*` when it cannot be read,
+    which counts as every package."""
+    if "#" in spec:
+        spec = spec.rsplit("#", 1)[1]
+        if spec[:1].isdigit():
+            return "*"
+    elif "://" in spec:
+        return "*"
+    return re.split(r"[:@]", spec, maxsplit=1)[0]
+
+
+def _patch_names(root: Any) -> set[str]:
+    """The keys of every `[patch.*]` table and the `package` each entry names (an alias redirects that package)."""
+    names: set[str] = set()
+    for registry in _table(root, "patch").values():
+        for alias, spec in (registry.items() if isinstance(registry, dict) else ()):
+            names.add(alias)
+            names.add(spec.get("package", "") if isinstance(spec, dict) else "")
+    return names
+
+
+def _poetry_sourced(root: Any) -> set[str]:
+    """Poetry dependencies with a source of their own (`{source = "private"}`): a PEP 621 requirement of the same name
+    is resolved from that source, so its bump is not a plain registry bump."""
+    section = _table(_table(root, "tool"), "poetry")
+    tables = [section.get("dependencies"), section.get("dev-dependencies")]
+    tables += [_table(group, "dependencies") for group in _table(section, "group").values() if isinstance(group, dict)]
+    found: set[str] = set()
+    for table in tables:
+        for key, value in (table if isinstance(table, dict) else {}).items():
+            entries = value if isinstance(value, list) else [value]
+            if any(isinstance(entry, dict) and _SOURCE_KEYS & set(entry) for entry in entries):
+                found.add(key)
+    return found
+
+
+def _redirected(root: Any) -> set[str]:
+    """Normalised names of the packages a manifest points at another source: `[tool.uv.sources]` for Python and
+    `[patch.*]` (the key and its `package`) or `[replace]` for Cargo. A bump of such a package is left for the owner."""
+    names = set(_table(_table(_table(root, "tool"), "uv"), "sources")) | _patch_names(root)
+    names.update(_replace_name(key) for key in _table(root, "replace"))
+    names.update(_poetry_sourced(root))
+    return {_normal(name) for name in names if name}
+
+
+def _python_leaf(path: tuple[Any, ...], base: str, head: str, sourced: set[str]) -> bool:
+    """A requirement string of pyproject.toml: a version-only change of a package that nothing redirects."""
+    key = _pep508_key(head)
+    return _pep508_leaf(base, head) and key is not None and "*" not in sourced and _normal(key[0]) not in sourced
+
+
+def _table_leaf(kind: str, head_root: Any, path: tuple[Any, ...], base: str, head: str, sourced: set[str]) -> bool:
+    """A dependency table entry (`name = "1.0"` or its `version` key): version-only, no source beside it, not redirected."""
+    entry = _dependency_entry(kind, path)
+    if entry is None or (str(entry[0]).lower() == "python" and kind == "pyproject.toml"):
+        return False  # not a dependency table, or poetry's interpreter constraint
+    if "*" in sourced or _normal(entry[0]) in sourced:
+        return False  # a crate that [patch] or [replace] redirects
+    if entry[1] and _SOURCE_KEYS & set(_at(head_root, path[:-1])):
+        return False  # a version beside a path, git or registry source is not a registry bump
+    return head.strip() != "*" and _spec_leaf(_TOML_VALUE, base, head)  # `*` may be narrowed, never widened to
+
+
+def _toml_leaf_for(kind: str, head_root: Any, sourced: set[str]) -> Callable[[tuple[Any, ...], str, str], bool]:
+    def leaf(path: tuple[Any, ...], base: str, head: str) -> bool:
+        if kind == "pyproject.toml" and path and isinstance(path[-1], int) and _python_list(path[:-1]):
+            return _python_leaf(path, base, head, sourced)
+        return _table_leaf(kind, head_root, path, base, head, sourced)
+
+    return leaf
+
+
+def json_ok(_name: str, base_text: str, head_text: str, _ancestors: Any = ()) -> bool:
+    return _same_tree(json.loads(base_text), json.loads(head_text), (), _npm_leaf)
+
+
+def toml_ok(name: str, base_text: str, head_text: str, ancestors: Any = ()) -> bool:
+    """`ancestors` are the (base, head) texts of the manifests above this one (a Cargo workspace root keeps the `[patch]`
+    and `[replace]` tables that apply to its members)."""
+    kind = name.rsplit("/", 1)[-1]
+    base, head = tomllib.loads(base_text), tomllib.loads(head_text)
+    if kind == "Cargo.toml" and (_table(base, "package").get("workspace") or _table(head, "package").get("workspace")):
+        return False  # an explicit workspace root can be anywhere; its [patch] and [replace] are not read
+    sourced = _redirected(base) | _redirected(head)
+    for old, new in ancestors:
+        sourced |= _redirected(tomllib.loads(old)) | _redirected(tomllib.loads(new))
+    return _same_tree(base, head, (), _toml_leaf_for(kind, head, sourced))
