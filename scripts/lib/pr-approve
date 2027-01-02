@@ -22,6 +22,7 @@ and exit 0 for `approve` (the PR falls back to awaiting its owner), exit 1 for `
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import datetime
 import email.utils
@@ -45,6 +46,8 @@ HTTP_READ_TRIES = 3
 DAY_SECONDS = 24 * 60 * 60
 REVIEWS_PER_PAGE = 100
 REVIEW_PAGES_MAX = 10
+CONTENT_FILES_MAX = 60
+CONTENT_BYTES_MAX = 1_000_000
 _REPO_SLUG = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _COMMIT_ID = re.compile(r"^[0-9a-f]{40}$")
 _ACCOUNT_LOGIN = re.compile(r"^[A-Za-z0-9-]+(\[bot\])?$")
@@ -282,9 +285,56 @@ def _base_of(pull: Any) -> tuple[str, str]:
     return str(base.get("ref", "")), str(base.get("sha", ""))
 
 
-def _files_refusal(token: str, args: argparse.Namespace) -> str | None:
+def _file_text(token: str, repo: str, path: str, ref: str) -> str:
+    """The text of one file at one commit, from the contents API. A file that is not a plain text file within the size
+    limit fails closed."""
+    quoted = urllib.parse.quote(path, safe="/")
+    data, _ = request(token, "GET", f"/repos/{repo}/contents/{quoted}?ref={ref}", None, True)
+    size = (data or {}).get("size") if isinstance(data, dict) else None
+    if (
+        not isinstance(data, dict)
+        or data.get("type") != "file"
+        or data.get("encoding") != "base64"
+        or not isinstance(size, int)
+        or size > CONTENT_BYTES_MAX
+    ):
+        raise Failure(f"APPROVER_CONTENT_UNREADABLE path={path}")
+    try:
+        return base64.b64decode(str(data.get("content", ""))).decode("utf-8")
+    except (ValueError, UnicodeError) as exc:
+        raise Failure(f"APPROVER_CONTENT_UNREADABLE path={path}") from exc
+
+
+def _merge_base(token: str, args: argparse.Namespace, pull: Any) -> str:
+    """The commit the files endpoint diffs against: the merge base of the base branch and the head, not the base tip."""
+    _, base_sha = _base_of(pull)
+    compare, _ = request(token, "GET", f"/repos/{args.repo}/compare/{base_sha}...{args.head}?per_page=1", None, True)
+    sha = str((((compare or {}).get("merge_base_commit")) or {}).get("sha", ""))
+    if not _COMMIT_ID.match(sha):
+        raise Failure(f"APPROVER_MERGE_BASE_UNREADABLE pr=#{args.pr} repo={args.repo}")
+    return sha
+
+
+def _parsed_refusal(token: str, args: argparse.Namespace, pull: Any, files: list[Any]) -> str | None:
+    """Second gate: read each changed manifest, workflow and Dockerfile whole, at the merge base and at the head, and
+    refuse unless the two differ in version fields alone (the line-level read cannot see a table, a script block or a
+    heredoc)."""
+    names = _rules().content_files(files)
+    if not names:
+        return None
+    if len(names) > CONTENT_FILES_MAX:
+        return f"ERROR: APPROVER_TOO_MANY_FILES pr=#{args.pr} repo={args.repo} count={len(names)}"
+    base = _merge_base(token, args, pull)
+    texts = {name: (_file_text(token, args.repo, name, base), _file_text(token, args.repo, name, args.head)) for name in names}
+    odd = _rules().parsed_unexpected(files, texts)
+    if odd:
+        return f"ERROR: APPROVER_UNEXPECTED_CHANGES pr=#{args.pr} repo={args.repo} files={','.join(odd[:5])} count={len(odd)} reason=parsed"
+    return None
+
+
+def _files_refusal(token: str, args: argparse.Namespace, pull: Any) -> str | None:
     """Refuse a PR that touches a file a dependency update does not own, or changes one in a way that is not a version
-    or pin change."""
+    or pin change (first by its patch lines, then by the whole files)."""
     files = _pages(token, f"/repos/{args.repo}/pulls/{args.pr}/files")
     stray = _rules().stray_files(files)
     if stray:
@@ -292,7 +342,7 @@ def _files_refusal(token: str, args: argparse.Namespace) -> str | None:
     odd = _rules().unexpected_changes(files)
     if odd:
         return f"ERROR: APPROVER_UNEXPECTED_CHANGES pr=#{args.pr} repo={args.repo} files={','.join(odd[:5])} count={len(odd)}"
-    return None
+    return _parsed_refusal(token, args, pull, files)
 
 
 def _content_refusal(token: str, args: argparse.Namespace, pull: Any) -> str | None:
@@ -301,7 +351,7 @@ def _content_refusal(token: str, args: argparse.Namespace, pull: Any) -> str | N
     refusal = _checks_refusal(token, args, pull)
     if refusal:
         return refusal
-    refusal = _files_refusal(token, args)
+    refusal = _files_refusal(token, args, pull)
     if refusal:
         return refusal
     commits = _pages(token, f"/repos/{args.repo}/pulls/{args.pr}/commits")
