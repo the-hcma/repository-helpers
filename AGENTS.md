@@ -446,7 +446,7 @@ See [`actions/setup-pnpm-corepack/README.md`](actions/setup-pnpm-corepack/README
 
 ### Merge settings and GitHub merge queue
 
-With no `--repo`, the script audits the **current git repository** when run inside a clone (from `origin`). Outside a clone, discovery includes repositories that have `release-please.yml`, GitHub `merge_queue`, or a leftover **`merge-it`** label (use `--all` to scan every org repo).
+With no `--repo`, the script audits the **current git repository** when run inside a clone (from `origin`, a linked worktree included; the first line says `inferred repo OWNER/NAME from <cwd>`; an explicit `--org` skips that inference, and `--apply-fix` outside a clone, or with `--org` and neither `--repo` nor `--all`, is refused). Outside a clone, discovery includes repositories that have `release-please.yml`, GitHub `merge_queue`, or a leftover **`merge-it`** label (use `--all` to scan every org repo).
 
 ```bash
 scripts/check-merge-settings                      # current repo in a clone; else discover
