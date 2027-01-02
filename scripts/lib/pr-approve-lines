@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Workflows, composite actions, pre-commit files and Dockerfiles compared line by line, for pr-approve-parsed (#1198).
 
-The two texts must have the same lines except lines of the pin shape whose versions differ, and a line that is script
-text is never such a line: the body of a block scalar (`run: |`), the continuation of a value or of a quoted scalar, a
-heredoc body and a continued Dockerfile instruction can hold a `uses:` or `FROM` that only looks like a pin.
+The two texts must have the same lines except lines of the pin shape whose versions differ. A changed line is accepted
+only when it is a pin where a pin belongs (a step's or job's `uses:`, a pre-commit repo's `rev:`, a Dockerfile `FROM`)
+and is not script text: the body of a block scalar (`run: |`), the continuation of a value or of a quoted scalar, a
+heredoc body and a continued Dockerfile instruction can hold a `uses:` or `FROM` that only looks like a pin. Anything the
+reader cannot follow exactly (a detached block scalar header, a multi-line quoted scalar, a heredoc delimiter BuildKit
+reads differently, a heredoc instruction that continues, an `# escape=` directive, a byte order mark) makes the whole
+file unreadable, which is a refusal.
 
 Not a command. pr-approve-parsed loads it by path and sets `P` (the pr-approve-patch module) before it runs.
 """
@@ -15,12 +19,14 @@ from typing import Any
 
 P: Any  # the pr-approve-patch module, injected by pr-approve-parsed
 
-_HEREDOC = re.compile(r"<<(-?)\s*([\"']?)([A-Za-z_][A-Za-z0-9_]*)\2(?![A-Za-z0-9_.\-])")
+LINE_TEXT_MAX = 20_000
+_HEREDOC = re.compile(r"<<(-?)\s*([\"']?)([A-Za-z_][A-Za-z0-9_]*)\2(?=\s|$)")
 _HEREDOC_INSTRUCTIONS = frozenset({"RUN", "COPY", "ADD"})
-_DOCKER_ESCAPE = re.compile(r"^\s*#\s*escape\s*=", re.IGNORECASE | re.MULTILINE)
-_DOCKER_INSTRUCTION = re.compile(r"\s*(?:ONBUILD\s+)?([A-Za-z]+)")
-_YAML_KEY = re.compile(r"^(?:\"[^\"]*\"|'[^']*'|[^\s:#][^:]*?)\s*:(?:\s+(.*))?$")
-_YAML_QUOTED_VALUE = re.compile(r"^\s*(?:-\s+)*(?:(?:\"[^\"]*\"|'[^']*'|[^\s:#'\"][^:]*?)\s*:\s+)?([\"'])")
+_DOCKER_ESCAPE = re.compile(r"^[ \t]*#[ \t]*escape[ \t]*=", re.IGNORECASE | re.MULTILINE)
+_DOCKER_INSTRUCTION = re.compile(r"\s*(?:ONBUILD\s+)?([A-Za-z]+)", re.IGNORECASE)
+_YAML_KEY = re.compile(r"^(?P<key>\"[^\"]*\"|'[^']*'|[^\s:#](?:[^:]*[^\s:])?)\s*:(?:\s+(?P<value>.*))?$")
+_YAML_QUOTED_VALUE = re.compile(r"^\s*(?:-\s+)*(?:(?:\"[^\"]*\"|'[^']*'|[^\s:#'\"](?:[^:]*[^\s:])?)\s*:\s+)?([\"'])")
+_DETACHED_SCALAR = re.compile(r"^(?:[!&]\S*\s+)*[|>][+\-0-9]*$")
 
 
 def _open_quote(line: str) -> bool:
@@ -52,13 +58,13 @@ def _yaml_opens(text: str, col: int) -> int | None:
         return None
     key = _YAML_KEY.match(text)
     if key:
-        return col if (key.group(1) or "").strip() else None
+        return col if (key.group("value") or "").strip() else None
     return dash
 
 
 def _yaml_literal(lines: list[str]) -> set[int]:
-    """Indexes of lines that are scalar text, not structure. A file with a multi-line quoted scalar is not read at all
-    (every line counts as text), the conservative answer."""
+    """Indexes of lines that are scalar text, not structure. A file with a multi-line quoted scalar or a block scalar
+    header on a line of its own is not read at all (every line counts as text), the conservative answer."""
     literal: set[int] = set()
     open_col: int | None = None
     for index, raw in enumerate(lines):
@@ -67,16 +73,51 @@ def _yaml_literal(lines: list[str]) -> set[int]:
         if open_col is not None and (not line.strip() or indent > open_col):
             literal.add(index)
         elif line.strip():
-            if _open_quote(line):
+            text = P.strip_comment(line[indent:]).strip()
+            if _open_quote(line) or _DETACHED_SCALAR.match(text):
                 return set(range(len(lines)))
-            open_col = _yaml_opens(P.strip_comment(line[indent:]).strip(), indent)
+            open_col = _yaml_opens(text, indent)
     return literal
 
 
+def _yaml_paths(lines: list[str], literal: set[int]) -> dict[int, tuple[str, ...]]:
+    """The key path of each structural line (`-` for a list item), from the indentation."""
+    paths: dict[int, tuple[str, ...]] = {}
+    stack: list[tuple[int, str]] = []
+    for index, raw in enumerate(lines):
+        line = raw.rstrip("\r")
+        text = P.strip_comment(line.lstrip(" ")).strip()
+        if index in literal or not text:
+            continue
+        col = len(line) - len(line.lstrip(" "))
+        while stack and stack[-1][0] >= col:
+            stack.pop()
+        while text == "-" or text.startswith("- "):
+            stack.append((col, "-"))
+            after = text[1:]
+            text = after.lstrip(" ")
+            col += 1 + len(after) - len(text)
+        key = _YAML_KEY.match(text)
+        stack.append((col, key.group("key").strip("\"'") if key else "?"))
+        paths[index] = tuple(name for _, name in stack)
+    return paths
+
+
+def _pin_location(name: str, path: tuple[str, ...]) -> bool:
+    """Whether a key path is where a pin belongs: a step's `uses`, a job's `uses` (reusable workflow) or a pre-commit
+    repo's `rev`. A `uses:` key anywhere else (an `env` or `with` entry) is an ordinary value."""
+    if name.rsplit("/", 1)[-1].startswith(".pre-commit-config"):
+        return path == ("repos", "-", "rev")
+    if len(path) == 5:
+        return path[0] == "jobs" and path[2:] == ("steps", "-", "uses")
+    return path in {("runs", "steps", "-", "uses")} or (len(path) == 3 and path[0] == "jobs" and path[2] == "uses")
+
+
 def _heredocs(line: str) -> list[tuple[str, bool]] | None:
-    """The (terminator, tab-stripped) of each heredoc a line opens; None when a `<<` is not one this reader can read
-    exactly (BuildKit accepts `EOT-1`, `1EOF` and `.EOF`, the terminator pattern here does not), so the file cannot be
-    read reliably. A here-string (`<<<`) opens no body; arithmetic such as `$((1<<2))` is refused with the rest."""
+    """The (terminator, tab-stripped) of each heredoc an instruction opens; None when a `<<` is not one this reader can
+    read exactly (BuildKit accepts `EOT-1`, `1EOF`, `EOF+1` and `.EOF`, the terminator pattern here does not), so the
+    file cannot be read reliably. A here-string (`<<<`) opens no body; arithmetic such as `$((1<<2))` is refused with the
+    rest."""
     found: list[tuple[str, bool]] = []
     pos = line.find("<<")
     while pos != -1:
@@ -123,13 +164,15 @@ def _skippable(line: str) -> bool:
 
 def _docker_literal(lines: list[str]) -> set[int]:
     """Indexes of Dockerfile lines that do not start an instruction: continuation lines (blank and comment lines inside
-    one included) and heredoc bodies. With an `# escape=` directive, a heredoc delimiter this reader cannot read exactly
-    or a line that opens a heredoc and also continues, every line counts."""
+    one included) and heredoc bodies. Heredocs are read from the instruction as Docker joins it (continuation lines
+    concatenated with no separator). With an `# escape=` directive, a heredoc delimiter this reader cannot read exactly
+    or an instruction that opens a heredoc over more than one line, every line counts."""
     everything = set(range(len(lines)))
     if _DOCKER_ESCAPE.search("\n".join(lines)):
         return everything
     literal: set[int] = set()
     pending: list[tuple[str, bool]] = []
+    joined: list[str] = []
     continued = capable = False
     for index, raw in enumerate(lines):
         line = raw.rstrip("\r")
@@ -140,30 +183,44 @@ def _docker_literal(lines: list[str]) -> set[int]:
             literal.add(index)
         if _skippable(line):
             continue
-        capable = capable if continued else _heredoc_instruction(line)
+        if not continued:
+            capable, joined = _heredoc_instruction(line), []
         continued = _continues(line)
-        opened = _heredocs(line) if capable else []
-        if opened is None or (opened and continued):
+        joined.append(line.rstrip()[:-1] if continued else line)
+        if continued:
+            continue
+        opened = _heredocs("".join(joined)) if capable else []
+        if opened is None or (opened and len(joined) > 1):
             return everything  # BuildKit reads the body after the last continuation line; this reader does not
         pending.extend(opened)
     return literal
 
 
-def lines_ok(name: str, base_text: str, head_text: str) -> bool:
-    """The two texts have the same lines, except lines of the pin shape whose versions differ, and none of those lines
-    is script text."""
-    base, head = base_text.split("\n"), head_text.split("\n")
-    if len(base) != len(head):
-        return False
-    literal_of = _docker_literal if P.DOCKERFILE.search(name.rsplit("/", 1)[-1]) else _yaml_literal
-    literal = literal_of(base)
-    if literal != literal_of(head):
-        return False
-    return all(
-        old == new or (index not in literal and _pin_change(name, old, new))
-        for index, (old, new) in enumerate(zip(base, head))
+def _unreadable(base_text: str, head_text: str) -> bool:
+    """A byte order mark (Docker drops it before the directives, this reader does not) or a line too long to scan."""
+    return any(
+        text.startswith("\ufeff") or any(len(line) > LINE_TEXT_MAX for line in text.split("\n"))
+        for text in (base_text, head_text)
     )
 
 
 def _pin_change(name: str, old: str, new: str) -> bool:
     return P.line_ok(name, old) and P.line_ok(name, new) and P.shape(name, old) == P.shape(name, new)
+
+
+def lines_ok(name: str, base_text: str, head_text: str, _ancestors: Any = ()) -> bool:
+    """The two texts have the same lines, except lines of the pin shape whose versions differ, each in a place where a
+    pin belongs and none of them script text."""
+    base, head = base_text.split("\n"), head_text.split("\n")
+    if len(base) != len(head) or _unreadable(base_text, head_text):
+        return False
+    docker = bool(P.DOCKERFILE.search(name.rsplit("/", 1)[-1]))
+    literal_of = _docker_literal if docker else _yaml_literal
+    literal = literal_of(base)
+    if literal != literal_of(head):
+        return False
+    paths = {} if docker else _yaml_paths(head, literal)
+    return all(
+        old == new or (index not in literal and (docker or _pin_location(name, paths.get(index, ()))) and _pin_change(name, old, new))
+        for index, (old, new) in enumerate(zip(base, head))
+    )

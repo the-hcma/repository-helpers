@@ -52,10 +52,10 @@ def content_files(files: list[dict[str, Any]]) -> list[str]:
     """The changed files read whole: modified in place, not a lockfile (its own tool's output) and not a requirements
     file (one requirement per line, judged by its lines)."""
     names = [str(entry.get("filename", "")) for entry in files if entry.get("status", "modified") == "modified"]
-    return [n for n in names if not _P.LOCKFILE.search(n) and not n.rsplit("/", 1)[-1].startswith("requirements")]
+    return [n for n in names if not _P.LOCKFILE.search(n) and not _P.REQUIREMENTS.search(n.rsplit("/", 1)[-1])]
 
 
-def _reader(name: str) -> Callable[[str, str, str], bool] | None:
+def _reader(name: str) -> Callable[..., bool] | None:
     """The comparison for a file of this name, or None for a kind this gate does not know."""
     base = name.rsplit("/", 1)[-1]
     if base == "package.json":
@@ -66,20 +66,26 @@ def _reader(name: str) -> Callable[[str, str, str], bool] | None:
     return _LINES.lines_ok if lines or _WORKFLOW.match(name) else None
 
 
-def parsed_change_ok(name: str, base_text: str, head_text: str) -> bool:
-    """Whether the head text of `name` differs from the base text in dependency or pin versions only."""
+def parsed_change_ok(name: str, base_text: str, head_text: str, ancestors: list[tuple[str, str]] | None = None) -> bool:
+    """Whether the head text of `name` differs from the base text in dependency or pin versions only. `ancestors` are
+    the (base, head) texts of the Cargo manifests above it, which can redirect its dependencies."""
     reader = _reader(name)
     if reader is None or max(len(base_text), len(head_text)) > TEXT_MAX:
         return False
     try:
-        return reader(name, base_text, head_text)
+        return reader(name, base_text, head_text, ancestors or ())
     except (ValueError, RecursionError, KeyError, IndexError, TypeError, AttributeError):
         return False
 
 
-def parsed_unexpected(files: list[dict[str, Any]], texts: dict[str, tuple[str, str]]) -> list[str]:
+def parsed_unexpected(
+    files: list[dict[str, Any]],
+    texts: dict[str, tuple[str, str]],
+    ancestors: dict[str, list[tuple[str, str]]] | None = None,
+) -> list[str]:
     """Names of the changed files whose whole-file change is more than a version change, or whose text was not read."""
-    return [name for name in content_files(files) if name not in texts or not parsed_change_ok(name, *texts[name])]
+    found = ancestors or {}
+    return [n for n in content_files(files) if n not in texts or not parsed_change_ok(n, *texts[n], found.get(n))]
 
 
 def _decode(data: Any, path: str) -> str:
@@ -95,6 +101,24 @@ def _decode(data: Any, path: str) -> str:
         raise ValueError(f"APPROVER_CONTENT_UNREADABLE path={path}") from exc
 
 
+def _ancestor_manifests(name: str) -> list[str]:
+    """The Cargo manifests in the directories above a Cargo manifest, nearest the root first."""
+    if name.rsplit("/", 1)[-1] != "Cargo.toml":
+        return []
+    dirs = name.split("/")[:-1]
+    return ["/".join(dirs[:i] + ["Cargo.toml"]) for i in range(len(dirs))]
+
+
+def _optional(read: Callable[[str], Any], path: str) -> Any:
+    """`read(path)`, or None when the file is not there (the reader's own failure type is not known here)."""
+    try:
+        return read(path)
+    except Exception as exc:  # noqa: BLE001 - only a 404 is an absent file, anything else propagates
+        if "http=404" in str(exc):
+            return None
+        raise
+
+
 def refusal(read: Callable[[str], Any], repo: str, pr: int, head: str, base_sha: str, files: list[dict[str, Any]]) -> str | None:
     """The ERROR line that refuses the change, or None. `read(path)` returns the decoded JSON of one API path. The base
     is the merge base of the base branch and the head (what the files endpoint diffs against), not the base tip. A read
@@ -108,11 +132,18 @@ def refusal(read: Callable[[str], Any], repo: str, pr: int, head: str, base_sha:
     base = str(((compare or {}).get("merge_base_commit") or {}).get("sha", "")) if isinstance(compare, dict) else ""
     if not re.fullmatch(r"[0-9a-f]{40}", base):
         raise ValueError(f"APPROVER_MERGE_BASE_UNREADABLE pr=#{pr} repo={repo}")
-    texts = {}
+
+    def path_of(name: str, ref: str) -> str:
+        return f"/repos/{repo}/contents/{urllib.parse.quote(name, safe='/')}?ref={ref}"
+
+    texts = {name: tuple(_decode(read(path_of(name, ref)), name) for ref in (base, head)) for name in names}
+    ancestors: dict[str, list[tuple[str, str]]] = {}
     for name in names:
-        quoted = urllib.parse.quote(name, safe="/")
-        texts[name] = tuple(_decode(read(f"/repos/{repo}/contents/{quoted}?ref={ref}"), name) for ref in (base, head))
-    odd = parsed_unexpected(files, texts)  # type: ignore[arg-type]
+        for parent in _ancestor_manifests(name):
+            pair = [_optional(read, path_of(parent, ref)) for ref in (base, head)]
+            if any(item is not None for item in pair):
+                ancestors.setdefault(name, []).append(tuple(_decode(item, parent) for item in pair))  # type: ignore[arg-type]
+    odd = parsed_unexpected(files, texts, ancestors)  # type: ignore[arg-type]
     if odd:
         return f"ERROR: APPROVER_UNEXPECTED_CHANGES pr=#{pr} repo={repo} files={','.join(odd[:5])} count={len(odd)} reason=parsed"
     return None
